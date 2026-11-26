@@ -25,7 +25,7 @@ from run import (
 
 
 def default_log(msg):
-    print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+    print("[%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
 
 
 def self_test(log=None):

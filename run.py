@@ -39,7 +39,7 @@ EXIT_OK, EXIT_FAIL, EXIT_ARG, EXIT_PUSH, EXIT_STOPPED = 0, 1, 2, 3, 4
 
 
 def log(msg):
-    print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+    print("[%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
 
 
 # ---------------------------------------------------------------- 上下文

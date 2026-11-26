@@ -17,7 +17,7 @@ class EventBusLogger:
 
     def log(self, msg):
         """可从任意线程调用（抓取任务跑在 run_in_executor 的工作线程里）。"""
-        formatted = "[%s] %s" % (time.strftime("%H:%M:%S"), msg)
+        formatted = "[%s] %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
         print(formatted, flush=True)
         self._history.append(formatted)
 
