@@ -426,6 +426,25 @@ def self_test(log=None):
                   all(len(body.encode("utf-8")) <= 4200 for u, body in captured if "weixin.qq.com" in u))
         finally:
             urllib.request.urlopen = orig_urlopen
+
+        log("自测: LLM JSON 数组解析与截断容错")
+        from core.llm import LLM
+        ok_arr, ok_partial = LLM._parse_json_array(
+            '[{"name":"音乐会A","start_date":"2026-11-28"}]', return_partial=True)
+        check("完整 JSON 数组正常解析且未标记截断",
+              isinstance(ok_arr, list) and len(ok_arr) == 1 and not ok_partial)
+        trunc_raw = (
+            '[{"name":"音乐会A","start_date":"2026-11-28","venue":"音乐厅"},'
+            '{"name":"音乐会B","start_date":"2026-11-29"},'
+            '{"name":"被截断的活动","start_date":"2026-12-0'
+        )
+        salv_arr, salv_partial = LLM._parse_json_array(trunc_raw, return_partial=True)
+        check("被截断未闭合 JSON 数组能抢救前面完整对象并标记截断",
+              isinstance(salv_arr, list) and len(salv_arr) == 2
+              and salv_arr[0]["name"] == "音乐会A" and salv_arr[1]["name"] == "音乐会B"
+              and salv_partial)
+        bad_arr, bad_partial = LLM._parse_json_array("not json at all", return_partial=True)
+        check("纯非 JSON 文本仍返回 None", bad_arr is None and not bad_partial)
     finally:
         store.close()
         for p in (tmp_db, tmp_db + "-journal"):

@@ -269,7 +269,7 @@ class LLM:
     def __init__(self, cfg, log=print):
         self.provider, self.base, self.mode, self.model, _ = resolve_provider_config(cfg)
         self.temperature = cfg["llm"].get("temperature", "0")
-        self.timeout = float(cfg["llm"].get("timeout", "90") or 90)
+        self.timeout = float(cfg["llm"].get("timeout", "180") or 180)
         self.max_chars = int(cfg["llm"].get("max_chars", "24000") or 24000)
         self.max_tokens = int(cfg["llm"].get("max_tokens", "8192") or 8192)
         self.key = load_key(cfg, log)
@@ -391,55 +391,82 @@ class LLM:
         body = page_text[:self.max_chars]
         self.truncated = self.truncated or truncated
         system = (
-            "你是严谨的活动信息抽取器。只输出 JSON 数组, 不要任何解释、不要 markdown 代码块。\n"
+            "你是严谨的活动信息抽取器。只输出紧凑 JSON 数组(单行无缩进), 不要任何解释、不要 markdown 代码块。\n"
             "规则:\n"
-            "1) 只抽取页面中明确出现的信息, 绝不编造。看不到就填 null。\n"
-            "2) 日期统一成 YYYY-MM-DD。未知填 null。\n"
+            "1) 只抽取页面中明确出现的信息, 绝不编造。未知或为空的字段直接省略(不要输出 null)。\n"
+            "2) 日期统一成 YYYY-MM-DD。只保留在时间窗口内(未结束且 start_date<=窗口截止)的活动, 窗口外或已结束直接丢弃。\n"
             "3) category: A=展会/漫展/市集/快闪/博物馆特展/画展艺术展/音乐会/演唱会/舞蹈演出(不收戏剧/话剧); B=AI/开源/开发者/技术沙龙; C=大中型博览会(B2B)。\n"
-            "4) is_free: 明确免费填 true; 有明确票价填 false; 不确定填 null。\n"
-            "5) has_goods: 页面提到周边/集章/赠品/纸质证书/管饭才填 true, 否则 null。\n"
-            "7) 每条必须有 name 和 start_date, 缺任一则丢弃该条。\n"
-            "8) 只要中国%s的活动, 其他城市丢弃。\n"
-            "输出格式: [{\"name\":\"\",\"start_date\":\"\",\"end_date\":null,\"venue\":null,"
-            "\"price_text\":null,\"is_free\":null,\"category\":\"A\",\"url\":null,"
-            "\"deadline\":null,\"has_goods\":null,\"note\":null}]"
+            "4) is_free: 明确免费填 true; 有明确票价填 false; 不确定省略。\n"
+            "5) has_goods: 页面提到周边/集章/赠品/纸质证书/管饭才填 true, 否则省略。\n"
+            "6) 每条必须有 name 和 start_date, 缺任一则丢弃该条。\n"
+            "7) 只要中国%s的活动, 其他城市丢弃。\n"
+            "字段: name,start_date,end_date,venue,price_text,is_free,category,url,deadline,has_goods,note"
         ) % self.city
         prompt = (
             "来源页面: %s\n今天: %s, 时间窗口截止: %s\n"
-            "请从下面的页面文本中抽取活动。\n---\n%s\n---" % (
+            "请从下面的页面文本中抽取落在窗口内的活动。\n---\n%s\n---" % (
                 declared_url or source_name, today_iso, window_end_iso, body)
         )
         res = self.complete(prompt, system)
         if not res.ok:
             return res
-        arr = self._parse_json_array(res.text)
+        arr, partial = self._parse_json_array(res.text, return_partial=True)
         if arr is None:
             return LLMResult(False, err="LLM 输出无法解析为 JSON 数组: %r" % (res.text[:160],),
                              proto=res.proto, model=res.model)
+        if partial:
+            self.log("  [警告] %s LLM 输出被截断, 已抢救前 %d 条完整活动" % (source_name, len(arr)))
         res.text = arr  # 复用字段装解析后的结果
-        res.truncated = truncated
+        res.truncated = truncated or partial
         return res
 
     @staticmethod
-    def _parse_json_array(text):
+    def _parse_json_array(text, return_partial=False):
+        def _ret(val, partial=False):
+            return (val, partial) if return_partial else val
+
         if not text:
-            return None
+            return _ret(None, False)
         s = text.strip()
         m = _JSON_FENCE.search(s)
         if m:
             s = m.group(1).strip()
         start = s.find("[")
+        if start < 0:
+            return _ret(None, False)
         end = s.rfind("]")
-        if start < 0 or end <= start:
-            return None
-        try:
-            obj = json.loads(s[start:end + 1])
-        except Exception:
-            return None
-        if not isinstance(obj, list):
-            return None
-        out = []
-        for item in obj:
+        obj = None
+        if end > start:
+            try:
+                parsed = json.loads(s[start:end + 1])
+                if isinstance(parsed, list):
+                    obj = parsed
+            except Exception:
+                obj = None
+        if obj is not None:
+            out = [
+                item for item in obj
+                if isinstance(item, dict) and item.get("name") and item.get("start_date")
+            ]
+            return _ret(out, False)
+
+        # 截断容错: 输出因 max_tokens 被截断在半截时, 逐个解码前面已完整的 JSON 对象
+        decoder = json.JSONDecoder()
+        pos = start + 1
+        n = len(s)
+        salvaged = []
+        while pos < n:
+            while pos < n and s[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= n or s[pos] == "]":
+                break
+            try:
+                item, next_pos = decoder.raw_decode(s, pos)
+            except Exception:
+                break
             if isinstance(item, dict) and item.get("name") and item.get("start_date"):
-                out.append(item)
-        return out
+                salvaged.append(item)
+            pos = next_pos
+        if salvaged:
+            return _ret(salvaged, True)
+        return _ret(None, False)

@@ -214,7 +214,7 @@ DEFAULTS = {
         "max_chars": "24000",
         "max_tokens": "8192",
         "temperature": "0",
-        "timeout": "90",
+        "timeout": "180",
     },
     "fetch": {
         "interval": "2",
