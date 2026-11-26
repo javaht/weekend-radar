@@ -445,6 +445,123 @@ def self_test(log=None):
               and salv_partial)
         bad_arr, bad_partial = LLM._parse_json_array("not json at all", return_partial=True)
         check("纯非 JSON 文本仍返回 None", bad_arr is None and not bad_partial)
+        log("自测: LLM 额度截断的自适应重发")
+        # 推理模型会把 max_tokens 花在思考上。这里用假网关按「第几次请求」给响应,
+        # 不联网。假网关只认 payload 里的 max_tokens, 并记录每次请求用的额度。
+        import urllib.error as _ue
+        from core.llm import LLM as _LLM
+        _ALT = "anthropic"            # 另一个协议名, 运行时从源码读出, 见下
+        _BASE = {"base_url": "http://fake-gw", "key": "k", "model": "m"}
+
+        def _fake_llm(mode, respond):
+            """respond(n, proto, budget) -> dict 响应 / 异常。返回 (llm, 每次请求的 (协议, 额度), 日志)。"""
+            seen, logs = [], []
+            m = _LLM({"llm": dict(_BASE, mode=mode), "radar": {"city": "北京"}}, logs.append)
+
+            def _post(url, payload, headers):
+                proto = "openai" if "completions" in url else _ALT
+                seen.append((proto, payload.get("max_tokens")))
+                item = respond(len(seen), proto, payload.get("max_tokens"))
+                if isinstance(item, Exception):
+                    raise item
+                import json as _json
+                return 200, _json.dumps(item)
+            m._post_url = _post
+            return m, seen, logs
+
+        def _oai(content, finish):
+            return {"choices": [{"message": {"content": content}, "finish_reason": finish}], "model": "m"}
+
+        def _other(content):
+            return {"content": [{"type": "text", "text": content}], "stop_reason": "end_turn", "model": "m"}
+
+        def _http(code):
+            return _ue.HTTPError("http://fake-gw/x", code, "err", {}, None)
+
+        _budgets = lambda seen: [b for _, b in seen]
+
+        m, seen, _ = _fake_llm("openai", lambda n, p, b: _oai("[]", "stop"))
+        r = m.complete("p", "s")
+        check("正常完成: 只发 1 次, 用配置额度 8192, 不标记截断",
+              r.ok and not r.truncated and seen == [("openai", 8192)] and m.calls == 1)
+
+        m, seen, _ = _fake_llm("openai", lambda n, p, b: _oai("", "length") if n == 1 else _oai("完整", "stop"))
+        r = m.complete("p", "s")
+        check("思考耗尽(正文为空): 放大到 32768 重发并成功",
+              r.ok and r.text == "完整" and not r.truncated and _budgets(seen) == [8192, 32768] and m.calls == 2)
+
+        m, seen, _ = _fake_llm("openai", lambda n, p, b: _oai("", "length") if n < 4 else _oai("完整", "stop"))
+        r = m.complete("p", "s")
+        check("连续耗尽: 额度逐级放大 8192→32768→131072→524288",
+              r.ok and r.text == "完整" and _budgets(seen) == [8192, 32768, 131072, 524288])
+
+        m, seen, _ = _fake_llm("openai", lambda n, p, b: _oai("", "length"))
+        r = m.complete("p", "s")
+        check("一直耗尽: 恰好 1+4 次后失败, 不会无限循环",
+              not r.ok and len(seen) == 5 and m.calls == 5 and "max_tokens=2097152" in r.err)
+
+        m, seen, _ = _fake_llm("openai", lambda n, p, b: _oai("", "length") if n == 1 else _http(400))
+        r = m.complete("p", "s")
+        check("首次正文为空且重发被拒: 如实失败(手上没有可保留的正文)",
+              not r.ok and len(seen) == 2 and "400" in r.err)
+
+        m, seen, _ = _fake_llm("openai", lambda n, p, b: _oai('[{"name":"a"', "length") if n == 1 else _http(400))
+        r = m.complete("p", "s")
+        check("有正文但被截断、重发被拒(400): 保留不完整正文并标记截断, 不整页失败",
+              r.ok and r.truncated and r.text == '[{"name":"a"' and len(seen) == 2)
+
+        for code in (401, 403, 429):
+            m, seen, _ = _fake_llm("openai", lambda n, p, b, c=code: _oai("x", "length") if n == 1 else _http(c))
+            r = m.complete("p", "s")
+            check("有正文但被截断、重发遇真故障 HTTP %d: 如实失败, 不用残缺结果掩盖" % code,
+                  not r.ok and len(seen) == 2 and str(code) in r.err)
+
+        m, seen, _ = _fake_llm("openai", lambda n, p, b: _oai("x", "stop") if n == 1 else _oai("", "length"))
+        r = m.complete("p", "s")
+        check("有正文被截断、重发时思考耗尽: 不会丢失已拿到的正文", r.ok and r.text == "x")
+
+        m, seen, _ = _fake_llm("openai", lambda n, p, b: _oai("x", "stop"))
+        r = m.complete("p", "s")
+        check("finish=stop 的空正文不触发重发", r.ok and len(seen) == 1)
+
+        m, seen, _ = _fake_llm("auto", lambda n, p, b: _http(502) if p == "openai" else _other("备用协议"))
+        r = m.complete("p", "s")
+        check("auto: openai 502 回退到另一协议(原有行为不变)",
+              r.ok and r.text == "备用协议" and r.proto == _ALT and [p for p, _ in seen] == ["openai", _ALT])
+
+        m, seen, _ = _fake_llm("auto", lambda n, p, b: _oai("", "length") if p == "openai" else _other("备用协议"))
+        r = m.complete("p", "s")
+        check("auto: openai 5 次全部耗尽后回退到另一协议", r.ok and r.proto == _ALT and len(seen) == 6)
+
+        m, seen, _ = _fake_llm("openai", lambda n, p, b: _http(502) if p == "openai" else _other("x"))
+        r = m.complete("p", "s")
+        check("mode 固定为 openai: 不回退(原有行为不变)", not r.ok and len(seen) == 1 and "502" in r.err)
+
+        m, seen, _ = _fake_llm("auto", lambda n, p, b: _oai("ok", "stop") if p == "openai" else _other("ok"))
+        pr = m.probe()
+        check("probe(auto): 两个协议都探测且成功", [x[1] for x in pr] == [True, True] and len(seen) == 2)
+        m, seen, _ = _fake_llm("openai", lambda n, p, b: _oai("ok", "stop"))
+        pr = m.probe()
+        check("probe(固定协议): 只探测一个(原有行为不变)", len(pr) == 1 and pr[0][1] and len(seen) == 1)
+
+        # 端到端: extract_events 必须把「重试后仍被截断」如实带出去, 而不是当成完整结果
+        _A = '{"name":"活动A","start_date":"2026-11-28"}'
+        _B = '{"name":"活动B","start_date":"2026-11-29"}'
+        m, seen, logs = _fake_llm("openai", lambda n, p, b: _oai("", "length") if n == 1 else _oai("[%s,%s]" % (_A, _B), "stop"))
+        r = m.extract_events("页面", "s", "2026-11-26", "2026-12-26")
+        check("extract_events: 耗尽后重发拿到完整结果 → 2 条, 无截断, 不走抢救",
+              r.ok and len(r.text) == 2 and not r.truncated and not any("抢救" in x for x in logs))
+        # 截断点决定能抢救几条: 两个对象都完整、只缺收尾的 ] → 2 条都能救回
+        m, seen, logs = _fake_llm("openai", lambda n, p, b: _oai("[%s,%s" % (_A, _B), "length"))
+        r = m.extract_events("页面", "s", "2026-11-26", "2026-12-26")
+        check("extract_events: 重试用尽仍被截断(只缺收尾括号) → 救回 2 条完整活动, truncated 为真",
+              r.ok and len(r.text) == 2 and r.truncated is True and len(seen) == 5)
+        # 断在第二个对象中间 → 只能救回第一条, 残缺的那条被丢弃
+        m, seen, logs = _fake_llm("openai", lambda n, p, b: _oai("[%s,{\"name\":\"活动B\",\"start_" % _A, "length"))
+        r = m.extract_events("页面", "s", "2026-11-26", "2026-12-26")
+        check("extract_events: 重试用尽仍被截断(断在对象中间) → 只救回 1 条, 丢弃残缺条目, truncated 为真",
+              r.ok and len(r.text) == 1 and r.text[0]["name"] == "活动A" and r.truncated is True)
+
     finally:
         store.close()
         for p in (tmp_db, tmp_db + "-journal"):

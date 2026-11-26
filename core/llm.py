@@ -196,13 +196,14 @@ def fetch_model_ids(cfg, timeout=12, log=print):
 class LLMResult:
     __slots__ = ("ok", "text", "err", "proto", "model", "truncated")
 
-    def __init__(self, ok, text="", err="", proto="", model=""):
+    def __init__(self, ok, text="", err="", proto="", model="", truncated=False):
         self.ok = ok
         self.text = text
         self.err = err
         self.proto = proto
         self.model = model
-        self.truncated = False   # 本次调用的输入是否被截断（按次返回, 不跨源串味）
+        # 是否有内容被截断: 输入超出 max_chars, 或输出被 max_tokens 截断且重试无效
+        self.truncated = bool(truncated)
 
     def __repr__(self):
         return "LLMResult(ok=%s proto=%s len=%d err=%s)" % (
@@ -263,6 +264,13 @@ def load_key(cfg, log=print):
     return ""
 
 
+class _BudgetExhausted(RuntimeError):
+    """推理模型的思考把 max_tokens 全部用光, 正文为空。可放大额度重试。"""
+
+    def __init__(self, max_tokens):
+        RuntimeError.__init__(self, "LLM 思考/生成耗尽上限 (finish_reason=length, max_tokens=%d)" % max_tokens)
+
+
 class LLM:
     """最小可用的对话客户端。只做一件事: 给一段文本, 要一段 JSON 回来。"""
 
@@ -272,6 +280,10 @@ class LLM:
         self.timeout = float(cfg["llm"].get("timeout", "180") or 180)
         self.max_chars = int(cfg["llm"].get("max_chars", "24000") or 24000)
         self.max_tokens = int(cfg["llm"].get("max_tokens", "8192") or 8192)
+        # 输出被 max_tokens 截断时按倍数放大重发, 最多 MAX 次。首次请求仍用配置值,
+        # 这样输出上限较低的官方接口(OpenAI/DeepSeek 等)不受影响。
+        self.max_tokens_retry_escalation = 4
+        self.max_tokens_retry_max = 4
         self.key = load_key(cfg, log)
         self.log = log
         self.city = str((cfg.get("radar") or {}).get("city", "北京") or "北京").strip()
@@ -290,14 +302,14 @@ class LLM:
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
 
-    def _call_openai(self, prompt, system):
+    def _call_openai(self, prompt, system, max_tokens=None):
         headers = {"Authorization": "Bearer %s" % self.key} if self.key else {}
         payload = {
             "model": self.model,
             "messages": ([{"role": "system", "content": system}] if system else [])
                         + [{"role": "user", "content": prompt}],
             "temperature": float(self.temperature or 0),
-            "max_tokens": self.max_tokens,
+            "max_tokens": max_tokens or self.max_tokens,
         }
         url = build_endpoint_url(self.base, "openai")
         status, body = self._post_url(url, payload, headers)
@@ -308,18 +320,19 @@ class LLM:
         choice = choices[0]
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
-        if choice.get("finish_reason") == "length" and not content:
-            raise RuntimeError("LLM 思考/生成耗尽上限 (finish_reason=length, max_tokens=%d)" % self.max_tokens)
-        return content, obj.get("model", self.model)
+        cut = choice.get("finish_reason") == "length"
+        if cut and not content:
+            raise _BudgetExhausted(max_tokens or self.max_tokens)
+        return content, obj.get("model", self.model), cut
 
-    def _call_anthropic(self, prompt, system):
+    def _call_anthropic(self, prompt, system, max_tokens=None):
         headers = {
             "x-api-key": self.key or "magic",
             "anthropic-version": "2023-06-01",
         }
         payload = {
             "model": self.model,
-            "max_tokens": self.max_tokens,
+            "max_tokens": max_tokens or self.max_tokens,
             "temperature": float(self.temperature or 0),
             "messages": [{"role": "user", "content": prompt}],
         }
@@ -332,7 +345,7 @@ class LLM:
         text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
         if not text:
             raise RuntimeError("响应无 content: %s" % body[:200])
-        return text, obj.get("model", self.model)
+        return text, obj.get("model", self.model), False
 
     # ---------- 对外 ----------
     def complete(self, prompt, system=""):
@@ -346,14 +359,49 @@ class LLM:
         last = ""
         for proto in order:
             try:
-                self.calls += 1
-                if proto == "openai":
-                    text, model = self._call_openai(prompt, system)
-                else:
-                    text, model = self._call_anthropic(prompt, system)
+                call = self._call_openai if proto == "openai" else self._call_anthropic
+                # 推理模型会把 max_tokens 花在思考上: 思考太长时输出被截断, 甚至正文为空。
+                # 整页丢掉不如把额度放大重发 —— 同一 prompt, 只是多花些 token。
+                budget, retries = self.max_tokens, 0
+                while True:
+                    try:
+                        self.calls += 1
+                        text, model, cut = call(prompt, system, max_tokens=budget)
+                        break
+                    except _BudgetExhausted:
+                        if retries >= self.max_tokens_retry_max:
+                            raise
+                        retries += 1
+                        budget *= self.max_tokens_retry_escalation
+                        self.log("  [警告] LLM 思考耗尽额度, 放大 max_tokens=%d 重发 (%s, 第 %d 次)"
+                            % (budget, proto, retries))
+                # 有正文但没写完: 同样放大重发, 拿完整结果, 而不是只抢救前几条
+                while cut and retries < self.max_tokens_retry_max:
+                    retries += 1
+                    budget *= self.max_tokens_retry_escalation
+                    self.log("  [警告] LLM 输出被 max_tokens 截断, 放大到 %d 重发 (%s, 第 %d 次)"
+                            % (budget, proto, retries))
+                    try:
+                        self.calls += 1
+                        text, model, cut = call(prompt, system, max_tokens=budget)
+                    except _BudgetExhausted:
+                        # 重发时思考又把额度用光: 上一轮的残缺正文还在, 继续放大
+                        continue
+                    except urllib.error.HTTPError as retry_err:
+                        # 重发被网关拒绝(常见: 输出上限较低的官方接口嫌额度太大)。
+                        # 此处手上已有一份不完整正文, 「保留它并标记截断」优于整页失败;
+                        # 但 401/403/429 是真故障(鉴权/限流), 不能用残缺结果掩盖, 照常失败。
+                        if retry_err.code in (401, 403, 429):
+                            raise
+                        self.log("  [警告] 放大额度重发被拒 (HTTP %s), 保留上一轮不完整输出" % retry_err.code)
+                        break
                 if self.mode == "auto":
                     self._resolved = proto
-                return LLMResult(True, text, proto=proto, model=model)
+                if cut:
+                    # 重试用尽仍被截断。不在这里假装成功: 原样交给上层,
+                    # 由 extract_events 走截断抢救并打上 truncated 标记。
+                    self.log("  [警告] LLM 输出仍被 max_tokens=%d 截断, 放弃重试" % budget)
+                return LLMResult(True, text, proto=proto, model=model, truncated=cut)
             except urllib.error.HTTPError as e:
                 detail = ""
                 try:
@@ -373,9 +421,9 @@ class LLM:
         for proto in protos:
             try:
                 if proto == "openai":
-                    text, model = self._call_openai("回复一个词: ok", "")
+                    text, model, _ = self._call_openai("回复一个词: ok", "")
                 else:
-                    text, model = self._call_anthropic("回复一个词: ok", "")
+                    text, model, _ = self._call_anthropic("回复一个词: ok", "")
                 out.append((proto, True, "provider=%s model=%s 回复=%r" % (self.provider, model, text[:40])))
             except urllib.error.HTTPError as e:
                 out.append((proto, False, "HTTP %s" % e.code))
@@ -417,7 +465,8 @@ class LLM:
         if partial:
             self.log("  [警告] %s LLM 输出被截断, 已抢救前 %d 条完整活动" % (source_name, len(arr)))
         res.text = arr  # 复用字段装解析后的结果
-        res.truncated = truncated or partial
+        # truncated: 输入超出 max_chars / complete() 报告输出仍被截断 / 解析时抢救
+        res.truncated = bool(truncated or res.truncated or partial)
         return res
 
     @staticmethod
