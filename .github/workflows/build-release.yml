@@ -1,0 +1,75 @@
+name: Build Linux Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Run offline self-test
+        run: ./target/release/weekend-radar --self-test
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Build frontend
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Package release archive
+        run: |
+          mkdir -p dist_pkg
+          cp target/release/weekend-radar dist_pkg/weekend-radar
+          chmod +x dist_pkg/weekend-radar
+          cp config.ini dist_pkg/config.ini
+          cp -r web/dist dist_pkg/
+          mkdir -p dist_pkg/web
+          mv dist_pkg/dist dist_pkg/web/dist
+          cp -r docs dist_pkg/docs
+          tar -C dist_pkg -czf weekend-radar-linux-x86_64.tar.gz .
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekend-radar-linux-x86_64
+          path: weekend-radar-linux-x86_64.tar.gz
+
+      - name: Publish rolling latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest weekend-radar-linux-x86_64.tar.gz --clobber
+          else
+            gh release create latest weekend-radar-linux-x86_64.tar.gz \
+              --title "Latest Linux x86_64 Build" \
+              --notes "Automated Ubuntu 24.04 release build from main branch."
+          fi
