@@ -1,0 +1,874 @@
+//! LLM 客户端 —— 支持 10 大 AI Provider 预设、OpenAI/Anthropic 双协议、max_tokens 自适应放大重发与截断 JSON 抢救。
+
+use regex::Regex;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use crate::core::config::{normalize_city_name, RadarConfig};
+use crate::core::fetch::LogFn;
+
+pub const MAGIC_DEFAULT_URL: &str = "http://127.0.0.1:3425";
+pub const MAGIC_DEFAULT_MODEL: &str = "group/deepseek-v4-1-flash";
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProviderPreset {
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub mode: &'static str,
+    pub model: &'static str,
+    pub env_keys: &'static [&'static str],
+    pub use_key_file: bool,
+}
+
+pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
+    ProviderPreset {
+        name: "magic",
+        base_url: MAGIC_DEFAULT_URL,
+        mode: "auto",
+        model: MAGIC_DEFAULT_MODEL,
+        env_keys: &["RADAR_LLM_KEY"],
+        use_key_file: true,
+    },
+    ProviderPreset {
+        name: "openai",
+        base_url: "https://api.openai.com/v1",
+        mode: "openai",
+        model: "gpt-4o-mini",
+        env_keys: &["RADAR_LLM_KEY", "OPENAI_API_KEY"],
+        use_key_file: false,
+    },
+    ProviderPreset {
+        name: "anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        mode: "anthropic",
+        model: "claude-haiku-5-5",
+        env_keys: &["RADAR_LLM_KEY", "ANTHROPIC_API_KEY"],
+        use_key_file: false,
+    },
+    ProviderPreset {
+        name: "deepseek",
+        base_url: "https://api.deepseek.com/v1",
+        mode: "openai",
+        model: "deepseek-chat",
+        env_keys: &["RADAR_LLM_KEY", "DEEPSEEK_API_KEY"],
+        use_key_file: false,
+    },
+    ProviderPreset {
+        name: "siliconflow",
+        base_url: "https://api.siliconflow.cn/v1",
+        mode: "openai",
+        model: "deepseek-ai/DeepSeek-V3",
+        env_keys: &["RADAR_LLM_KEY", "SILICONFLOW_API_KEY"],
+        use_key_file: false,
+    },
+    ProviderPreset {
+        name: "openrouter",
+        base_url: "https://openrouter.ai/api/v1",
+        mode: "openai",
+        model: "deepseek/deepseek-chat",
+        env_keys: &["RADAR_LLM_KEY", "OPENROUTER_API_KEY"],
+        use_key_file: false,
+    },
+    ProviderPreset {
+        name: "dashscope",
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        mode: "openai",
+        model: "qwen-plus",
+        env_keys: &["RADAR_LLM_KEY", "DASHSCOPE_API_KEY"],
+        use_key_file: false,
+    },
+    ProviderPreset {
+        name: "zhipu",
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        mode: "openai",
+        model: "glm-4-flash",
+        env_keys: &["RADAR_LLM_KEY", "ZHIPU_API_KEY"],
+        use_key_file: false,
+    },
+    ProviderPreset {
+        name: "ollama",
+        base_url: "http://127.0.0.1:11434/v1",
+        mode: "openai",
+        model: "qwen2.5:7b",
+        env_keys: &["RADAR_LLM_KEY"],
+        use_key_file: false,
+    },
+    ProviderPreset {
+        name: "custom",
+        base_url: "",
+        mode: "openai",
+        model: "",
+        env_keys: &["RADAR_LLM_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        use_key_file: false,
+    },
+];
+
+pub fn get_provider_preset(name: &str) -> &'static ProviderPreset {
+    let low = name.trim().to_lowercase();
+    let norm = if low == "local" { "magic" } else { low.as_str() };
+    PROVIDER_PRESETS
+        .iter()
+        .find(|p| p.name == norm)
+        .unwrap_or(&PROVIDER_PRESETS[PROVIDER_PRESETS.len() - 1])
+}
+
+fn ver_suffix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"/v\d+$").unwrap())
+}
+
+fn chat_tail_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"/(chat/completions|messages)$").unwrap())
+}
+
+fn json_fence_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)```(?:json)?\s*(.*?)```").unwrap())
+}
+
+pub fn build_endpoint_url(base_url: &str, proto: &str) -> String {
+    let b = base_url.trim().trim_end_matches('/');
+    if b.is_empty() {
+        return String::new();
+    }
+    if proto == "openai" {
+        if b.ends_with("/chat/completions") {
+            return b.to_string();
+        }
+        if ver_suffix_re().is_match(b) {
+            return format!("{b}/chat/completions");
+        }
+        format!("{b}/v1/chat/completions")
+    } else {
+        if b.ends_with("/messages") {
+            return b.to_string();
+        }
+        if ver_suffix_re().is_match(b) {
+            return format!("{b}/messages");
+        }
+        format!("{b}/v1/messages")
+    }
+}
+
+pub fn build_models_url(base_url: &str, _mode: &str) -> Vec<String> {
+    let b0 = base_url.trim().trim_end_matches('/');
+    if b0.is_empty() {
+        return vec![];
+    }
+    let b = chat_tail_re().replace(b0, "").into_owned();
+    if b.ends_with("/models") {
+        return vec![b];
+    }
+    let mut cands = Vec::new();
+    if ver_suffix_re().is_match(&b) {
+        cands.push(format!("{b}/models"));
+    } else {
+        cands.push(format!("{b}/v1/models"));
+    }
+    cands.push(format!("{b}/models"));
+    let mut seen = HashSet::new();
+    cands
+        .into_iter()
+        .filter(|u| seen.insert(u.clone()))
+        .collect()
+}
+
+pub fn resolve_provider_config(cfg: &RadarConfig) -> (String, String, String, String, &'static ProviderPreset) {
+    let raw_prov = cfg.get("llm", "provider").trim().to_lowercase();
+    let provider = if raw_prov.is_empty() || raw_prov == "local" {
+        "magic".to_string()
+    } else {
+        raw_prov
+    };
+    let preset = get_provider_preset(&provider);
+    let raw_base = cfg.get("llm", "base_url").trim().trim_end_matches('/').to_string();
+    let raw_mode = cfg.get("llm", "mode").trim().to_lowercase();
+    let raw_model = cfg.get("llm", "model").trim().to_string();
+
+    if provider != "magic" {
+        let base_url = if raw_base.is_empty() || raw_base == MAGIC_DEFAULT_URL {
+            preset.base_url.to_string()
+        } else {
+            raw_base
+        };
+        let model = if raw_model.is_empty() || raw_model == MAGIC_DEFAULT_MODEL {
+            preset.model.to_string()
+        } else {
+            raw_model
+        };
+        let mode = if raw_mode.is_empty() || raw_mode == "auto" {
+            preset.mode.to_string()
+        } else {
+            raw_mode
+        };
+        (provider, base_url, mode, model, preset)
+    } else {
+        let base_url = if raw_base.is_empty() {
+            preset.base_url.to_string()
+        } else {
+            raw_base
+        };
+        let model = if raw_model.is_empty() {
+            preset.model.to_string()
+        } else {
+            raw_model
+        };
+        let mode = if raw_mode.is_empty() {
+            preset.mode.to_string()
+        } else {
+            raw_mode
+        };
+        (provider, base_url, mode, model, preset)
+    }
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+pub fn load_key(cfg: &RadarConfig, log: &LogFn) -> String {
+    let direct = cfg.get("llm", "key").trim();
+    if !direct.is_empty() {
+        return direct.to_string();
+    }
+    let (provider, _, _, _, preset) = resolve_provider_config(cfg);
+    for env_name in preset.env_keys {
+        if let Ok(v) = std::env::var(env_name) {
+            if !v.trim().is_empty() {
+                return v.trim().to_string();
+            }
+        }
+    }
+    if !preset.use_key_file && provider != "magic" {
+        return String::new();
+    }
+    let kf = cfg.get("llm", "key_file").trim();
+    if kf.is_empty() {
+        return String::new();
+    }
+    let path = expand_tilde(kf);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
+                for item in arr {
+                    if let Some(sec) = item.get("secret").and_then(|v| v.as_str()) {
+                        let t = sec.trim();
+                        if !t.is_empty() {
+                            return t.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            if path.exists() {
+                log(&format!("  [!] 读取 key_file 失败 ({}): {e}", path.display()));
+            }
+        }
+    }
+    String::new()
+}
+
+pub async fn fetch_model_ids(cfg: &RadarConfig, timeout_secs: u64, log: &LogFn) -> (Vec<String>, String) {
+    let (_, base_url, mode, _, _) = resolve_provider_config(cfg);
+    let key = load_key(cfg, log);
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static("weekend-radar/1.0"));
+    headers.insert("Accept", HeaderValue::from_static("application/json"));
+    if !key.is_empty() {
+        if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
+            headers.insert(AUTHORIZATION, hv);
+        }
+    }
+    if mode.eq_ignore_ascii_case("anthropic") {
+        if !key.is_empty() {
+            if let Ok(hv) = HeaderValue::from_str(&key) {
+                headers.insert("x-apis-key", hv);
+            }
+        }
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(timeout_secs.max(2)))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let urls = build_models_url(&base_url, &mode);
+    let mut errors = Vec::new();
+    for u in urls {
+        match client.get(&u).headers(headers.clone()).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    errors.push(format!("HTTP {}", status.as_u16()));
+                    continue;
+                }
+                let txt = resp.text().await.unwrap_or_default();
+                let Ok(data) = serde_json::from_str::<Value>(&txt) else {
+                    errors.push(format!("非 JSON 响应"));
+                    continue;
+                };
+                let arr = data
+                    .get("data")
+                    .or_else(|| data.get("models"))
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut seen = HashSet::new();
+                let mut ids = Vec::new();
+                for x in arr {
+                    let mid = if let Some(s) = x.as_str() {
+                        Some(s.to_string())
+                    } else if let Some(obj) = x.as_object() {
+                        obj.get("id")
+                            .or_else(|| obj.get("name"))
+                            .or_else(|| obj.get("model"))
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                    } else {
+                        None
+                    };
+                    if let Some(m) = mid {
+                        let t = m.trim().to_string();
+                        if !t.is_empty() && seen.insert(t.clone()) {
+                            ids.push(t);
+                        }
+                    }
+                }
+                let host_part = u.split("//").nth(1).unwrap_or(&u).split('/').next().unwrap_or("");
+                if !ids.is_empty() {
+                    return (ids.clone(), format!("共 {} 个模型（{host_part}）", ids.len()));
+                }
+                errors.push(format!("{host_part}: 返回空列表"));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                errors.push(msg.chars().take(80).collect());
+            }
+        }
+    }
+    let note = if errors.is_empty() {
+        "获取失败: 未配置 base_url".to_string()
+    } else {
+        format!("获取失败: {}", errors.into_iter().take(3).collect::<Vec<_>>().join("; "))
+    };
+    (vec![], note)
+}
+
+#[derive(Clone, Debug)]
+pub struct LlmResult {
+    pub ok: bool,
+    pub text: String,
+    pub items: Vec<Value>,
+    pub err: String,
+    pub proto: String,
+    pub model: String,
+    pub truncated: bool,
+}
+
+impl LlmResult {
+    fn fail(err: impl Into<String>, proto: &str, model: &str) -> Self {
+        Self {
+            ok: false,
+            text: String::new(),
+            items: vec![],
+            err: err.into(),
+            proto: proto.to_string(),
+            model: model.to_string(),
+            truncated: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CallErr {
+    BudgetExhausted(usize),
+    Http(u16, String),
+    Other(String),
+}
+
+pub type PostOverrideFn = Arc<dyn Fn(&str, &Value, &[(&str, &str)]) -> Result<(u16, String), String> + Send + Sync>;
+
+pub struct LLM {
+    pub provider: String,
+    pub base: String,
+    pub mode: String,
+    pub model: String,
+    pub temperature: f64,
+    pub timeout: f64,
+    pub max_chars: usize,
+    pub max_tokens: usize,
+    pub max_tokens_retry_escalation: usize,
+    pub max_tokens_retry_max: usize,
+    pub key: String,
+    pub log: LogFn,
+    pub city: String,
+    pub resolved: Option<String>,
+    pub calls: usize,
+    pub truncated: bool,
+    client: reqwest::Client,
+    post_override: Option<PostOverrideFn>,
+}
+
+impl LLM {
+    pub fn new(cfg: &RadarConfig, log: LogFn) -> Self {
+        let (provider, base, mode, model, _) = resolve_provider_config(cfg);
+        let temperature = cfg.as_float("llm", "temperature", 0.0);
+        let timeout = cfg.as_float("llm", "timeout", 180.0).max(5.0);
+        let max_chars = cfg.as_int("llm", "max_chars", 24000).max(500) as usize;
+        let max_tokens = cfg.as_int("llm", "max_tokens", 8192).max(256) as usize;
+        let key = load_key(cfg, &log);
+        let city = normalize_city_name(cfg.get("radar", "city"));
+        let resolved = if mode == "auto" { None } else { Some(mode.clone()) };
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs_f64(timeout))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            provider,
+            base,
+            mode,
+            model,
+            temperature,
+            timeout,
+            max_chars,
+            max_tokens,
+            max_tokens_retry_escalation: 4,
+            max_tokens_retry_max: 4,
+            key,
+            log,
+            city,
+            resolved,
+            calls: 0,
+            truncated: false,
+            client,
+            post_override: None,
+        }
+    }
+
+    pub fn set_post_override(&mut self, f: PostOverrideFn) {
+        self.post_override = Some(f);
+    }
+
+    async fn post_url(&self, url: &str, payload: &Value, headers: &[(&str, &str)]) -> Result<(u16, String), CallErr> {
+        if let Some(f) = &self.post_override {
+            let (st, body) = f(url, payload, headers).map_err(CallErr::Other)?;
+            if st >= 400 {
+                return Err(CallErr::Http(st, body.chars().take(200).collect()));
+            }
+            return Ok((st, body));
+        }
+
+        let mut hm = HeaderMap::new();
+        hm.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        hm.insert(USER_AGENT, HeaderValue::from_static("weekend-radar/1.0"));
+        for (k, v) in headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                hm.insert(hn, hv);
+            }
+        }
+        let resp = self
+            .client
+            .post(url)
+            .headers(hm)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| CallErr::Other(e.to_string()))?;
+        let st = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if st >= 400 {
+            return Err(CallErr::Http(st, body.chars().take(200).collect()));
+        }
+        Ok((st, body))
+    }
+
+    async fn call_proto(&self, proto: &str, prompt: &str, system: &str, budget: usize) -> Result<(String, String, bool), CallErr> {
+        if proto == "openai" {
+            let mut msgs = Vec::new();
+            if !system.is_empty() {
+                msgs.push(json!({"role": "system", "content": system}));
+            }
+            msgs.push(json!({"role": "user", "content": prompt}));
+            let payload = json!({
+                "model": self.model,
+                "messages": msgs,
+                "temperature": self.temperature,
+                "max_tokens": budget,
+            });
+            let url = build_endpoint_url(&self.base, "openai");
+            let auth = if self.key.is_empty() {
+                String::new()
+            } else {
+                format!("Bearer {}", self.key)
+            };
+            let hdrs: Vec<(&str, &str)> = if auth.is_empty() {
+                vec![]
+            } else {
+                vec![("Authorization", auth.as_str())]
+            };
+            let (_, body) = self.post_url(&url, &payload, &hdrs).await?;
+            let obj: Value = serde_json::from_str(&body)
+                .map_err(|e| CallErr::Other(format!("JSON 解析失败: {e}")))?;
+            let choices = obj
+                .get("choices")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| CallErr::Other(format!("响应无 choices: {}", &body.chars().take(200).collect::<String>())))?;
+            if choices.is_empty() {
+                return Err(CallErr::Other(format!("响应无 choices: {}", &body.chars().take(200).collect::<String>())));
+            }
+            let choice = &choices[0];
+            let content = choice
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
+            let cut = choice.get("finish_reason").and_then(|v| v.as_str()) == Some("length");
+            if cut && content.is_empty() {
+                return Err(CallErr::BudgetExhausted(budget));
+            }
+            let model = obj
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&self.model)
+                .to_string();
+            Ok((content, model, cut))
+        } else {
+            let mut payload = json!({
+                "model": self.model,
+                "max_tokens": budget,
+                "temperature": self.temperature,
+                "messages": [{"role": "user", "content": prompt}],
+            });
+            if !system.is_empty() {
+                payload["system"] = json!(system);
+            }
+            let url = build_endpoint_url(&self.base, "anthropic");
+            let api_key = if self.key.is_empty() { "magic" } else { self.key.as_str() };
+            let hdrs = vec![
+                ("x-api-key", api_key),
+                ("anthropic-version", "2023-06-01"),
+            ];
+            let (_, body) = self.post_url(&url, &payload, &hdrs).await?;
+            let obj: Value = serde_json::from_str(&body)
+                .map_err(|e| CallErr::Other(format!("JSON 解析失败: {e}")))?;
+            let blocks = obj
+                .get("content")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut text = String::new();
+            for b in blocks {
+                if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                    text.push_str(t);
+                }
+            }
+            if text.is_empty() {
+                return Err(CallErr::Other(format!("响应无 content: {}", &body.chars().take(200).collect::<String>())));
+            }
+            let model = obj
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&self.model)
+                .to_string();
+            Ok((text, model, false))
+        }
+    }
+
+    pub async fn complete(&mut self, prompt: &str, system: &str) -> LlmResult {
+        if self.base.trim().is_empty() {
+            return LlmResult::fail("未配置 llm.base_url", "", &self.model);
+        }
+        let order: Vec<String> = match self.resolved.as_deref() {
+            Some("openai") => vec!["openai".to_string()],
+            Some("anthropic") => vec!["anthropic".to_string()],
+            _ => vec!["openai".to_string(), "anthropic".to_string()],
+        };
+
+        let mut last = String::new();
+        for proto in order {
+            let mut budget = self.max_tokens;
+            let mut retries = 0usize;
+            let first_res: Result<(String, String, bool), CallErr> = loop {
+                self.calls += 1;
+                match self.call_proto(&proto, prompt, system, budget).await {
+                    Ok(ok) => break Ok(ok),
+                    Err(CallErr::BudgetExhausted(used)) => {
+                        if retries >= self.max_tokens_retry_max {
+                            break Err(CallErr::BudgetExhausted(used));
+                        }
+                        retries += 1;
+                        budget *= self.max_tokens_retry_escalation;
+                        (self.log)(&format!(
+                            "  [警告] LLM 思考耗尽额度, 放大 max_tokens={budget} 重发 ({proto}, 第 {retries} 次)"
+                        ));
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+
+            let (mut text, mut model, mut cut) = match first_res {
+                Ok(v) => v,
+                Err(CallErr::BudgetExhausted(b)) => {
+                    let msg = format!("{proto} RuntimeError: LLM 思考/生成耗尽上限 (finish_reason=length, max_tokens={b})");
+                    (self.log)(&format!("  [警告] LLM {proto} 协议失败: {msg}"));
+                    last = msg;
+                    continue;
+                }
+                Err(CallErr::Http(code, detail)) => {
+                    let msg = format!("{proto} HTTP {code} {detail}");
+                    (self.log)(&format!("  [警告] LLM {proto} 协议失败: {msg}"));
+                    last = msg;
+                    continue;
+                }
+                Err(CallErr::Other(e)) => {
+                    let msg = format!("{proto} Error: {e}");
+                    (self.log)(&format!("  [警告] LLM {proto} 协议失败: {msg}"));
+                    last = msg;
+                    continue;
+                }
+            };
+
+            let mut fatal_retry_err: Option<String> = None;
+            while cut && retries < self.max_tokens_retry_max {
+                retries += 1;
+                budget *= self.max_tokens_retry_escalation;
+                (self.log)(&format!(
+                    "  [警告] LLM 输出被 max_tokens 截断, 放大到 {budget} 重发 ({proto}, 第 {retries} 次)"
+                ));
+                self.calls += 1;
+                match self.call_proto(&proto, prompt, system, budget).await {
+                    Ok((nt, nm, nc)) => {
+                        text = nt;
+                        model = nm;
+                        cut = nc;
+                    }
+                    Err(CallErr::BudgetExhausted(_)) => {
+                        // 思考耗尽，继续循环放大，保留上一轮已有正文
+                        continue;
+                    }
+                    Err(CallErr::Http(code, detail)) => {
+                        if matches!(code, 401 | 403 | 429) {
+                            fatal_retry_err = Some(format!("{proto} HTTP {code} {detail}"));
+                            break;
+                        }
+                        (self.log)(&format!(
+                            "  [警告] 放大额度重发被拒 (HTTP {code}), 保留上一轮不完整输出"
+                        ));
+                        break;
+                    }
+                    Err(CallErr::Other(e)) => {
+                        fatal_retry_err = Some(format!("{proto} Error: {e}"));
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err_msg) = fatal_retry_err {
+                (self.log)(&format!("  [警告] LLM {proto} 协议失败: {err_msg}"));
+                last = err_msg;
+                continue;
+            }
+
+            if self.mode == "auto" {
+                self.resolved = Some(proto.clone());
+            }
+            if cut {
+                (self.log)(&format!("  [警告] LLM 输出仍被 max_tokens={budget} 截断, 放弃重试"));
+            }
+            return LlmResult {
+                ok: true,
+                text,
+                items: vec![],
+                err: String::new(),
+                proto,
+                model,
+                truncated: cut,
+            };
+        }
+        LlmResult::fail(last, "", &self.model)
+    }
+
+    pub async fn probe(&mut self) -> Vec<(String, bool, String)> {
+        let protos: Vec<&str> = if self.mode == "auto" {
+            vec!["openai", "anthropic"]
+        } else {
+            vec![self.mode.as_str()]
+        };
+        let mut out = Vec::new();
+        for p in protos {
+            self.calls += 1;
+            match self.call_proto(p, "回复一个词: ok", "", self.max_tokens).await {
+                Ok((text, model, _)) => {
+                    let preview: String = text.chars().take(40).collect();
+                    out.push((
+                        p.to_string(),
+                        true,
+                        format!("provider={} model={} 回复={:?}", self.provider, model, preview),
+                    ));
+                }
+                Err(CallErr::Http(code, _)) => {
+                    out.push((p.to_string(), false, format!("HTTP {code}")));
+                }
+                Err(CallErr::BudgetExhausted(b)) => {
+                    out.push((p.to_string(), false, format!("max_tokens={b} 耗尽")));
+                }
+                Err(CallErr::Other(e)) => {
+                    out.push((p.to_string(), false, e));
+                }
+            }
+        }
+        out
+    }
+
+    pub async fn extract_events(
+        &mut self,
+        page_text: &str,
+        source_name: &str,
+        today_iso: &str,
+        window_end_iso: &str,
+        _default_category: &str,
+        declared_url: &str,
+    ) -> LlmResult {
+        let chars: Vec<char> = page_text.chars().collect();
+        let input_truncated = chars.len() > self.max_chars;
+        let body: String = chars.into_iter().take(self.max_chars).collect();
+        self.truncated = self.truncated || input_truncated;
+
+        let system = format!(
+            "你是严谨的活动信息抽取器。只输出紧凑 JSON 数组(单行无缩进), 不要任何解释、不要 markdown 代码块。\n\
+             规则:\n\
+             1) 只抽取页面中明确出现的信息, 绝不编造。未知或为空的字段直接省略(不要输出 null)。\n\
+             2) 日期统一成 YYYY-MM-DD。只保留在时间窗口内(未结束且 start_date<=窗口截止)的活动, 窗口外或已结束直接丢弃。\n\
+             3) category: A=展会/漫展/市集/快闪/博物馆特展/画展艺术展/音乐会/演唱会/舞蹈演出(不收戏剧/话剧); B=AI/开源/开发者/技术沙龙; C=大中型博览会(B2B)。\n\
+             4) is_free: 明确免费填 true; 有明确票价填 false; 不确定省略。\n\
+             5) has_goods: 页面提到周边/集章/赠品/纸质证书/管饭才填 true, 否则省略。\n\
+             6) 每条必须有 name 和 start_date, 缺任一则丢弃该条。\n\
+             7) 只要中国{}的活动, 其他城市丢弃。\n\
+             字段: name,start_date,end_date,venue,price_text,is_free,category,url,deadline,has_goods,note",
+            self.city
+        );
+        let src_label = if declared_url.is_empty() {
+            source_name
+        } else {
+            declared_url
+        };
+        let prompt = format!(
+            "来源页面: {src_label}\n今天: {today_iso}, 时间窗口截止: {window_end_iso}\n请从下面的页面文本中抽取落在窗口内的活动。\n---\n{body}\n---"
+        );
+
+        let mut res = self.complete(&prompt, &system).await;
+        if !res.ok {
+            return res;
+        }
+        let (arr_opt, partial) = Self::parse_json_array(&res.text);
+        let Some(arr) = arr_opt else {
+            let preview: String = res.text.chars().take(160).collect();
+            return LlmResult::fail(
+                format!("LLM 输出无法解析为 JSON 数组: {preview:?}"),
+                &res.proto,
+                &res.model,
+            );
+        };
+        if partial {
+            (self.log)(&format!(
+                "  [警告] {source_name} LLM 输出被截断, 已抢救前 {} 条完整活动",
+                arr.len()
+            ));
+        }
+        res.items = arr;
+        res.truncated = input_truncated || res.truncated || partial;
+        res
+    }
+
+    pub fn parse_json_array(text: &str) -> (Option<Vec<Value>>, bool) {
+        let mut s = text.trim().to_string();
+        if s.is_empty() {
+            return (None, false);
+        }
+        if let Some(cap) = json_fence_re().captures(&s) {
+            s = cap[1].trim().to_string();
+        }
+        let Some(start) = s.find('[') else {
+            return (None, false);
+        };
+        if let Some(end) = s.rfind(']') {
+            if end > start {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&s[start..=end]) {
+                    let valid = arr
+                        .into_iter()
+                        .filter(|item| {
+                            item.as_object()
+                                .map(|m| {
+                                    m.get("name").and_then(|v| v.as_str()).is_some_and(|x| !x.is_empty())
+                                        && m.get("start_date").and_then(|v| v.as_str()).is_some_and(|x| !x.is_empty())
+                                })
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    return (Some(valid), false);
+                }
+            }
+        }
+
+        // 截断容错：逐个解析已完整的 JSON 对象
+        let slice = &s[start + 1..];
+        let mut pos = 0usize;
+        let mut salvaged = Vec::new();
+        while pos < slice.len() {
+            let rest = &slice[pos..];
+            let trimmed_offset = rest
+                .char_indices()
+                .find(|(_, c)| !matches!(c, ' ' | '\t' | '\r' | '\n' | ','))
+                .map(|(idx, _)| idx);
+            let Some(off) = trimmed_offset else {
+                break;
+            };
+            pos += off;
+            if slice[pos..].starts_with(']') {
+                break;
+            }
+            let mut de = serde_json::Deserializer::from_str(&slice[pos..]).into_iter::<Value>();
+            match de.next() {
+                Some(Ok(val)) => {
+                    let consumed = de.byte_offset();
+                    if consumed == 0 {
+                        break;
+                    }
+                    if let Some(m) = val.as_object() {
+                        if m.get("name").and_then(|v| v.as_str()).is_some_and(|x| !x.is_empty())
+                            && m.get("start_date").and_then(|v| v.as_str()).is_some_and(|x| !x.is_empty())
+                        {
+                            salvaged.push(val);
+                        }
+                    }
+                    pos += consumed;
+                }
+                _ => break,
+            }
+        }
+        if !salvaged.is_empty() {
+            return (Some(salvaged), true);
+        }
+        (None, false)
+    }
+}

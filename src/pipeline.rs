@@ -1,0 +1,818 @@
+//! 主采集、合并、过滤、推送决策与运行模式（--plan / --probe / --run / --weekend-digest / --install-cron）。
+
+use chrono::{Datelike, Duration, Local, NaiveDate};
+use regex::Regex;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
+use crate::core::config::{abspath, is_known_city, normalize_city_name, project_root, RadarConfig};
+use crate::core::fetch::{Fetcher, LogFn};
+use crate::core::genre::{genre_of, parse_disabled};
+use crate::core::geo::extract_district;
+use crate::core::llm::LLM;
+use crate::core::models::{configure_city, price_anchor, venue_same, Event};
+use crate::core::push::send as push_send;
+use crate::core::render::{
+    render, render_push_markdown, render_text, render_weekend_digest, RenderMeta,
+};
+use crate::core::store::{DiffReport, SourceStat, Store};
+use crate::core::timerange::{event_weekend_dates, is_expired, parse_date, weekend_groups};
+use crate::core::weather::{fetch_city_weather, WeatherDay};
+use crate::sources::registry::{build_sources, ConfiguredSource};
+use crate::tools::probe::{format_probe, run_probe};
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_FAIL: i32 = 1;
+pub const EXIT_ARG: i32 = 2;
+pub const EXIT_PUSH: i32 = 3;
+pub const EXIT_STOPPED: i32 = 4;
+
+pub fn window_of(cfg: &RadarConfig) -> (NaiveDate, i64, NaiveDate) {
+    let today = Local::now().date_naive();
+    let days = cfg.as_int("radar", "window_days", 30);
+    (today, days, today + Duration::days(days))
+}
+
+pub fn build_runtime(
+    cfg: &RadarConfig,
+    today: NaiveDate,
+    window_end: NaiveDate,
+    log: &LogFn,
+    include_disabled: bool,
+    only: Option<&HashSet<String>>,
+) -> (Fetcher, LLM, Vec<ConfiguredSource>) {
+    let city = cfg.get("radar", "city");
+    configure_city(city);
+    let fetcher = Fetcher::new(
+        cfg.as_float("fetch", "interval", 2.0),
+        cfg.as_float("fetch", "timeout", 20.0),
+        cfg.as_int("fetch", "retries", 3).max(1) as usize,
+        cfg.as_float("fetch", "backoff_base", 2.0),
+        cfg.csv_list("fetch", "allow_http"),
+        log.clone(),
+    );
+    let llm = LLM::new(cfg, log.clone());
+    let sources = build_sources(cfg, today, window_end, log, include_disabled, only);
+    (fetcher, llm, sources)
+}
+
+pub async fn collect(
+    sources: &[ConfiguredSource],
+    fetcher: &Fetcher,
+    llm: &mut LLM,
+    log: &LogFn,
+    stop_flag: Option<&AtomicBool>,
+) -> (Vec<Event>, Vec<SourceStat>, bool) {
+    let mut stats = Vec::new();
+    let mut events = Vec::new();
+    let mut stopped = false;
+
+    for (i, src) in sources.iter().enumerate() {
+        if let Some(flag) = stop_flag {
+            if flag.load(Ordering::Relaxed) {
+                log(&format!(
+                    "[停止] 收到停止请求，跳过剩余 {} 个源",
+                    sources.len() - i
+                ));
+                stopped = true;
+                break;
+            }
+        }
+        log(&format!("  [采集] {} ...", src.name));
+        let res = src.fetch(fetcher, llm).await;
+        stats.push(SourceStat {
+            name: res.name.clone(),
+            ok: res.ok,
+            count: res.count,
+            err: res.err.clone(),
+            note: res.note.clone(),
+            used_llm: res.used_llm,
+        });
+        if res.ok {
+            events.extend(res.events);
+            let note_str = if res.note.is_empty() {
+                String::new()
+            } else {
+                format!(" | {}", res.note)
+            };
+            log(&format!("    → {} 条{note_str}", res.count));
+        } else {
+            log(&format!("    → [失败] {}", res.err));
+        }
+    }
+    (events, stats, stopped)
+}
+
+pub fn venue_conflict(a: &str, b: &str) -> bool {
+    !venue_same(a, b)
+}
+
+fn url_quality(url: &str) -> u8 {
+    let u = url.to_lowercase();
+    if ["bilibili.com", "allcpp.cn", "showstart.com", "damai.cn", "maoyan.com"]
+        .iter()
+        .any(|k| u.contains(k))
+    {
+        return 3;
+    }
+    if ["chncpa.org", "chnmuseum.cn", "dpm.org.cn", "cnccchina.com", "ciec.com.cn"]
+        .iter()
+        .any(|k| u.contains(k))
+    {
+        return 2;
+    }
+    if u.is_empty() { 0 } else { 1 }
+}
+
+fn digit_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\d").unwrap())
+}
+
+fn price_quality(price_text: &str, is_free: Option<bool>) -> u8 {
+    let p = price_text.trim();
+    if digit_re().is_match(p) {
+        return 3;
+    }
+    if is_free == Some(true) || p.contains("免费") {
+        return 2;
+    }
+    if p.is_empty() { 0 } else { 1 }
+}
+
+fn dates_compatible(st1: &str, et1: &str, st2: &str, et2: &str) -> bool {
+    if st1.is_empty() || st2.is_empty() {
+        return true;
+    }
+    let e1 = if et1.is_empty() { st1 } else { et1 };
+    let e2 = if et2.is_empty() { st2 } else { et2 };
+    st1.max(st2) <= e1.min(e2)
+}
+
+fn mark_venue_conflict(ev: &mut Event, other_venue: &str) {
+    let v1 = if ev.venue.is_empty() { "—" } else { ev.venue.as_str() };
+    let v2 = if other_venue.is_empty() { "—" } else { other_venue };
+    let pair = format!("{v1} / {v2}");
+    if ev.extra.venue_conflicts.contains(&pair) {
+        return;
+    }
+    ev.extra.venue_conflicts.push(pair.clone());
+    ev.extra.venue_conflict = ev.extra.venue_conflicts.join("；");
+    if !ev.note.is_empty() {
+        ev.note.push('；');
+    }
+    ev.note.push_str(&format!("场馆信息冲突（待核实）：{pair}"));
+}
+
+pub fn merge_events(events: Vec<Event>, log: &LogFn) -> Vec<Event> {
+    let mut merged: Vec<Event> = Vec::new();
+    let mut conflicts = 0usize;
+
+    for mut ev in events {
+        let ev_norm = ev.name_norm();
+        let mut matched_idx: Option<usize> = None;
+        let mut rival_idxs: Vec<usize> = Vec::new();
+
+        for (i, cur) in merged.iter().enumerate() {
+            if cur.name_norm() != ev_norm {
+                continue;
+            }
+            if !dates_compatible(&cur.start_date, &cur.end_date, &ev.start_date, &ev.end_date) {
+                continue;
+            }
+            if venue_same(&cur.venue, &ev.venue) {
+                matched_idx = Some(i);
+                break;
+            }
+            rival_idxs.push(i);
+        }
+
+        let Some(idx) = matched_idx else {
+            if ev.extra.sources.is_empty() && !ev.source.is_empty() {
+                ev.extra.sources.push(ev.source.clone());
+            }
+            let ev_venue = ev.venue.clone();
+            for r_idx in rival_idxs {
+                conflicts += 1;
+                let other_venue = merged[r_idx].venue.clone();
+                mark_venue_conflict(&mut merged[r_idx], &ev_venue);
+                mark_venue_conflict(&mut ev, &other_venue);
+            }
+            merged.push(ev);
+            continue;
+        };
+
+        let cur = &mut merged[idx];
+        if cur.extra.sources.is_empty() && !cur.source.is_empty() {
+            cur.extra.sources.push(cur.source.clone());
+        }
+        if !ev.source.is_empty() && !cur.extra.sources.contains(&ev.source) {
+            cur.extra.sources.push(ev.source.clone());
+        }
+        if !ev.start_date.is_empty() && !cur.start_date.is_empty() && ev.start_date < cur.start_date {
+            cur.start_date = ev.start_date.clone();
+        }
+        if !ev.end_date.is_empty() && !cur.end_date.is_empty() && ev.end_date > cur.end_date {
+            cur.end_date = ev.end_date.clone();
+        }
+        if !ev.venue.is_empty() && (cur.venue.is_empty() || ev.venue.len() > cur.venue.len()) {
+            cur.venue = ev.venue.clone();
+        }
+        if price_quality(&ev.price_text, ev.is_free) > price_quality(&cur.price_text, cur.is_free) {
+            cur.price_text = ev.price_text.clone();
+            cur.is_free = ev.is_free;
+        } else if cur.price_text.is_empty() && !ev.price_text.is_empty() {
+            cur.price_text = ev.price_text.clone();
+        }
+        if url_quality(&ev.url) > url_quality(&cur.url) {
+            cur.url = ev.url.clone();
+        } else if cur.url.is_empty() && !ev.url.is_empty() {
+            cur.url = ev.url.clone();
+        }
+        if cur.deadline.is_empty() && !ev.deadline.is_empty() {
+            cur.deadline = ev.deadline.clone();
+        }
+        if cur.note.is_empty() && !ev.note.is_empty() {
+            cur.note = ev.note.clone();
+        }
+        if cur.district.is_empty() && !ev.district.is_empty() {
+            cur.district = ev.district.clone();
+        }
+        if cur.cover_url.is_empty() && !ev.cover_url.is_empty() {
+            cur.cover_url = ev.cover_url.clone();
+        }
+        if cur.has_goods.is_none() && ev.has_goods.is_some() {
+            cur.has_goods = ev.has_goods;
+        }
+    }
+
+    if conflicts > 0 {
+        log(&format!("  [警告] 检出 {conflicts} 处跨源场馆冲突, 已标注待核实"));
+    }
+    merged
+}
+
+pub fn fill_district(ev: &mut Event, target_city: Option<&str>) {
+    if ev.district.is_empty() {
+        ev.district = extract_district(
+            target_city.unwrap_or("北京"),
+            &ev.venue,
+            &ev.note,
+            &ev.name,
+            "",
+        );
+    }
+}
+
+pub fn filter_events(
+    events: Vec<Event>,
+    today: NaiveDate,
+    days: i64,
+    weekend_only: bool,
+    exclude_keywords: &[String],
+    target_city: Option<&str>,
+) -> Vec<Event> {
+    let mut out = Vec::new();
+    let win_end = today + Duration::days(days);
+    let tc = target_city
+        .map(normalize_city_name)
+        .filter(|s| !s.is_empty());
+    let yr = today.year();
+
+    for mut ev in events {
+        if let Some(c) = &tc {
+            let where_text = format!("{} {} {}", ev.venue, ev.name, ev.note);
+            if !where_text.contains(c.as_str()) {
+                let mut hit_other = false;
+                for preset in crate::core::config::city_presets_list() {
+                    if &preset.name == c {
+                        continue;
+                    }
+                    let o = &preset.name;
+                    if ev.name.contains(&format!("{o}站"))
+                        || ev.name.contains(&format!("{o}场"))
+                        || ev.venue.contains(o.as_str())
+                    {
+                        hit_other = true;
+                        break;
+                    }
+                }
+                if hit_other {
+                    continue;
+                }
+            }
+        }
+
+        let text = format!("{} {}", ev.name, ev.note);
+        let mut excluded = false;
+        for k in exclude_keywords {
+            if k.is_empty() {
+                continue;
+            }
+            if text.contains(k.as_str()) {
+                if k == "戏剧" && (text.contains("2.5次元") || text.contains("漫展") || text.contains("动漫")) {
+                    continue;
+                }
+                excluded = true;
+                break;
+            }
+        }
+        if excluded {
+            continue;
+        }
+
+        let Some(sd) = parse_date(&ev.start_date, Some(yr)) else {
+            continue;
+        };
+        let ed = parse_date(&ev.end_date, Some(yr)).unwrap_or(sd);
+        if is_expired(Some(ed), today) {
+            continue;
+        }
+        if sd > win_end {
+            continue;
+        }
+        if ev.category == "C" {
+            let hits = event_weekend_dates(Some(sd), Some(ed), today, days);
+            ev.extra.has_weekend = Some(!hits.is_empty());
+            fill_district(&mut ev, tc.as_deref());
+            out.push(ev);
+            continue;
+        }
+        if weekend_only && event_weekend_dates(Some(sd), Some(ed), today, days).is_empty() {
+            continue;
+        }
+        fill_district(&mut ev, tc.as_deref());
+        out.push(ev);
+    }
+    out
+}
+
+pub fn build_meta(
+    cfg: &RadarConfig,
+    llm: &LLM,
+    has_baseline: bool,
+    weather_map: std::collections::HashMap<String, WeatherDay>,
+) -> RenderMeta {
+    let city = cfg.get("radar", "city");
+    let prov = if !llm.provider.is_empty() {
+        llm.provider.as_str()
+    } else {
+        llm.resolved.as_deref().unwrap_or("auto")
+    };
+    RenderMeta {
+        city: if city.is_empty() { "北京".into() } else { city.into() },
+        engine: "抓取 + LLM 提取 / SQLite 差分".into(),
+        has_baseline,
+        weather_map,
+        llm_desc: if llm.calls > 0 {
+            format!("{prov} @ {}", llm.model)
+        } else {
+            "未使用".into()
+        },
+        llm_calls: llm.calls,
+        llm_truncated: llm.truncated,
+    }
+}
+
+fn genre_filtered_diff(diff: &DiffReport, disabled: &HashSet<String>) -> DiffReport {
+    if disabled.is_empty() {
+        return diff.clone();
+    }
+    let keep = |ev: &Event| !disabled.contains(genre_of(&ev.name, &ev.category));
+    DiffReport {
+        new: diff.new.iter().filter(|e| keep(e)).cloned().collect(),
+        changed: diff
+            .changed
+            .iter()
+            .filter(|c| keep(&c.event))
+            .cloned()
+            .collect(),
+        gone: diff
+            .gone
+            .iter()
+            .filter(|r| !disabled.contains(genre_of(&r.name, &r.category)))
+            .cloned()
+            .collect(),
+        unchanged: diff.unchanged,
+    }
+}
+
+pub fn decide_push(
+    cfg: &RadarConfig,
+    stats: &[SourceStat],
+    diff: &DiffReport,
+    events: &[Event],
+    today: NaiveDate,
+    force_push: bool,
+) -> (bool, String) {
+    if force_push {
+        return (true, "手动强制推送 (--force-push)".into());
+    }
+    let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
+    let f_diff = genre_filtered_diff(diff, &disabled);
+    let f_events: Vec<&Event> = if disabled.is_empty() {
+        events.iter().collect()
+    } else {
+        events
+            .iter()
+            .filter(|e| !disabled.contains(genre_of(&e.name, &e.category)))
+            .collect()
+    };
+
+    let all_ok = stats.iter().all(|s| s.ok);
+    let min_new = cfg.as_int("push", "min_new_changes", 3).max(0) as usize;
+    let n_new = f_diff.new.len();
+    let n_gone = f_diff.gone.len();
+    let n_addr = f_diff
+        .changed
+        .iter()
+        .filter(|c| c.kind.contains("改地址"))
+        .count();
+
+    let yr = today.year();
+    let mut urgent = false;
+    for ev in f_events {
+        if !ev.deadline.is_empty() {
+            if let Some(d) = parse_date(&ev.deadline, Some(yr)) {
+                let left = (d - today).num_days();
+                if left == 3 || left == 1 {
+                    urgent = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let notify_no_change = cfg.as_bool("push", "notify_on_no_change", false);
+    let notify_fail = cfg.as_bool("push", "notify_on_source_failure", true);
+
+    if !all_ok && notify_fail {
+        return (true, "健康告警：有源采集失败".into());
+    }
+    if n_gone > 0 {
+        return (true, format!("有 {n_gone} 条取消"));
+    }
+    if n_addr > 0 {
+        return (true, format!("有 {n_addr} 条改地址"));
+    }
+    if n_new >= min_new {
+        return (true, format!("新增 {n_new} 条"));
+    }
+    if urgent {
+        return (true, "临近报名截止".into());
+    }
+    if notify_no_change {
+        return (true, "每日报告（无实质变化）".into());
+    }
+    (
+        false,
+        format!(
+            "无实质变化（新增 {n_new}/{min_new}，变化 {}），不推送",
+            f_diff.changed.len()
+        ),
+    )
+}
+
+fn write_report(cfg: &RadarConfig, text: &str, today: NaiveDate) -> Result<PathBuf, std::io::Error> {
+    let raw_dir = cfg.get("radar", "out_dir");
+    let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
+    std::fs::create_dir_all(&out_dir)?;
+    let path = out_dir.join(format!("{}.md", today.format("%Y-%m-%d")));
+    let tmp = path.with_extension("md.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+pub async fn do_plan(cfg: &RadarConfig, log: &LogFn) -> i32 {
+    let (today, days, window_end) = window_of(cfg);
+    let weekend_only = cfg.as_bool("radar", "weekend_only", true);
+    let city = cfg.get("radar", "city");
+    log(&format!(
+        "模式: --plan（只读，不写库不推送）  城市: {city}  窗口: {} → {}",
+        today.format("%Y-%m-%d"),
+        window_end.format("%Y-%m-%d")
+    ));
+    let (fetcher, mut llm, sources) = build_runtime(cfg, today, window_end, log, false, None);
+    if sources.is_empty() {
+        log("[!] config.ini 的 [sources] 没有任何启用的源");
+        return EXIT_ARG;
+    }
+    let (events, stats, _) = collect(&sources, &fetcher, &mut llm, log, None).await;
+    let raw_n = events.len();
+    let merged = merge_events(events, log);
+    let merged_n = merged.len();
+    let exclude = cfg.csv_list("radar", "exclude_keywords");
+    let mut final_evs = filter_events(merged, today, days, weekend_only, &exclude, Some(city));
+    log("");
+    log(&format!(
+        "采集 {raw_n} 条，合并去重后 {merged_n} 条，落在窗口内 {} 条",
+        final_evs.len()
+    ));
+    final_evs.sort_by(|a, b| a.start_date.cmp(&b.start_date).then_with(|| a.name.cmp(&b.name)));
+    for ev in &final_evs {
+        let v = if ev.venue.is_empty() { "—" } else { ev.venue.as_str() };
+        log(&format!("  {} | {} | {v} | {}", ev.start_date, ev.name, ev.category));
+    }
+    let bad: Vec<&SourceStat> = stats.iter().filter(|s| !s.ok).collect();
+    log("");
+    log(&format!("源: 成功 {} / 失败 {}", stats.len() - bad.len(), bad.len()));
+    for s in bad {
+        log(&format!("  [失败] {}: {}", s.name, s.err));
+    }
+    EXIT_OK
+}
+
+pub async fn do_probe(cfg: &RadarConfig, log: &LogFn) -> i32 {
+    let (today, _, window_end) = window_of(cfg);
+    let city = cfg.get("radar", "city");
+    log(&format!(
+        "模式: --probe（逐源探测，含未启用源；不调用 LLM 提取）  城市: {city}"
+    ));
+    let (fetcher, mut llm, sources) = build_runtime(cfg, today, window_end, log, true, None);
+    log(&format!("  [探测] LLM Provider={} ({}) ...", llm.provider, llm.base));
+    let llm_rows = llm.probe().await;
+    for (proto, ok, note) in &llm_rows {
+        log(&format!("    {} {proto}: {note}", if *ok { "✅" } else { "❌" }));
+    }
+    let (rows, _, fail_n) = run_probe(&sources, &fetcher, &mut llm, log).await;
+    println!();
+    println!("{}", format_probe(&rows, &llm_rows));
+    if fail_n == 0 { EXIT_OK } else { EXIT_FAIL }
+}
+
+pub async fn do_run(
+    cfg: &RadarConfig,
+    dry_run: bool,
+    force_push: bool,
+    log: &LogFn,
+    stop_flag: Option<&AtomicBool>,
+) -> i32 {
+    let (today, days, window_end) = window_of(cfg);
+    let weekend_only = cfg.as_bool("radar", "weekend_only", true);
+    let city = cfg.get("radar", "city").to_string();
+    log(&format!(
+        "模式: --run{}  城市: {city}  窗口: {} → {}",
+        if dry_run { "（dry-run，不推送）" } else { "" },
+        today.format("%Y-%m-%d"),
+        window_end.format("%Y-%m-%d")
+    ));
+
+    let (fetcher, mut llm, sources) = build_runtime(cfg, today, window_end, log, false, None);
+    if sources.is_empty() {
+        log("[!] config.ini 的 [sources] 没有任何启用的源");
+        return EXIT_ARG;
+    }
+
+    let (events, stats, stopped) = collect(&sources, &fetcher, &mut llm, log, stop_flag).await;
+    if stopped {
+        log("[停止] 已中止，本轮不入库、不写报告、不推送");
+        return EXIT_STOPPED;
+    }
+    let merged = merge_events(events, log);
+    let exclude = cfg.csv_list("radar", "exclude_keywords");
+    let final_evs = filter_events(merged, today, days, weekend_only, &exclude, Some(&city));
+    let ok_n = stats.iter().filter(|s| s.ok).count();
+    let fail_n = stats.len() - ok_n;
+    log(&format!(
+        "入表 {} 条（源 成功 {ok_n} / 失败 {fail_n}）",
+        final_evs.len()
+    ));
+
+    let weather_map = fetch_city_weather(&city).await;
+    let db_rel = {
+        let r = cfg.get("radar", "db");
+        if r.is_empty() { "data/radar.sqlite" } else { r }
+    };
+    let db_path = abspath(db_rel);
+    let gone_after = cfg.as_int("radar", "gone_after_misses", 2);
+    let stable = cfg.csv_list("radar", "stable_sources");
+    let confirm = cfg.as_int("radar", "confirm_runs", 2);
+
+    let (diff, text, push_content) = {
+        let mut store = match Store::open(&db_path, log.clone(), gone_after, &stable, confirm, &city) {
+            Ok(s) => s,
+            Err(e) => {
+                log(&format!("[!] 打开数据库失败: {e}"));
+                return EXIT_FAIL;
+            }
+        };
+        let has_baseline = !store.last_run_date().is_empty();
+        let all_ok = stats.iter().all(|s| s.ok);
+        let diff = match store.apply(&final_evs, &today.format("%Y-%m-%d").to_string(), all_ok, &stats, &city) {
+            Ok(d) => d,
+            Err(e) => {
+                log(&format!("[!] 写入差分状态失败: {e}"));
+                return EXIT_FAIL;
+            }
+        };
+        log(&format!(
+            "差分: NEW {} / 变化 {} / 取消 {}",
+            diff.new.len(),
+            diff.changed.len(),
+            diff.gone.len()
+        ));
+        let groups = weekend_groups(today, days);
+        let meta = build_meta(cfg, &llm, has_baseline, weather_map);
+        let text = render(&final_evs, &groups, today, days, &diff, &stats, &meta);
+        let push_fmt = cfg.get("push", "format").trim().to_lowercase();
+        let push_content = if push_fmt == "text" {
+            render_text(&final_evs, &groups, today, days, &diff, &stats, &meta)
+        } else {
+            render_push_markdown(&final_evs, &groups, today, days, &diff, &stats, &meta)
+        };
+        (diff, text, push_content)
+    };
+
+    match write_report(cfg, &text, today) {
+        Ok(p) => log(&format!("报告已写入: {}", p.display())),
+        Err(e) => log(&format!("[警告] 写入报告失败: {e}")),
+    }
+
+    let (should, reason) = decide_push(cfg, &stats, &diff, &final_evs, today, force_push);
+    if !should {
+        log(&format!("推送跳过：{reason}"));
+        return EXIT_OK;
+    }
+    if dry_run {
+        log(&format!("dry-run：本应推送（{reason}），已跳过"));
+        return EXIT_OK;
+    }
+    if !cfg.as_bool("push", "enabled", true) {
+        log(&format!("[警告] push.enabled = false，按配置不推送（{reason}）"));
+        return EXIT_OK;
+    }
+
+    let title = format!("{city}周末活动雷达 {} · {reason}", today.format("%m-%d"));
+    let res = push_send(cfg, &title, &push_content, log, 25).await;
+    if res.ok {
+        log(&format!("推送成功 ({})", res.channel));
+        EXIT_OK
+    } else {
+        let preview: String = res.body.chars().take(300).collect();
+        log(&format!(
+            "[FAIL] 推送失败 ({})：{} | 响应: {preview}",
+            res.channel, res.err
+        ));
+        EXIT_PUSH
+    }
+}
+
+pub async fn do_weekend_digest(
+    cfg: &RadarConfig,
+    dry_run: bool,
+    refresh: bool,
+    log: &LogFn,
+    stop_flag: Option<&AtomicBool>,
+) -> i32 {
+    let (today, days, _) = window_of(cfg);
+    let city = cfg.get("radar", "city").to_string();
+    configure_city(&city);
+    log(&format!(
+        "模式: --weekend-digest{}  城市: {city}",
+        if dry_run { "（dry-run，不推送）" } else { "" }
+    ));
+
+    if refresh {
+        let code = do_run(cfg, true, false, log, stop_flag).await;
+        if code != EXIT_OK {
+            return code;
+        }
+    }
+
+    let db_rel = {
+        let r = cfg.get("radar", "db");
+        if r.is_empty() { "data/radar.sqlite" } else { r }
+    };
+    let db_path = abspath(db_rel);
+    let gone_after = cfg.as_int("radar", "gone_after_misses", 2);
+    let stable = cfg.csv_list("radar", "stable_sources");
+    let confirm = cfg.as_int("radar", "confirm_runs", 2);
+
+    let mut events = {
+        let Ok(store) = Store::open(&db_path, log.clone(), gone_after, &stable, confirm, &city) else {
+            log("[!] 打开数据库失败");
+            return EXIT_FAIL;
+        };
+        store.get_active_events_as_objects(Some(&city))
+    };
+
+    if events.is_empty() {
+        log(&format!("[!] 数据库中暂无「{city}」的活动数据，跳过本周末精选推送"));
+        return EXIT_OK;
+    }
+
+    for ev in &mut events {
+        fill_district(ev, Some(&city));
+    }
+    let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
+    if !disabled.is_empty() {
+        events.retain(|e| !disabled.contains(genre_of(&e.name, &e.category)));
+    }
+
+    let groups = weekend_groups(today, days);
+    let weather_map = fetch_city_weather(&city).await;
+    let meta = RenderMeta {
+        city: city.clone(),
+        weather_map: weather_map.clone(),
+        ..Default::default()
+    };
+    let push_fmt = cfg.get("push", "format").trim().to_lowercase();
+    let fmt = if push_fmt == "text" { "text" } else { "markdown" };
+    let content = render_weekend_digest(&events, &groups, today, days, &meta, &weather_map, fmt);
+
+    if dry_run {
+        log(&format!("dry-run：本周末精选预览：\n{content}"));
+        return EXIT_OK;
+    }
+    if !cfg.as_bool("push", "enabled", true) {
+        log("[警告] push.enabled = false，按配置不推送本周末精选");
+        return EXIT_OK;
+    }
+
+    let title = format!("{city}本周末去哪儿 · {} 精选速览", today.format("%m-%d"));
+    let res = push_send(cfg, &title, &content, log, 25).await;
+    if res.ok {
+        log(&format!("本周末精选推送成功 ({})", res.channel));
+        EXIT_OK
+    } else {
+        let preview: String = res.body.chars().take(300).collect();
+        log(&format!(
+            "[FAIL] 本周末精选推送失败 ({})：{} | 响应: {preview}",
+            res.channel, res.err
+        ));
+        EXIT_PUSH
+    }
+}
+
+pub fn do_install_cron(expr: &str, log: &LogFn) -> i32 {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = project_root();
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "weekend-radar".to_string());
+    let cmd = format!("cd {} && {exe} --run >> data/cron.log 2>&1", root.display());
+    let line = format!("{expr} {cmd} # weekend-radar");
+
+    let cur = match Command::new("crontab").arg("-l").output() {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Err(e) => {
+            log(&format!("[!] 读取 crontab 失败: {e}"));
+            return EXIT_FAIL;
+        }
+    };
+    let mut lines: Vec<String> = cur
+        .lines()
+        .filter(|l| !l.contains("weekend-radar"))
+        .map(String::from)
+        .collect();
+    lines.push(line.clone());
+    let payload = format!("{}\n", lines.join("\n"));
+
+    let mut child = match Command::new("crontab")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            log(&format!("[!] 写入 crontab 失败: {e}"));
+            return EXIT_FAIL;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes());
+    }
+    match child.wait_with_output() {
+        Ok(out) if out.status.success() => {
+            log("已安装定时任务：");
+            log(&format!("  {line}"));
+            EXIT_OK
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            log(&format!(
+                "[!] crontab 写入返回 {:?}: {}",
+                out.status.code(),
+                err.chars().take(300).collect::<String>()
+            ));
+            EXIT_FAIL
+        }
+        Err(e) => {
+            log(&format!("[!] 写入 crontab 失败: {e}"));
+            EXIT_FAIL
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _unused_helpers_check() {
+    let _ = is_known_city("北京");
+    let _ = price_anchor("¥80");
+}

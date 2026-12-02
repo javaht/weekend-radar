@@ -1,0 +1,326 @@
+//! 活动查询、周末分组、天气、源健康、历史批次与报告接口。
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::{Datelike, Local, NaiveDate};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+use crate::core::config::abspath;
+use crate::core::genre::genre_of;
+use crate::core::geo::{amap_search_url, extract_district, is_indoor_event};
+use crate::core::models::{price_tier, price_tier_label, Event};
+use crate::core::render::build_layout;
+use crate::core::timerange::{event_weekend_dates, parse_date, weekend_groups};
+use crate::core::weather::{fetch_city_weather, summarize_weekend_weather};
+use crate::server::routes::api_err;
+use crate::server::state::AppState;
+
+const ENDING_SOON_DAYS: i64 = 3;
+const NEW_DAYS: i64 = 3;
+
+fn derived_tags(ev: &Event, today: NaiveDate) -> Vec<&'static str> {
+    let mut tags = Vec::new();
+    let yr = today.year();
+    let sd = parse_date(&ev.start_date, Some(yr));
+    let ed = parse_date(&ev.end_date, Some(yr)).or(sd);
+    if let Some(e) = ed {
+        let diff = (e - today).num_days();
+        if (0..=ENDING_SOON_DAYS).contains(&diff) {
+            tags.push("ending_soon");
+        }
+    }
+    if let Some(fs) = parse_date(&ev.extra.first_seen, Some(yr)) {
+        let diff = (today - fs).num_days();
+        if (0..=NEW_DAYS).contains(&diff) {
+            tags.push("new");
+        }
+    }
+    if let Some(s) = sd {
+        let diff = (s - today).num_days();
+        if (0..=NEW_DAYS).contains(&diff) {
+            tags.push("starting_soon");
+        }
+    }
+    tags
+}
+
+fn serialize_event(ev: &Event, today: NaiveDate, city: &str, extra: Option<(&str, i64)>) -> Value {
+    let genre = genre_of(&ev.name, &ev.category);
+    let tier = price_tier(&ev.price_text, ev.is_free);
+    let eff_city = if ev.extra.city.is_empty() { city } else { ev.extra.city.as_str() };
+    let dist = if !ev.district.trim().is_empty() {
+        ev.district.trim().to_string()
+    } else {
+        extract_district(eff_city, &ev.venue, &ev.note, &ev.name, "")
+    };
+    let sd = parse_date(&ev.start_date, Some(today.year()));
+    let ed = parse_date(&ev.end_date, Some(today.year())).or(sd);
+    let this_wknd = sd
+        .map(|_| !event_weekend_dates(sd, ed, today, 7).is_empty())
+        .unwrap_or(false);
+
+    let mut obj = json!({
+        "id": ev.extra.db_id,
+        "name": ev.name,
+        "name_norm": ev.name_norm(),
+        "start_date": ev.start_date,
+        "end_date": ev.end_date,
+        "venue": ev.venue,
+        "district": dist,
+        "cover_url": ev.cover_url,
+        "map_url": amap_search_url(eff_city, &ev.venue, &ev.name),
+        "indoor": is_indoor_event(&ev.name, &ev.venue, genre, &ev.category),
+        "price_text": ev.price_text,
+        "is_free": ev.is_free,
+        "category": ev.category,
+        "genre": genre,
+        "price_tier": tier,
+        "price_tier_label": price_tier_label(tier),
+        "derived_tags": derived_tags(ev, today),
+        "this_weekend": this_wknd,
+        "url": ev.url,
+        "source": ev.source,
+        "deadline": ev.deadline,
+        "has_goods": ev.has_goods,
+        "note": ev.note,
+    });
+    if let Some((k, v)) = extra {
+        obj[k] = json!(v);
+    }
+    obj
+}
+
+#[derive(Deserialize)]
+pub struct EventsQuery {
+    pub status: Option<String>,
+    pub category: Option<String>,
+    pub is_free: Option<bool>,
+    pub has_goods: Option<bool>,
+    pub keyword: Option<String>,
+    pub price_tier: Option<String>,
+    pub district: Option<String>,
+    pub start_date_ge: Option<String>,
+    pub start_date_le: Option<String>,
+    pub city: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+pub async fn list_events(State(st): State<AppState>, Query(q): Query<EventsQuery>) -> Response {
+    let base_cfg = st.get_cfg(None);
+    let base_city = base_cfg.get("radar", "city").to_string();
+    let cfg = st.get_cfg(q.city.as_deref());
+    let city_name = cfg.get("radar", "city").to_string();
+    let status = q.status.unwrap_or_else(|| "active".to_string());
+    let status_opt = if status.is_empty() { None } else { Some(status) };
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0);
+
+    let Ok(store) = st.open_store(None, &base_city) else {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
+    };
+    let val = store.query_events(
+        status_opt.as_deref(),
+        q.category.as_deref(),
+        q.is_free,
+        q.has_goods,
+        q.keyword.as_deref(),
+        q.price_tier.as_deref(),
+        q.district.as_deref(),
+        q.start_date_ge.as_deref(),
+        q.start_date_le.as_deref(),
+        Some(&city_name),
+        limit,
+        offset,
+    );
+    Json(val).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CityQuery {
+    pub city: Option<String>,
+}
+
+pub async fn get_grouped_events(State(st): State<AppState>, Query(q): Query<CityQuery>) -> Response {
+    let base_cfg = st.get_cfg(None);
+    let base_city = base_cfg.get("radar", "city").to_string();
+    let cfg = st.get_cfg(q.city.as_deref());
+    let city_name = cfg.get("radar", "city").to_string();
+    let today = Local::now().date_naive();
+    let days = cfg.as_int("radar", "window_days", 30);
+    let groups = weekend_groups(today, days);
+
+    let events = {
+        let Ok(store) = st.open_store(Some(&cfg), &base_city) else {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
+        };
+        store.get_active_events_as_objects(Some(&city_name))
+    };
+
+    let layout = build_layout(&events, &groups, today, days);
+    let weather_map = fetch_city_weather(&city_name).await;
+
+    let mut dist_counts: HashMap<String, usize> = HashMap::new();
+    for e in &events {
+        let dist = if !e.district.trim().is_empty() {
+            e.district.trim().to_string()
+        } else {
+            extract_district(&city_name, &e.venue, &e.note, &e.name, "")
+        };
+        if !dist.is_empty() {
+            *dist_counts.entry(dist).or_insert(0) += 1;
+        }
+    }
+    let mut districts_vec: Vec<(String, usize)> = dist_counts.into_iter().collect();
+    districts_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let districts_json: Vec<Value> = districts_vec
+        .into_iter()
+        .map(|(name, count)| json!({"name": name, "count": count}))
+        .collect();
+
+    let mut serialized_weekends = Vec::new();
+    for (idx, (label, items)) in layout.weekend.iter().enumerate() {
+        let w_dates = layout.weekend_dates.get(idx).cloned().unwrap_or_default();
+        let w_sum = summarize_weekend_weather(&w_dates, &weather_map);
+        serialized_weekends.push(json!({
+            "label": label,
+            "dates": w_dates,
+            "weather": w_sum,
+            "count": items.len(),
+            "items": items.iter().map(|e| serialize_event(e, today, &city_name, None)).collect::<Vec<_>>(),
+        }));
+    }
+
+    Json(json!({
+        "city": city_name,
+        "data_city": if events.is_empty() { "" } else { city_name.as_str() },
+        "has_data": !events.is_empty(),
+        "today": today.format("%Y-%m-%d").to_string(),
+        "window_days": days,
+        "total_active": events.len(),
+        "districts": districts_json,
+        "weather_available": !weather_map.is_empty(),
+        "weekends": serialized_weekends,
+        "longrun": layout.longrun.iter().map(|e| serialize_event(e, today, &city_name, None)).collect::<Vec<_>>(),
+        "expo": layout.expo.iter().map(|e| serialize_event(e, today, &city_name, None)).collect::<Vec<_>>(),
+        "urgent": layout.urgent.iter().map(|(n, e)| serialize_event(e, today, &city_name, Some(("days_left", *n)))).collect::<Vec<_>>(),
+        "unplaced": layout.unplaced.iter().map(|e| serialize_event(e, today, &city_name, None)).collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
+
+pub async fn get_stats(State(st): State<AppState>) -> Response {
+    let base_city = st.get_cfg(None).get("radar", "city").to_string();
+    let Ok(store) = st.open_store(None, &base_city) else {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
+    };
+    Json(store.get_stats()).into_response()
+}
+
+pub async fn get_weather(State(st): State<AppState>, Query(q): Query<CityQuery>) -> Response {
+    let cfg = st.get_cfg(q.city.as_deref());
+    let city_name = cfg.get("radar", "city").to_string();
+    let days = fetch_city_weather(&city_name).await;
+    let today = Local::now().date_naive();
+    let groups = weekend_groups(today, 14);
+    let w1_dates: Vec<String> = groups
+        .first()
+        .map(|(_, ds)| ds.iter().map(|d| d.format("%Y-%m-%d").to_string()).collect())
+        .unwrap_or_default();
+    Json(json!({
+        "city": city_name,
+        "available": !days.is_empty(),
+        "days": days,
+        "this_weekend": summarize_weekend_weather(&w1_dates, &days),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct HealthQuery {
+    pub limit_runs: Option<usize>,
+}
+
+pub async fn get_sources_health(State(st): State<AppState>, Query(q): Query<HealthQuery>) -> Response {
+    let base_city = st.get_cfg(None).get("radar", "city").to_string();
+    let Ok(store) = st.open_store(None, &base_city) else {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
+    };
+    let lim = q.limit_runs.unwrap_or(10).clamp(1, 50);
+    Json(store.get_source_health(lim)).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RunsQuery {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+pub async fn list_runs(State(st): State<AppState>, Query(q): Query<RunsQuery>) -> Response {
+    let base_city = st.get_cfg(None).get("radar", "city").to_string();
+    let Ok(store) = st.open_store(None, &base_city) else {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
+    };
+    Json(store.get_runs(q.limit.unwrap_or(20).clamp(1, 100), q.offset.unwrap_or(0))).into_response()
+}
+
+pub async fn list_reports(State(st): State<AppState>) -> Response {
+    let cfg = st.get_cfg(None);
+    let raw_dir = cfg.get("radar", "out_dir");
+    let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
+    if !out_dir.is_dir() {
+        return Json(json!({ "reports": [] })).into_response();
+    }
+    let mut names = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&out_dir) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.ends_with(".md") {
+                names.push(fname);
+            }
+        }
+    }
+    names.sort_by(|a, b| b.cmp(a));
+    let mut files = Vec::new();
+    for fname in names {
+        let p = out_dir.join(&fname);
+        if let Ok(meta) = std::fs::metadata(&p) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            files.push(json!({
+                "date": fname.trim_end_matches(".md"),
+                "filename": fname,
+                "size": meta.len(),
+                "mtime": mtime,
+            }));
+        }
+    }
+    Json(json!({ "reports": files })).into_response()
+}
+
+pub async fn get_report_content(State(st): State<AppState>, Path(date): Path<String>) -> Response {
+    if date.contains("..") || date.contains('/') || date.contains('\\') {
+        return api_err(StatusCode::BAD_REQUEST, "非法文件名");
+    }
+    let cfg = st.get_cfg(None);
+    let raw_dir = cfg.get("radar", "out_dir");
+    let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
+    let fname = if date.ends_with(".md") {
+        date.clone()
+    } else {
+        format!("{date}.md")
+    };
+    let p = out_dir.join(&fname);
+    match std::fs::read_to_string(&p) {
+        Ok(content) => Json(json!({ "date": date, "content": content })).into_response(),
+        Err(_) => api_err(StatusCode::NOT_FOUND, "Report not found"),
+    }
+}

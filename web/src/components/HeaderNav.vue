@@ -54,7 +54,7 @@
 </template>
 
 <script setup lang="ts">
-import { Radar, Terminal, SlidersHorizontal, MapPin, ChevronDown } from 'lucide-vue-next'
+import { Radar, Terminal, SlidersHorizontal, Activity, MapPin, ChevronDown } from 'lucide-vue-next'
 
 defineProps<{
   activeTab: string
@@ -76,6 +76,7 @@ defineEmits<{
 
 const tabs = [
   { id: 'intel', label: '活动情报', icon: Radar },
+  { id: 'insights', label: '运行洞察', icon: Activity },
   { id: 'console', label: '任务中控', icon: Terminal },
   { id: 'settings', label: '配置渠道', icon: SlidersHorizontal },
 ]

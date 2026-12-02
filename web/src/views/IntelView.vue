@@ -1,5 +1,5 @@
 <template>
-  <div class="mx-auto max-w-[880px] px-4 pb-20 pt-5 sm:px-6">
+  <div class="mx-auto max-w-[880px] px-4 pb-24 pt-5 sm:px-6">
     <!-- 面包屑 -->
     <nav class="flex items-center gap-1.5 text-[12px] text-muted">
       <span class="cursor-default transition-colors hover:text-ink">首页</span>
@@ -9,29 +9,74 @@
       <span class="font-medium text-ink">{{ data?.city || city }}</span>
     </nav>
 
-    <!-- 城市大标题 -->
-    <div class="mt-4 flex items-start gap-3">
-      <div class="mt-1 flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full border border-hairline bg-surface-soft">
-        <MapPin class="text-ink" :size="16" />
+    <!-- 城市大标题 + 快捷动作 -->
+    <div class="mt-4 flex flex-wrap items-start justify-between gap-4">
+      <div class="flex items-start gap-3">
+        <div class="mt-1 flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full border border-hairline bg-surface-soft">
+          <MapPin class="text-ink" :size="16" />
+        </div>
+        <div class="min-w-0">
+          <h1 class="text-[26px] font-semibold leading-tight tracking-tight text-ink">
+            {{ data?.city || city }}
+          </h1>
+          <p class="mt-1 text-[13px] leading-relaxed text-muted">
+            {{ summaryLine }}
+          </p>
+          <p v-if="data && data.has_data === false" class="mt-1 text-[12px] text-accent-amber">
+            「{{ data.city }}」暂无采集数据，请到任务中控以该城市执行一次任务。
+          </p>
+          <p v-else-if="data?.data_city && data.city !== data.data_city" class="mt-1 text-[12px] text-accent-amber">
+            当前库内为「{{ data.data_city }}」采集的数据；切换到 {{ data.city }} 后需以该城市执行一次任务才会更新清单。
+          </p>
+        </div>
       </div>
-      <div class="min-w-0">
-        <h1 class="text-[26px] font-semibold leading-tight tracking-tight text-ink">
-          {{ data?.city || city }}
-        </h1>
-        <p class="mt-1 text-[13px] leading-relaxed text-muted">
-          {{ summaryLine }}
-        </p>
-        <p v-if="data && data.has_data === false" class="mt-1 text-[12px] text-accent-amber">
-          「{{ data.city }}」暂无采集数据，请到任务中控以该城市执行一次任务。
-        </p>
-        <p v-else-if="data?.data_city && data.city !== data.data_city" class="mt-1 text-[12px] text-accent-amber">
-          当前库内为「{{ data.data_city }}」采集的数据；切换到 {{ data.city }} 后需以该城市执行一次任务才会更新清单。
-        </p>
+
+      <!-- 订阅与行程动作条 -->
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          @click="openAutoCombo"
+          :disabled="!data?.has_data"
+          class="tactile-button inline-flex items-center gap-1.5 rounded-full bg-ink px-3 py-1.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-40"
+        >
+          <Sparkles :size="13" />
+          <span>一键排周末行程</span>
+        </button>
+
+        <div class="inline-flex items-center overflow-hidden rounded-full border border-hairline bg-white">
+          <a
+            :href="calendarSubUrl"
+            download="weekend-radar.ics"
+            title="下载当前筛选条件的 .ics 日历文件"
+            class="inline-flex items-center gap-1 px-2.5 py-1.5 text-[12px] text-muted transition-colors hover:bg-surface-soft hover:text-ink"
+          >
+            <CalendarPlus :size="13" />
+            <span>日历</span>
+          </a>
+          <button
+            @click="copyCalendarLink"
+            title="复制 .ics 日历订阅地址"
+            class="border-l border-hairline px-2 py-1.5 text-[11px] text-muted transition-colors hover:bg-surface-soft hover:text-ink"
+          >
+            {{ calCopied ? '已复制' : '订阅地址' }}
+          </button>
+        </div>
+
+        <a
+          :href="rssFeedUrl"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="打开 RSS 2.0 订阅源"
+          class="tactile-button inline-flex items-center gap-1 rounded-full border border-hairline bg-white px-2.5 py-1.5 text-[12px] text-muted transition-colors hover:border-ink/25 hover:text-ink"
+        >
+          <Rss :size="13" />
+          <span>RSS</span>
+        </a>
       </div>
     </div>
 
-    <!-- 筛选区：分类胶囊 + 开关标签 + 搜索 -->
+    <!-- 筛选区：品类胶囊 + 行政区胶囊 + 价格/开关标签 + 搜索 -->
     <div class="mt-6 space-y-3">
+      <!-- 品类 -->
       <div class="flex flex-wrap items-center gap-2">
         <button
           v-for="cat in categories"
@@ -46,6 +91,33 @@
         </button>
       </div>
 
+      <!-- 行政区筛选 -->
+      <div v-if="districtOptions.length" class="flex flex-wrap items-center gap-1.5">
+        <span class="text-[11px] text-muted-soft">区域</span>
+        <button
+          @click="selectedDistrict = null"
+          class="tactile-button rounded-full border px-2.5 py-1 text-[12px] transition-colors"
+          :class="!selectedDistrict
+            ? 'border-ink bg-ink font-medium text-white'
+            : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
+        >
+          全城
+        </button>
+        <button
+          v-for="d in districtOptions"
+          :key="d.name"
+          @click="selectedDistrict = selectedDistrict === d.name ? null : d.name"
+          class="tactile-button rounded-full border px-2.5 py-1 text-[12px] transition-colors"
+          :class="selectedDistrict === d.name
+            ? 'border-ink bg-ink font-medium text-white'
+            : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
+        >
+          {{ d.name }}
+          <span class="ml-0.5 text-[10px] opacity-65">{{ d.count }}</span>
+        </button>
+      </div>
+
+      <!-- 票价 + 开关 + 搜索 -->
       <div class="flex flex-wrap items-center gap-2">
         <!-- 价格档位 -->
         <div class="flex items-center gap-1.5">
@@ -87,6 +159,18 @@
           有周边物料
         </button>
 
+        <button
+          @click="indoorFirst = !indoorFirst"
+          class="tactile-button inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[12px] transition-colors"
+          :class="indoorFirst
+            ? 'border-accent-blue/40 bg-accent-blue/10 font-medium text-accent-blue'
+            : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
+          title="雨天时优先把室内场馆/沙龙排到前面"
+        >
+          <CloudRain :size="12" />
+          <span>室内优先</span>
+        </button>
+
         <!-- 搜索 + 刷新 -->
         <div class="ml-auto flex w-full items-center gap-2 sm:w-auto">
           <div class="relative flex-1 sm:w-56">
@@ -110,8 +194,26 @@
       </div>
     </div>
 
+    <!-- 雨天提示条 -->
+    <div
+      v-if="firstWeekendRainTip"
+      class="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent-blue/25 bg-accent-blue/5 px-3.5 py-2.5 text-[12px] text-ink"
+    >
+      <div class="flex items-center gap-2">
+        <CloudRain class="text-accent-blue" :size="14" />
+        <span>本周末预报有雨（{{ data?.weekends?.[0]?.weather?.summary }}），{{ firstWeekendRainTip }}</span>
+      </div>
+      <button
+        v-if="!indoorFirst"
+        @click="indoorFirst = true"
+        class="text-[11px] font-medium text-accent-blue hover:underline"
+      >
+        开启室内优先排序
+      </button>
+    </div>
+
     <!-- 子视图切换：周末 / 持续展出 / 博览会 / 临近截止 -->
-    <div class="mt-6 flex items-center gap-1 overflow-x-auto border-b border-hairline pb-2">
+    <div class="mt-5 flex items-center gap-1 overflow-x-auto border-b border-hairline pb-2">
       <button
         v-for="sub in subTabs"
         :key="sub.id"
@@ -147,23 +249,39 @@
     <div v-else class="mt-2">
       <section v-for="group in displayGroups" :key="group.key" class="pt-6">
         <!-- 分组头 -->
-        <div class="mb-1 flex items-baseline gap-2">
+        <div class="mb-1 flex flex-wrap items-baseline gap-2">
           <h2 class="text-[15px] font-semibold tracking-tight text-ink">{{ group.title }}</h2>
           <span v-if="group.subtitle" class="text-[13px] text-muted">{{ group.subtitle }}</span>
+          <span
+            v-if="group.weather"
+            class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]"
+            :class="group.weather.rainy ? 'border-accent-blue/30 bg-accent-blue/10 text-accent-blue' : 'border-hairline bg-surface-soft text-muted'"
+          >
+            {{ group.weather.summary }}
+          </span>
           <span class="ml-auto text-[11px] text-muted-soft">{{ group.items.length }} 场</span>
         </div>
 
         <!-- 行列表 -->
         <ul class="divide-y divide-hairline">
-          <li v-for="ev in group.items" :key="ev.name + ev.start_date" class="py-5">
+          <li v-for="ev in group.items" :key="eventKey(ev)" class="py-5">
             <div class="flex gap-4">
-              <!-- 缩略图占位块 -->
+              <!-- 缩略图：优先展示真实封面图，加载失败自动退回品类首字渐变块 -->
               <div
-                class="flex h-[88px] w-[88px] flex-shrink-0 items-center justify-center rounded-xl sm:h-[110px] sm:w-[110px]"
-                :class="thumbClass(ev.genre)"
+                class="relative flex h-[88px] w-[88px] flex-shrink-0 items-center justify-center overflow-hidden rounded-xl sm:h-[110px] sm:w-[110px]"
+                :class="thumbClass(ev.genre || 'other')"
               >
-                <span class="text-[18px] font-semibold tracking-tight opacity-60">
-                  {{ categoryInitial(ev.genre) }}
+                <img
+                  v-if="showCover(ev)"
+                  :src="ev.cover_url"
+                  :alt="ev.name"
+                  loading="lazy"
+                  referrerpolicy="no-referrer"
+                  @error="markCoverBroken(ev)"
+                  class="h-full w-full object-cover"
+                />
+                <span v-else class="text-[18px] font-semibold tracking-tight opacity-60">
+                  {{ categoryInitial(ev.genre || 'other') }}
                 </span>
               </div>
 
@@ -172,7 +290,16 @@
                 <!-- 标签 chips -->
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="rounded-md border border-hairline bg-surface-soft px-1.5 py-0.5 text-[10px] font-medium text-muted">
-                    {{ getCategoryName(ev.genre) }}
+                    {{ getCategoryName(ev.genre || 'other') }}
+                  </span>
+                  <span v-if="ev.district" class="rounded-md border border-hairline bg-white px-1.5 py-0.5 text-[10px] font-medium text-ink">
+                    {{ ev.district }}
+                  </span>
+                  <span v-if="ev.indoor === true" class="rounded-md border border-hairline bg-surface-soft px-1.5 py-0.5 text-[10px] text-muted">
+                    室内
+                  </span>
+                  <span v-else-if="ev.indoor === false" class="rounded-md border border-accent-amber/30 bg-accent-amber/10 px-1.5 py-0.5 text-[10px] text-accent-amber">
+                    户外
                   </span>
                   <span v-if="ev.price_tier === 'free'" class="rounded-md border border-accent-green/30 bg-accent-green/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-green">
                     免费
@@ -213,16 +340,54 @@
                   {{ ev.note || ev.venue || '暂无更多说明' }}
                 </p>
 
-                <!-- 元信息：时间 -->
-                <div class="mt-2 flex items-center gap-1.5 text-[13px] text-muted">
-                  <Clock class="flex-shrink-0 text-muted-soft" :size="13" />
-                  <span>{{ dateRange(ev) }}</span>
+                <!-- 元信息：时间 + 快捷动作 -->
+                <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[13px] text-muted">
+                  <div class="flex items-center gap-1.5">
+                    <Clock class="flex-shrink-0 text-muted-soft" :size="13" />
+                    <span>{{ dateRange(ev) }}</span>
+                  </div>
+
+                  <div class="flex items-center gap-2 text-[11px]">
+                    <a
+                      v-if="ev.id"
+                      :href="api.eventCalendarUrl(ev.id)"
+                      :download="`event-${ev.id}.ics`"
+                      class="inline-flex items-center gap-1 rounded-lg border border-hairline bg-white px-2 py-0.5 text-muted transition-colors hover:border-ink/25 hover:text-ink"
+                      title="下载该活动的 .ics 日历文件"
+                    >
+                      <CalendarPlus :size="11" />
+                      <span>加日历</span>
+                    </a>
+                    <button
+                      v-if="ev.id"
+                      @click="toggleSelect(ev.id)"
+                      class="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 transition-colors"
+                      :class="isSelected(ev.id)
+                        ? 'border-ink bg-ink font-medium text-white'
+                        : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
+                    >
+                      <Check v-if="isSelected(ev.id)" :size="11" />
+                      <Plus v-else :size="11" />
+                      <span>{{ isSelected(ev.id) ? '已入行程' : '加入行程' }}</span>
+                    </button>
+                  </div>
                 </div>
 
-                <!-- 元信息：地点 + 价格 -->
-                <div class="mt-1 flex items-center gap-1.5 text-[13px]">
+                <!-- 元信息：地点 + 高德地图 + 价格 -->
+                <div class="mt-1.5 flex items-center gap-1.5 text-[13px]">
                   <MapPin class="flex-shrink-0 text-muted-soft" :size="13" />
                   <span class="truncate text-muted">{{ ev.venue || '未指定场馆 / 线上' }}</span>
+                  <a
+                    v-if="ev.map_url"
+                    :href="ev.map_url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex flex-shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-accent-blue hover:bg-accent-blue/10"
+                    title="在高德地图中查看位置"
+                  >
+                    <Navigation :size="10" />
+                    <span>地图</span>
+                  </a>
                   <span class="ml-auto flex-shrink-0 pl-3 text-[13px] font-semibold" :class="priceClass(ev)">
                     {{ priceLabel(ev) }}
                   </span>
@@ -233,13 +398,48 @@
         </ul>
       </section>
     </div>
+
+    <!-- 底部悬浮行程工具条 -->
+    <div
+      v-if="selectedIds.length > 0"
+      class="fixed bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-3 rounded-full border border-hairline bg-ink px-4 py-2 text-white shadow-lg"
+    >
+      <span class="text-[12px] font-medium">已选 {{ selectedIds.length }} 场活动</span>
+      <button
+        @click="openSelectedCombo"
+        class="rounded-full bg-white px-3 py-1 text-[12px] font-semibold text-ink transition-opacity hover:opacity-90"
+      >
+        生成约伴行程卡
+      </button>
+      <button
+        @click="selectedIds = []"
+        class="text-[11px] text-white/70 hover:text-white"
+      >
+        清空
+      </button>
+    </div>
+
+    <!-- 约伴行程卡弹窗 -->
+    <ComboModal
+      :open="comboOpen"
+      :loading="comboLoading"
+      :errorMsg="comboError"
+      :plan="comboPlan"
+      :canShuffle="comboMode === 'auto'"
+      @close="comboOpen = false"
+      @shuffle="shuffleAutoCombo"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onActivated, watch } from 'vue'
-import { ChevronRight, Clock, MapPin, RefreshCw, Search } from 'lucide-vue-next'
-import { api, type GroupedEventsResponse, type EventItem } from '../api/client'
+import {
+  CalendarPlus, Check, ChevronRight, Clock, CloudRain, MapPin,
+  Navigation, Plus, RefreshCw, Rss, Search, Sparkles,
+} from 'lucide-vue-next'
+import ComboModal from '../components/ComboModal.vue'
+import { api, type GroupedEventsResponse, type EventItem, type WeekendWeather, type ComboPlanResponse } from '../api/client'
 
 const props = defineProps<{
   city: string
@@ -249,15 +449,27 @@ const loading = ref(false)
 const data = ref<GroupedEventsResponse | null>(null)
 
 const selectedCategory = ref('ALL')
+const selectedDistrict = ref<string | null>(null)
 const selectedPriceTier = ref<string | null>(null)
 const onlyEndingSoon = ref(false)
-const priceTiers = ref<Array<{id:string;label:string}>>([])
+const priceTiers = ref<Array<{ id: string; label: string }>>([])
 const onlyGoods = ref(false)
+const indoorFirst = ref(false)
 const searchKeyword = ref('')
 const activeSubTab = ref('all')
 
-// 品类目录来自后端 /api/presets，与「配置渠道」页的推送品类偏好是同一套 key，
-// 保证两处说的是同一件事。
+const brokenCovers = ref<Record<string, boolean>>({})
+const calCopied = ref(false)
+
+// 行程勾选与弹窗
+const selectedIds = ref<number[]>([])
+const comboOpen = ref(false)
+const comboLoading = ref(false)
+const comboError = ref('')
+const comboPlan = ref<ComboPlanResponse | null>(null)
+const comboMode = ref<'auto' | 'manual'>('auto')
+const comboOffset = ref(0)
+
 const genreLabels = ref<Record<string, string>>({})
 const genreOrder = ref<string[]>([])
 
@@ -268,6 +480,101 @@ const categories = computed(() => {
   }
   return pills
 })
+
+const districtOptions = computed(() => data.value?.districts || [])
+
+const firstWeekendRainTip = computed(() => {
+  const w = data.value?.weekends?.[0]?.weather
+  if (!w || !w.rainy) return ''
+  return w.tip || '建议优先选择室内展馆或沙龙'
+})
+
+const calendarSubUrl = computed(() =>
+  api.buildCalendarUrl({
+    city: props.city,
+    genre: selectedCategory.value,
+    district: selectedDistrict.value || undefined,
+  })
+)
+
+const rssFeedUrl = computed(() =>
+  api.buildRssUrl({
+    city: props.city,
+    genre: selectedCategory.value,
+    district: selectedDistrict.value || undefined,
+  })
+)
+
+async function copyCalendarLink() {
+  const full = `${window.location.origin}${calendarSubUrl.value}`
+  try {
+    await navigator.clipboard.writeText(full)
+    calCopied.value = true
+    window.setTimeout(() => { calCopied.value = false }, 2000)
+  } catch {
+    window.open(calendarSubUrl.value, '_blank')
+  }
+}
+
+function eventKey(ev: EventItem) {
+  return `${ev.id || ''}-${ev.name}-${ev.start_date}`
+}
+
+function showCover(ev: EventItem) {
+  return Boolean(ev.cover_url) && !brokenCovers.value[ev.cover_url!]
+}
+
+function markCoverBroken(ev: EventItem) {
+  if (ev.cover_url) {
+    brokenCovers.value = { ...brokenCovers.value, [ev.cover_url]: true }
+  }
+}
+
+function isSelected(id?: number) {
+  return typeof id === 'number' && selectedIds.value.includes(id)
+}
+
+function toggleSelect(id: number) {
+  if (selectedIds.value.includes(id)) {
+    selectedIds.value = selectedIds.value.filter(x => x !== id)
+  } else {
+    if (selectedIds.value.length >= 4) {
+      selectedIds.value = [...selectedIds.value.slice(1), id]
+    } else {
+      selectedIds.value = [...selectedIds.value, id]
+    }
+  }
+}
+
+async function openAutoCombo() {
+  comboMode.value = 'auto'
+  comboOffset.value = 0
+  comboOpen.value = true
+  await runComboPlan({ city: props.city, district: selectedDistrict.value || undefined, offset: 0 })
+}
+
+async function shuffleAutoCombo() {
+  comboOffset.value += 1
+  await runComboPlan({ city: props.city, district: selectedDistrict.value || undefined, offset: comboOffset.value })
+}
+
+async function openSelectedCombo() {
+  comboMode.value = 'manual'
+  comboOpen.value = true
+  await runComboPlan({ city: props.city, event_ids: selectedIds.value })
+}
+
+async function runComboPlan(payload: { city?: string; event_ids?: number[]; district?: string; offset?: number }) {
+  comboLoading.value = true
+  comboError.value = ''
+  try {
+    comboPlan.value = await api.planCombo(payload)
+  } catch (e: any) {
+    comboError.value = e.message || '生成行程失败'
+  } finally {
+    comboLoading.value = false
+  }
+}
 
 function labelOf(genre: string) {
   return genreLabels.value[genre] || '其他'
@@ -294,7 +601,6 @@ async function loadGenres() {
 async function loadPriceTiers() {
   try {
     const res = await api.getPriceTiers()
-    // 「价格待核实」不做成筛选按钮: 它占 80%, 点它等于「几乎全部」, 没有筛选意义
     priceTiers.value = (res.tiers || []).filter(t => t.id !== 'unknown')
   } catch (e) {
     console.error('加载价格档位失败', e)
@@ -305,7 +611,6 @@ async function loadData() {
   loading.value = true
   try {
     data.value = await api.getGroupedEvents(props.city)
-    // 默认停在「全部」，不自动跳到某个周末 —— 打开页面先看到完整清单。
     if (!subTabs.value.some(t => t.id === activeSubTab.value)) {
       activeSubTab.value = 'all'
     }
@@ -317,11 +622,11 @@ async function loadData() {
 }
 
 watch(() => props.city, () => {
+  selectedDistrict.value = null
+  selectedIds.value = []
   loadData()
 })
 
-// 目录类是静态数据，只拉一次；首屏 onMounted 与 onActivated 都会触发，
-// 用标志位去重，避免 KeepAlive 下重复请求。
 let catalogLoaded = false
 let dataLoaded = false
 
@@ -348,7 +653,6 @@ onActivated(() => {
   loadDataOnce()
 })
 
-// 扁平统计
 const allEvents = computed(() => {
   if (!data.value) return []
   const list: EventItem[] = []
@@ -356,7 +660,6 @@ const allEvents = computed(() => {
   list.push(...data.value.longrun)
   list.push(...data.value.expo)
   list.push(...data.value.unplaced)
-  // 去重
   const seen = new Set<string>()
   return list.filter(e => {
     const k = `${e.name}-${e.start_date}`
@@ -370,12 +673,19 @@ const freeCount = computed(() => allEvents.value.filter(e => e.price_tier === 'f
 
 const subTabs = computed(() => {
   if (!data.value) return []
-  // 「全部」永远是第一个且默认选中: 用户打开页面应该先看到完整清单,
-  // 而不是被默认钉在第一个周末上。
-  const tabs = [{ id: 'all', label: '全部', count: allEvents.value.length,
-                  items: allEvents.value, kind: 'all' }]
+  const tabs: Array<{ id: string; label: string; tabLabel?: string; count: number; items: EventItem[]; kind: string; weather?: WeekendWeather | null }> = [
+    { id: 'all', label: '全部', count: allEvents.value.length, items: allEvents.value, kind: 'all' },
+  ]
   data.value.weekends.forEach((w, idx) => {
-    tabs.push({ id: `w${idx}`, label: w.label, tabLabel: formatTabLabel(w.label), count: w.items.length, items: w.items, kind: 'weekend' })
+    tabs.push({
+      id: `w${idx}`,
+      label: w.label,
+      tabLabel: formatTabLabel(w.label),
+      count: w.items.length,
+      items: w.items,
+      kind: 'weekend',
+      weather: w.weather,
+    })
   })
   if (data.value.longrun.length > 0) {
     tabs.push({ id: 'longrun', label: '持续展出', count: data.value.longrun.length, items: data.value.longrun, kind: 'longrun' })
@@ -389,7 +699,6 @@ const subTabs = computed(() => {
   return tabs
 })
 
-// 根据当前 subTab 和条件过滤
 const currentTabEvents = computed(() => {
   const current = subTabs.value.find(s => s.id === activeSubTab.value)
   return current ? current.items : []
@@ -397,6 +706,9 @@ const currentTabEvents = computed(() => {
 
 function matchesFilters(ev: EventItem) {
   if (selectedCategory.value !== 'ALL' && ev.genre !== selectedCategory.value) {
+    return false
+  }
+  if (selectedDistrict.value && ev.district !== selectedDistrict.value) {
     return false
   }
   if (selectedPriceTier.value && ev.price_tier !== selectedPriceTier.value) {
@@ -410,15 +722,20 @@ function matchesFilters(ev: EventItem) {
   }
   if (searchKeyword.value.trim()) {
     const q = searchKeyword.value.trim().toLowerCase()
-    const text = `${ev.name} ${ev.venue} ${ev.note || ''}`.toLowerCase()
+    const text = `${ev.name} ${ev.venue} ${ev.district || ''} ${ev.note || ''}`.toLowerCase()
     if (!text.includes(q)) return false
   }
   return true
 }
 
-const filteredEvents = computed(() => currentTabEvents.value.filter(matchesFilters))
+function sortEvents(list: EventItem[]) {
+  if (!indoorFirst.value) return list
+  const rank = (ev: EventItem) => (ev.indoor === true ? 0 : ev.indoor === null ? 1 : 2)
+  return [...list].sort((a, b) => rank(a) - rank(b))
+}
 
-// 顶部一句话概览
+const filteredEvents = computed(() => sortEvents(currentTabEvents.value.filter(matchesFilters)))
+
 const summaryLine = computed(() => {
   if (!data.value) return `正在汇总 ${props.city} 的周末活动情报`
   const parts = [
@@ -429,30 +746,27 @@ const summaryLine = computed(() => {
   return `${parts.join(' · ')}　基准日 ${data.value.today}`
 })
 
-// 分组：周末标签拆成「日期 / 星期」，其余视图给语义化标题
 const displayGroups = computed(() => {
   const current = subTabs.value.find(s => s.id === activeSubTab.value)
   if (!current) return []
 
-  // 「全部」视图: 按来源子视图再分组, 保留每个周末的日期标题,
-  // 避免把 5 个周末混成一个长列表。
   if (current.kind === 'all') {
-    const groups: Array<{ key: string; title: string; subtitle: string; items: EventItem[] }> = []
+    const groups: Array<{ key: string; title: string; subtitle: string; weather?: WeekendWeather | null; items: EventItem[] }> = []
     for (const w of data.value!.weekends) {
-      const items = w.items.filter(matchesFilters)
+      const items = sortEvents(w.items.filter(matchesFilters))
       if (!items.length) continue
       const parsed = splitWeekendLabel(w.label)
-      groups.push({ key: 'all-' + w.label, title: parsed.dates, subtitle: parsed.weekdays, items })
+      groups.push({ key: 'all-' + w.label, title: parsed.dates, subtitle: parsed.weekdays, weather: w.weather, items })
     }
-    const longrun = data.value!.longrun.filter(matchesFilters)
+    const longrun = sortEvents(data.value!.longrun.filter(matchesFilters))
     if (longrun.length) {
-      groups.push({ key: 'all-longrun', title: '持续展出', subtitle: '长档期展览 · 随时可去', items: longrun })
+      groups.push({ key: 'all-longrun', title: '持续展出', subtitle: '长档期活动 · 随时可去', items: longrun })
     }
-    const expo = data.value!.expo.filter(matchesFilters)
+    const expo = sortEvents(data.value!.expo.filter(matchesFilters))
     if (expo.length) {
       groups.push({ key: 'all-expo', title: '博览会', subtitle: '行业展会速览', items: expo })
     }
-    const unplaced = data.value!.unplaced.filter(matchesFilters)
+    const unplaced = sortEvents(data.value!.unplaced.filter(matchesFilters))
     if (unplaced.length) {
       groups.push({ key: 'all-unplaced', title: '其他', subtitle: '日期未归入周末', items: unplaced })
     }
@@ -465,6 +779,7 @@ const displayGroups = computed(() => {
       key: current.id,
       title: parsed.dates,
       subtitle: parsed.weekdays,
+      weather: current.weather,
       items: filteredEvents.value,
     }]
   }
@@ -472,7 +787,7 @@ const displayGroups = computed(() => {
     return [{
       key: current.id,
       title: '持续展出',
-      subtitle: '长档期展览 · 随时可去',
+      subtitle: '长档期活动 · 随时可去',
       items: filteredEvents.value,
     }]
   }
@@ -492,8 +807,6 @@ const displayGroups = computed(() => {
   }]
 })
 
-// 「本周末可去」角标只在非周末分组里显示: 周末分组本身就是本周末, 标了是冗余。
-// 「全部」视图混合了周末和长档期, 所以也要标。
 const isWeekendGroup = computed(() => {
   const current = subTabs.value.find(s => s.id === activeSubTab.value)
   return current ? current.kind === 'weekend' : false
@@ -506,7 +819,6 @@ function weekdayCn(raw: string) {
 }
 
 function formatTabLabel(label: string) {
-  // "11/7（六） · 11/8（日）" → "11/7 周六"
   const first = (label || '').split(' · ')[0] || ''
   const md = (first.match(/(\d+)\/(\d+)/) || [])[0] || first
   const wd = (first.match(/（(.*?)）/) || [])[1] || ''
@@ -514,7 +826,6 @@ function formatTabLabel(label: string) {
 }
 
 function splitWeekendLabel(label: string) {
-  // 后端格式："11/7（六） · 11/8（日）" → "11月7日" + "星期六"
   const parts = (label || '').split(' · ').filter(Boolean)
   if (parts.length === 0) return { dates: '本周末', weekdays: '' }
 
@@ -526,7 +837,6 @@ function splitWeekendLabel(label: string) {
     .map(p => weekdayCn((p.match(/（(.*?)）/) || [])[1] || ''))
     .filter(Boolean)
 
-  // 首日即今天时，用「今天」做分组头
   const today = data.value?.today || ''
   const todayMD = today.length >= 10 ? `${Number(today.slice(5, 7))}月${Number(today.slice(8, 10))}日` : ''
   const isToday = todayMD && dates[0] === todayMD
@@ -551,7 +861,6 @@ function categoryInitial(genre: string) {
 }
 
 function thumbClass(genre: string) {
-  // 每个品类一组低饱和底色，替代缺失的缩略图
   const palette: Record<string, string> = {
     anime: 'bg-gradient-to-br from-[#fdf0f4] to-[#f4dae3]',
     tech: 'bg-gradient-to-br from-[#eef1f6] to-[#dbe2ec]',

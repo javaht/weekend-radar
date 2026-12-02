@@ -84,7 +84,7 @@ jobs:
         run: |
           docker logs radar-ci > /tmp/container.log 2>&1
           cat /tmp/container.log
-          if grep -qE "Traceback \(most recent call last\)|ERROR:" /tmp/container.log; then
+          if grep -qE "panicked at|ERROR:" /tmp/container.log; then
             echo "容器日志中存在异常"
             exit 1
           fi

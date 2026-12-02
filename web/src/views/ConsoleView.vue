@@ -19,6 +19,12 @@
           <div class="min-w-0 overflow-hidden">
             <div class="flex flex-wrap items-center gap-x-2 text-[12px]">
               <span class="font-semibold text-ink">{{ s.effective_city }}</span>
+              <span
+                class="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                :class="s.task_type === 'digest' ? 'bg-accent-blue/10 text-accent-blue' : 'bg-white text-muted border border-hairline'"
+              >
+                {{ s.task_type === 'digest' ? '周末精选' : '日常采集' }}
+              </span>
               <span class="text-muted">{{ freqLabel(s) }} {{ s.time }}</span>
               <span class="text-muted-soft">下次 {{ nextRunText(s.next_run) }}</span>
             </div>
@@ -34,7 +40,14 @@
       </div>
       <p v-else class="mt-4 text-[12px] text-muted-soft">还没有定时任务，保存后立即生效</p>
 
-      <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-4">
+        <div>
+          <label class="field-label">任务类型</label>
+          <select v-model="schedule.task_type" class="field">
+            <option value="run">日常采集 + 差分推送</option>
+            <option value="digest">本周末精选速览</option>
+          </select>
+        </div>
         <div>
           <label class="field-label">频率</label>
           <select v-model="schedule.mode" class="field">
@@ -70,11 +83,21 @@
         </button>
       </div>
 
-      <div class="mt-4 flex items-center justify-between gap-4 border-t border-hairline pt-4">
-        <p class="min-w-0 text-[12px] text-muted-soft">
-          {{ schedules.length ? '同城已存在的定时会被覆盖更新' : '保存后按设定时间自动执行' }}
-        </p>
-        <div class="flex flex-shrink-0 items-center gap-2">
+      <div class="mt-4 flex flex-wrap items-center justify-between gap-4 border-t border-hairline pt-4">
+        <div class="flex flex-wrap items-center gap-2">
+          <p class="min-w-0 text-[12px] text-muted-soft">
+            {{ schedules.length ? '同城同类型定时会覆盖更新（采集与周末精选可并存）' : '保存后按设定时间自动执行' }}
+          </p>
+          <button
+            type="button"
+            @click="addThursdayDigestPreset"
+            :disabled="scheduleLoading || scheduleSaving"
+            class="tactile-button rounded-lg border border-hairline bg-white px-2.5 py-1 text-[11px] text-accent-blue transition-colors hover:border-accent-blue/40 disabled:opacity-50"
+          >
+            + 一键添加周四 20:00 周末精选
+          </button>
+        </div>
+        <div class="flex flex-shrink-0 flex-wrap items-center gap-2">
           <button
             @click="saveSchedule"
             :disabled="scheduleLoading || scheduleSaving"
@@ -82,6 +105,14 @@
           >
             <span v-if="scheduleSaving" class="h-3 w-3 animate-spin rounded-full border-2 border-muted border-t-transparent"></span>
             <span>{{ scheduleSaving ? '保存中…' : (scheduleSaved ? '已保存' : '保存定时任务') }}</span>
+          </button>
+          <button
+            @click="handleDigest"
+            :disabled="isBusy || props.taskStatus.running"
+            class="tactile-button flex h-[38px] items-center gap-1.5 rounded-xl border border-hairline bg-white px-3.5 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:cursor-not-allowed disabled:opacity-50"
+            title="从现有活动库生成并推送「本周末去哪儿」精选速览"
+          >
+            <span>推送本周末精选</span>
           </button>
           <button
             @click="handleRun"
@@ -173,6 +204,7 @@ const schedule = ref({
   mode: 'daily' as 'daily' | 'weekly',
   time: '09:00',
   weekdays: [1, 2, 3, 4, 5, 6, 7] as number[],
+  task_type: 'run' as 'run' | 'digest',
 })
 const scheduleLoading = ref(false)
 const scheduleSaving = ref(false)
@@ -244,6 +276,7 @@ async function saveSchedule() {
       time: schedule.value.time,
       weekdays: schedule.value.weekdays,
       city: scheduleCity.value,
+      task_type: schedule.value.task_type,
     })
     schedules.value = res.items || []
     scheduleSaved.value = true
@@ -253,6 +286,53 @@ async function saveSchedule() {
     alert(e.message)
   } finally {
     scheduleSaving.value = false
+  }
+}
+
+async function addThursdayDigestPreset() {
+  scheduleSaving.value = true
+  scheduleSaved.value = false
+  try {
+    const res = await api.saveSchedule({
+      mode: 'weekly',
+      time: '20:00',
+      weekdays: [4],
+      city: scheduleCity.value,
+      task_type: 'digest',
+    })
+    schedules.value = res.items || []
+    scheduleSaved.value = true
+    if (scheduleSavedTimer) clearTimeout(scheduleSavedTimer)
+    scheduleSavedTimer = window.setTimeout(() => { scheduleSaved.value = false }, 2000)
+  } catch (e: any) {
+    alert(e.message)
+  } finally {
+    scheduleSaving.value = false
+  }
+}
+
+async function handleDigest() {
+  isBusy.value = true
+  try {
+    await api.triggerDigest({ city: scheduleCity.value })
+    emit('task-finished')
+    if (statusTimer) clearInterval(statusTimer)
+    let tries = 0
+    statusTimer = window.setInterval(async () => {
+      tries += 1
+      try {
+        const s = await api.getStatus()
+        if (s.running || tries > 20) {
+          if (statusTimer) { clearInterval(statusTimer); statusTimer = null }
+          isBusy.value = false
+          emit('task-finished')
+        }
+      } catch {}
+    }, 500)
+  } catch (e: any) {
+    isBusy.value = false
+    alert(e.message)
+    emit('task-finished')
   }
 }
 

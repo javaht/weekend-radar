@@ -5,6 +5,10 @@ export interface EventItem {
   start_date: string
   end_date: string
   venue: string
+  district?: string
+  cover_url?: string
+  map_url?: string
+  indoor?: boolean | null
   price_text: string
   is_free: boolean | null
   category: string
@@ -22,10 +26,36 @@ export interface EventItem {
   extra?: Record<string, any>
 }
 
+export interface WeatherDay {
+  date: string
+  weekday?: string
+  code?: number | null
+  label: string
+  icon: string
+  temp_min: number | null
+  temp_max: number | null
+  precip_prob?: number | null
+  is_rainy: boolean
+}
+
+export interface WeekendWeather {
+  days: WeatherDay[]
+  summary: string
+  rainy: boolean
+  tip: string
+}
+
 export interface WeekendGroup {
   label: string
+  dates?: string[]
+  weather?: WeekendWeather | null
   count: number
   items: EventItem[]
+}
+
+export interface DistrictCount {
+  name: string
+  count: number
 }
 
 export interface GroupedEventsResponse {
@@ -35,6 +65,8 @@ export interface GroupedEventsResponse {
   today: string
   window_days: number
   total_active: number
+  districts?: DistrictCount[]
+  weather_available?: boolean
   weekends: WeekendGroup[]
   longrun: EventItem[]
   expo: EventItem[]
@@ -66,7 +98,57 @@ export interface ScheduleItem {
   weekdays: number[]
   city: string
   effective_city: string
+  task_type?: 'run' | 'digest'
   next_run?: string | null
+}
+
+export interface SourceHealthItem {
+  name: string
+  last_ok: boolean
+  last_count: number
+  last_err: string
+  last_run_date: string
+  total_runs: number
+  ok_runs: number
+  zero_streak: number
+  success_rate: number
+  warn_zero: boolean
+}
+
+export interface SourceHealthResponse {
+  runs_analyzed: number
+  sources: SourceHealthItem[]
+}
+
+export interface ComboPlanItem {
+  id?: number | null
+  slot: string
+  name: string
+  start_date: string
+  end_date: string
+  venue: string
+  district: string
+  price: string
+  genre: string
+  genre_label: string
+  indoor: boolean | null
+  url: string
+  map_url: string
+  note: string
+}
+
+export interface ComboPlanResponse {
+  city: string
+  date_label: string
+  district: string
+  districts: string[]
+  cross_district: boolean
+  district_note: string
+  weather_summary: string
+  weather_tip: string
+  budget_hint: string
+  items: ComboPlanItem[]
+  share_text: string
 }
 
 export interface SourceProbeItem {
@@ -130,9 +212,34 @@ export const api = {
     }),
   getGroupedEvents: (city?: string) => request<GroupedEventsResponse>(`/api/events/grouped${city ? `?city=${encodeURIComponent(city)}` : ''}`),
   getStats: () => request<any>('/api/events/stats'),
+  getSourceHealth: (limitRuns = 10) => request<SourceHealthResponse>(`/api/sources/health?limit_runs=${limitRuns}`),
   getRuns: (limit = 20, offset = 0) => request<{ total: number; items: any[] }>(`/api/runs?limit=${limit}&offset=${offset}`),
   getReports: () => request<{ reports: any[] }>('/api/reports'),
   getReportContent: (date: string) => request<{ date: string; content: string }>(`/api/reports/${date}`),
+  planCombo: (payload: { city?: string; event_ids?: number[]; district?: string; offset?: number }) =>
+    request<ComboPlanResponse>('/api/plan/combo', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  buildCalendarUrl: (params: { city?: string; genre?: string; district?: string; weekend_only?: boolean; event_ids?: number[] }) => {
+    const sp = new URLSearchParams()
+    if (params.city) sp.set('city', params.city)
+    if (params.genre && params.genre !== 'ALL') sp.set('genre', params.genre)
+    if (params.district) sp.set('district', params.district)
+    if (params.weekend_only) sp.set('weekend_only', 'true')
+    if (params.event_ids && params.event_ids.length) sp.set('event_ids', params.event_ids.join(','))
+    const q = sp.toString()
+    return `/api/calendar.ics${q ? `?${q}` : ''}`
+  },
+  buildRssUrl: (params: { city?: string; genre?: string; district?: string }) => {
+    const sp = new URLSearchParams()
+    if (params.city) sp.set('city', params.city)
+    if (params.genre && params.genre !== 'ALL') sp.set('genre', params.genre)
+    if (params.district) sp.set('district', params.district)
+    const q = sp.toString()
+    return `/api/feed.xml${q ? `?${q}` : ''}`
+  },
+  eventCalendarUrl: (id: number) => `/api/events/${id}/calendar.ics`,
   getConfig: () => request<{ sections: Record<string, any>; sources: Record<string, string> }>('/api/config'),
   revealSecret: (section = 'llm', key = 'key') =>
     request<{ value: string; configured: boolean }>(`/api/config/secret?section=${section}&key=${key}`),
@@ -152,12 +259,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  triggerDigest: (payload: { city?: string; dry_run?: boolean; refresh?: boolean }) =>
+    request<any>('/api/radar/digest', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   stopRun: () =>
     request<{ message: string }>('/api/radar/stop', {
       method: 'POST',
     }),
   getSchedules: () => request<{ items: ScheduleItem[] }>('/api/radar/schedules'),
-  saveSchedule: (payload: { mode: string; time: string; weekdays: number[]; city: string }) =>
+  saveSchedule: (payload: { mode: string; time: string; weekdays: number[]; city: string; task_type?: string }) =>
     request<{ items: ScheduleItem[] }>('/api/radar/schedules', {
       method: 'PUT',
       body: JSON.stringify(payload),

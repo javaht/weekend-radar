@@ -1,34 +1,40 @@
 # 周末活动雷达 (Weekend Radar)
 
-按周末维度扫描指定城市的线下活动（展会/漫展/市集、技术沙龙、大中型博览会），
+纯 Rust 原生单二进制实现（Tokio + Axum + Reqwest + Rusqlite），按周末维度扫描指定城市的线下活动（展会/漫展/市集、技术沙龙、大中型博览会），
 写入 Markdown 日报，用 SQLite 记住历史以计算「新增 / 取消 / 改地址 / 降价」，
 有变化时通过轻量 Webhook 推送至 **飞书 / 企业微信 / 钉钉 / Bark / Telegram / Server酱 / PushDeer**。
 
-## 一条命令
+## 构建与运行
 
 ```bash
-python3 run.py --run
+# 编译 Release 二进制（无需 Python 运行时）
+cargo build --release
+
+# 正式运行（默认读取当前目录或可执行文件所在目录的 config.ini）
+./target/release/weekend-radar --run
 ```
 
 其余模式与快捷参数：
 
 ```bash
-python3 run.py                                  # 默认 --plan：抓取+提取+打印，不写库不推送（安全）
-python3 run.py --city 上海 --probe               # 切换城市并执行逐源健康表 + LLM 协议探测
-python3 run.py --city 深圳 --provider deepseek --channel feishu --run
-python3 run.py --self-test                      # 离线自测，不联网、不需要配置
-python3 run.py --run --dry-run                  # 全流程但不推送（首次上线用）
-python3 run.py --serve                          # Web 控制台（默认仅绑 127.0.0.1:8000）
+./target/release/weekend-radar                                  # 默认 --plan：抓取+提取+打印，不写库不推送（安全）
+./target/release/weekend-radar --city 上海 --probe               # 切换城市并执行逐源健康表 + LLM 协议探测
+./target/release/weekend-radar --city 深圳 --provider deepseek --channel feishu --run
+./target/release/weekend-radar --self-test                      # 离线自测，不联网、不需要配置
+./target/release/weekend-radar --run --dry-run                  # 全流程但不推送（首次上线用）
+./target/release/weekend-radar --weekend-digest                 # 推送「本周末去哪儿」精选速览（含周末天气与临近截止）
+./target/release/weekend-radar --serve                          # Web 控制台（默认仅绑 127.0.0.1:8000）
+./target/release/weekend-radar --mcp                            # 启动零依赖 MCP Server (JSON-RPC 2.0 over stdio)
 ```
 
-退出码：`0` 成功｜`1` 自测或探测失败｜`2` 参数/配置问题｜`3` 推送失败。
+退出码：`0` 成功｜`1` 自测或探测失败｜`2` 参数/配置问题｜`3` 推送失败｜`4` 协作式中止。
 
 ## Web 控制台的安全边界
 
 `--serve` **默认只绑 `127.0.0.1`**，浏览器打开 `http://127.0.0.1:8000` 即可。
 控制台能改配置、跑任务、发推送，没有登录态，所以：
 
-- 确需对外暴露时：`python3 run.py --serve --host 0.0.0.0` 并**同时**设置
+- 确需对外暴露时：`./target/release/weekend-radar --serve --host 0.0.0.0` 并**同时**设置
   `RADAR_WRITE_TOKEN`，所有写接口需带 `X-Radar-token: <该值>` 头；
   未配置 token 且对外暴露时写接口一律 403。CORS 只放行本机来源，
   可用 `RADAR_CORS_ORIGINS` 追加白名单。
@@ -72,30 +78,17 @@ docker run --rm \
   weekend-radar --run
 ```
 
-## 部署（实测：Ubuntu 24.04 / Python 3.12 / 已部署在 /root/weekend-radar）
+## 部署与定时任务
 
-```bash
-ssh root@<server>
-mkdir -p /root/weekend-radar
-# 上传后：
-cd /root/weekend-radar
-python3 run.py --self-test
-python3 run.py --probe          # ★ 这一步的红绿表决定哪些源该开
-python3 run.py --plan
-python3 run.py --run --dry-run
-```
-
-**无需建 venv**：这台机器的 `python3` 是 `/opt/mamba/bin/python3`（conda 环境），
-`requests` 已随环境自带（2.32.3），PEP 668 只约束 `/usr/lib/python3.12`，不影响它。
-如果换到纯系统 Python 的机器，再按 PEP 668 建 venv。
+编译后仅需单个可执行文件 `weekend-radar` + `config.ini` + `web/dist` 即可部署运行，零 Python 运行时依赖。
 
 定时：
 
 ```cron
-0 9 * * * cd /root/weekend-radar && python3 run.py --run >> data/cron.log 2>&1
+0 9 * * * cd /root/weekend-radar && ./weekend-radar --run >> data/cron.log 2>&1
 ```
 
-也可以直接 `python3 run.py --install-cron` 让程序自己写 crontab（见下）。
+也可以直接 `./target/release/weekend-radar --install-cron` 让程序自己写 crontab。
 
 ## LLM：走本机 Magic 网关
 
@@ -177,6 +170,25 @@ HTML 页面交给 LLM 提取，因为给 18 个站点各写一套选择器，等
 | 小红书 / 微博超话 | ❌ | 登录墙，未实现 |
 
 **换网络之后这张表会变**，以那台机器上 `--probe` 的结果为准。
+
+## 日历订阅、RSS 与 MCP 接入
+
+启动 Web 服务（`./target/release/weekend-radar --serve`）后，直接提供以下标准订阅与开放入口：
+
+- **iCalendar 日历订阅（`.ics`）**：`http://127.0.0.1:8000/api/calendar.ics?city=深圳`（支持 `genre` / `district` / `weekend_only=true` 过滤，可直接在 Apple 日历 / Google 日历 / 飞书日历订阅）。
+- **RSS 2.0 订阅源**：`http://127.0.0.1:8000/api/feed.xml?city=深圳`
+- **零依赖 MCP Server（stdio）**：在任意支持 MCP 的 AI 客户端（Claude Desktop / Cursor / Antigravity 等）添加如下配置，即可直接对话查询本地活动库、周末天气与顺路行程：
+
+```json
+{
+  "mcpServers": {
+    "weekend-radar": {
+      "command": "/path/to/weekend-radar/target/release/weekend-radar",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
 
 ## 已知边界
 

@@ -1,5 +1,4 @@
-__pycache__/
-*.py[cod]
+/target/
 .DS_Store
 data/*.sqlite*
 data/*.db*
@@ -7,10 +6,10 @@ data/*.log
 data/reports/*.md
 # 定时任务为运行时状态：不同机器/不同部署各自维护，不入库
 data/schedule*
-tests/_selftest*
+data/weather_cache.json
+data/_selftest*
 .env
 config.local.ini
 web/node_modules/
 # 前端构建产物：由 `cd web && npm run build` 生成，不入库
 web/dist/
-

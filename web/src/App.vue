@@ -26,7 +26,7 @@
         <div class="flex items-center gap-2">
           <span>Weekend Radar 周末活动雷达</span>
           <span>·</span>
-          <span>Vue 3 + FastAPI 全栈架构</span>
+          <span>Vue 3 + Rust 全栈架构</span>
         </div>
         <div class="flex items-center gap-3 font-mono text-[11px] text-muted-soft">
           <span>零重型爬虫框架</span>
@@ -44,6 +44,7 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import HeaderNav from './components/HeaderNav.vue'
 import IntelView from './views/IntelView.vue'
+import InsightsView from './views/InsightsView.vue'
 import ConsoleView from './views/ConsoleView.vue'
 import SettingsView from './views/SettingsView.vue'
 import { api, type TaskStatus } from './api/client'
@@ -63,6 +64,7 @@ const taskStatus = ref<TaskStatus>({
 })
 
 const currentViewComponent = computed(() => {
+  if (activeTab.value === 'insights') return InsightsView
   if (activeTab.value === 'console') return ConsoleView
   if (activeTab.value === 'settings') return SettingsView
   return IntelView

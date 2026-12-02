@@ -1,5 +1,4 @@
 # ---------- 第一阶段：构建前端 ----------
-# web/dist 被 .gitignore 排除，CI / 全新克隆里没有现成产物，所以镜像内自己构建。
 FROM node:20-alpine AS web
 
 WORKDIR /web
@@ -8,28 +7,32 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
+# ---------- 第二阶段：构建 Rust 二进制 ----------
+FROM rust:1-bookworm AS builder
 
-# ---------- 第二阶段：运行时镜像 ----------
-FROM python:3.12-slim
+WORKDIR /src
+COPY Cargo.toml Cargo.lock* ./
+COPY src/ ./src/
+RUN cargo build --release
 
-ENV TZ=Asia/Shanghai \
-    PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+# ---------- 第三阶段：运行时镜像 ----------
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV TZ=Asia/Shanghai
 
 WORKDIR /app
 
-COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt \
-    && mkdir -p /app/data/reports
-
-COPY . /app
-
-# 前端产物由 web 阶段提供，覆盖仓库里可能存在的旧 dist
+COPY --from=builder /src/target/release/weekend-radar /app/weekend-radar
 COPY --from=web /web/dist /app/web/dist
+COPY config.ini /app/config.ini
+COPY docs /app/docs
+RUN mkdir -p /app/data/reports
 
 VOLUME ["/app/data"]
 
-ENTRYPOINT ["python3", "run.py"]
-# 默认 --plan 是只读模式（不写库、不推送）。正式采集需显式传 --run，
-# 例如: docker run ... weekend-radar --run
+ENTRYPOINT ["/app/weekend-radar"]
 CMD ["--plan"]
