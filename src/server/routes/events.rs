@@ -1,13 +1,14 @@
 //! 活动查询、周末分组、天气、源健康、历史批次与报告接口。
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Datelike, Local, NaiveDate};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::{Path as FsPath, PathBuf};
 
 use crate::core::config::abspath;
 use crate::core::genre::genre_of;
@@ -16,6 +17,7 @@ use crate::core::models::{price_tier, price_tier_label, Event};
 use crate::core::render::build_layout;
 use crate::core::timerange::{event_weekend_dates, parse_date, weekend_groups};
 use crate::core::weather::{fetch_city_weather, summarize_weekend_weather};
+use crate::server::auth::require_write;
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
 
@@ -306,21 +308,112 @@ pub async fn list_reports(State(st): State<AppState>) -> Response {
     Json(json!({ "reports": files })).into_response()
 }
 
-pub async fn get_report_content(State(st): State<AppState>, Path(date): Path<String>) -> Response {
-    if date.contains("..") || date.contains('/') || date.contains('\\') {
-        return api_err(StatusCode::BAD_REQUEST, "非法文件名");
+fn resolve_report_path(out_dir: &FsPath, raw: &str) -> Result<PathBuf, (StatusCode, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err((StatusCode::BAD_REQUEST, "非法文件名".into()));
     }
+    let valid_chars = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !valid_chars {
+        return Err((StatusCode::BAD_REQUEST, "文件名包含非法字符".into()));
+    }
+    let fname = if trimmed.ends_with(".md") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.md")
+    };
+    if fname == ".md" {
+        return Err((StatusCode::BAD_REQUEST, "非法文件名".into()));
+    }
+    Ok(out_dir.join(fname))
+}
+
+pub async fn get_report_content(State(st): State<AppState>, Path(date): Path<String>) -> Response {
     let cfg = st.get_cfg(None);
     let raw_dir = cfg.get("radar", "out_dir");
     let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
-    let fname = if date.ends_with(".md") {
-        date.clone()
-    } else {
-        format!("{date}.md")
+    let p = match resolve_report_path(&out_dir, &date) {
+        Ok(p) => p,
+        Err((code, msg)) => return api_err(code, msg),
     };
-    let p = out_dir.join(&fname);
     match std::fs::read_to_string(&p) {
         Ok(content) => Json(json!({ "date": date, "content": content })).into_response(),
         Err(_) => api_err(StatusCode::NOT_FOUND, "Report not found"),
     }
+}
+
+pub async fn delete_report(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(date): Path<String>,
+) -> Response {
+    if let Err((code, msg)) = require_write(&headers) {
+        return api_err(code, msg);
+    }
+    let cfg = st.get_cfg(None);
+    let raw_dir = cfg.get("radar", "out_dir");
+    let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
+    let p = match resolve_report_path(&out_dir, &date) {
+        Ok(p) => p,
+        Err((code, msg)) => return api_err(code, msg),
+    };
+    if !p.is_file() {
+        return api_err(StatusCode::NOT_FOUND, "日报文件不存在");
+    }
+    if let Err(e) = std::fs::remove_file(&p) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("删除日报失败: {e}"));
+    }
+    st.logger.log(&format!("已删除往期日报: {date}"));
+    Json(json!({ "ok": true, "deleted": date })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct BatchDeleteReportsRequest {
+    #[serde(default)]
+    pub dates: Vec<String>,
+}
+
+pub async fn batch_delete_reports(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BatchDeleteReportsRequest>,
+) -> Response {
+    if let Err((code, msg)) = require_write(&headers) {
+        return api_err(code, msg);
+    }
+    let cfg = st.get_cfg(None);
+    let raw_dir = cfg.get("radar", "out_dir");
+    let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
+    let mut deleted = Vec::new();
+    let mut not_found = Vec::new();
+
+    for raw in req.dates {
+        let p = match resolve_report_path(&out_dir, &raw) {
+            Ok(p) => p,
+            Err((code, msg)) => return api_err(code, msg),
+        };
+        if p.is_file() {
+            if let Err(e) = std::fs::remove_file(&p) {
+                return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("删除 {raw} 失败: {e}"));
+            }
+            deleted.push(raw);
+        } else {
+            not_found.push(raw);
+        }
+    }
+    if !deleted.is_empty() {
+        st.logger.log(&format!("已批量删除 {} 份往期日报", deleted.len()));
+    }
+    Json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "not_found": not_found,
+    }))
+    .into_response()
 }

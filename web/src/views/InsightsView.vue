@@ -49,9 +49,9 @@
       <div v-else-if="!health || health.sources.length === 0" class="py-10 text-center text-[12px] text-muted-soft">
         暂无运行记录，执行一次正式任务后将在此生成各源健康指标。
       </div>
-      <div v-else class="mt-3 overflow-x-auto">
+      <div v-else class="mt-3 max-h-[380px] overflow-auto pr-1">
         <table class="w-full text-left text-[12px]">
-          <thead>
+          <thead class="sticky top-0 z-10 bg-white">
             <tr class="border-b border-hairline text-[11px] text-muted">
               <th class="py-2 pr-3 font-medium">数据源</th>
               <th class="py-2 px-3 font-medium">最新状态</th>
@@ -90,13 +90,16 @@
       </div>
     </section>
 
-    <!-- 历史运行与往期日报 -->
+    <!-- 历史运行与往期日报（定高可滚动） -->
     <div class="grid grid-cols-1 gap-5 md:grid-cols-2">
       <!-- 历史运行批次 -->
-      <section class="panel p-5">
-        <h2 class="text-[15px] font-semibold tracking-tight text-ink">近期运行批次</h2>
+      <section class="panel flex flex-col p-5">
+        <div class="flex items-center justify-between border-b border-hairline pb-3">
+          <h2 class="text-[15px] font-semibold tracking-tight text-ink">近期运行批次</h2>
+          <span class="text-[11px] text-muted-soft">{{ runs.length }} 条</span>
+        </div>
         <div v-if="runs.length === 0" class="py-8 text-center text-[12px] text-muted-soft">暂无批次记录</div>
-        <ul v-else class="mt-3 divide-y divide-hairline text-[12px]">
+        <ul v-else class="mt-2 max-h-[340px] divide-y divide-hairline overflow-y-auto pr-1 text-[12px]">
           <li v-for="r in runs" :key="r.id" class="flex items-center justify-between gap-2 py-2.5">
             <div>
               <div class="font-medium text-ink">{{ r.run_date }}</div>
@@ -112,21 +115,67 @@
         </ul>
       </section>
 
-      <!-- 往期日报列表 -->
-      <section class="panel p-5">
-        <h2 class="text-[15px] font-semibold tracking-tight text-ink">往期 Markdown 日报</h2>
-        <div v-if="reports.length === 0" class="py-8 text-center text-[12px] text-muted-soft">暂无日报文件</div>
-        <ul v-else class="mt-3 divide-y divide-hairline text-[12px]">
-          <li v-for="rep in reports" :key="rep.filename" class="flex items-center justify-between gap-2 py-2.5">
+      <!-- 往期日报列表（定高滚动 + 选择删除） -->
+      <section class="panel flex flex-col p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
+          <div class="flex items-center gap-2">
+            <h2 class="text-[15px] font-semibold tracking-tight text-ink">往期 Markdown 日报</h2>
+            <span class="text-[11px] text-muted-soft">{{ reports.length }} 份</span>
+          </div>
+
+          <div v-if="reports.length > 0" class="flex items-center gap-2">
+            <label class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-muted hover:text-ink">
+              <input
+                type="checkbox"
+                :checked="allSelected"
+                @change="toggleSelectAll"
+                class="h-3.5 w-3.5 rounded border-hairline accent-ink"
+              />
+              <span>全选</span>
+            </label>
             <button
-              @click="openReport(rep.date)"
-              class="text-left font-medium text-ink hover:underline"
+              v-if="selectedDates.length > 0"
+              @click="handleBatchDelete"
+              :disabled="deleting"
+              class="tactile-button inline-flex items-center gap-1 rounded-lg border border-accent/30 bg-accent-soft px-2 py-1 text-[11px] font-medium text-accent transition-colors hover:bg-accent hover:text-white disabled:opacity-50"
             >
-              {{ rep.filename }}
+              <Trash2 :size="11" />
+              <span>删除已选 ({{ selectedDates.length }})</span>
             </button>
-            <span class="font-mono text-[11px] text-muted-soft">
-              {{ (rep.size / 1024).toFixed(1) }} KB
-            </span>
+          </div>
+        </div>
+
+        <div v-if="reports.length === 0" class="py-8 text-center text-[12px] text-muted-soft">暂无日报文件</div>
+        <ul v-else class="mt-2 max-h-[340px] divide-y divide-hairline overflow-y-auto pr-1 text-[12px]">
+          <li v-for="rep in reports" :key="rep.filename" class="flex items-center justify-between gap-2 py-2.5">
+            <div class="flex min-w-0 items-center gap-2">
+              <input
+                type="checkbox"
+                :value="rep.date"
+                v-model="selectedDates"
+                class="h-3.5 w-3.5 flex-shrink-0 cursor-pointer rounded border-hairline accent-ink"
+              />
+              <button
+                @click="openReport(rep.date)"
+                class="truncate text-left font-mono text-[12px] font-medium transition-colors hover:underline"
+                :class="selectedReport?.date === rep.date ? 'text-accent-blue' : 'text-ink'"
+              >
+                {{ rep.filename }}
+              </button>
+            </div>
+            <div class="flex flex-shrink-0 items-center gap-2.5">
+              <span class="font-mono text-[11px] text-muted-soft">
+                {{ (rep.size / 1024).toFixed(1) }} KB
+              </span>
+              <button
+                @click="handleDeleteOne(rep.date)"
+                :disabled="deleting"
+                title="删除这份日报"
+                class="rounded p-1 text-muted-soft transition-colors hover:bg-accent-soft hover:text-accent disabled:opacity-40"
+              >
+                <Trash2 :size="13" />
+              </button>
+            </div>
           </li>
         </ul>
       </section>
@@ -144,16 +193,30 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onActivated } from 'vue'
-import { RefreshCw } from 'lucide-vue-next'
+import { ref, computed, onMounted, onActivated } from 'vue'
+import { RefreshCw, Trash2 } from 'lucide-vue-next'
 import { api, type SourceHealthResponse } from '../api/client'
 
 const loading = ref(false)
+const deleting = ref(false)
 const stats = ref<any>(null)
 const health = ref<SourceHealthResponse | null>(null)
 const runs = ref<any[]>([])
 const reports = ref<any[]>([])
+const selectedDates = ref<string[]>([])
 const selectedReport = ref<{ date: string; content: string } | null>(null)
+
+const allSelected = computed(() =>
+  reports.value.length > 0 && selectedDates.value.length === reports.value.length
+)
+
+function toggleSelectAll() {
+  if (allSelected.value) {
+    selectedDates.value = []
+  } else {
+    selectedDates.value = reports.value.map(r => r.date)
+  }
+}
 
 async function loadAll() {
   loading.value = true
@@ -161,13 +224,15 @@ async function loadAll() {
     const [st, hl, rn, rp] = await Promise.all([
       api.getStats(),
       api.getSourceHealth(10),
-      api.getRuns(12, 0),
+      api.getRuns(20, 0),
       api.getReports(),
     ])
     stats.value = st
     health.value = hl
     runs.value = rn.items || []
     reports.value = rp.reports || []
+    const valid = new Set(reports.value.map(r => r.date))
+    selectedDates.value = selectedDates.value.filter(d => valid.has(d))
   } catch (e) {
     console.error('加载运行洞察失败', e)
   } finally {
@@ -180,6 +245,42 @@ async function openReport(date: string) {
     selectedReport.value = await api.getReportContent(date)
   } catch (e: any) {
     alert(e.message || '读取日报失败')
+  }
+}
+
+async function handleDeleteOne(date: string) {
+  if (!window.confirm(`确认删除往期日报「${date}.md」？删除后不可恢复。`)) return
+  deleting.value = true
+  try {
+    await api.deleteReport(date)
+    if (selectedReport.value?.date === date) {
+      selectedReport.value = null
+    }
+    selectedDates.value = selectedDates.value.filter(d => d !== date)
+    await loadAll()
+  } catch (e: any) {
+    alert(e.message || '删除日报失败')
+  } finally {
+    deleting.value = false
+  }
+}
+
+async function handleBatchDelete() {
+  const targets = [...selectedDates.value]
+  if (!targets.length) return
+  if (!window.confirm(`确认批量删除选中的 ${targets.length} 份往期日报？删除后不可恢复。`)) return
+  deleting.value = true
+  try {
+    await api.batchDeleteReports(targets)
+    if (selectedReport.value && targets.includes(selectedReport.value.date)) {
+      selectedReport.value = null
+    }
+    selectedDates.value = []
+    await loadAll()
+  } catch (e: any) {
+    alert(e.message || '批量删除失败')
+  } finally {
+    deleting.value = false
   }
 }
 

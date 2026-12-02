@@ -50,7 +50,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sources/health", get(events::get_sources_health))
         .route("/api/runs", get(events::list_runs))
         .route("/api/reports", get(events::list_reports))
-        .route("/api/reports/:date", get(events::get_report_content))
+        .route("/api/reports/batch-delete", post(events::batch_delete_reports))
+        .route(
+            "/api/reports/:date",
+            get(events::get_report_content).delete(events::delete_report),
+        )
         // feeds & combo
         .route("/api/calendar.ics", get(feeds::get_calendar_ics))
         .route("/api/events/:event_id/calendar.ics", get(feeds::get_single_event_ics))

@@ -215,7 +215,16 @@ export const api = {
   getSourceHealth: (limitRuns = 10) => request<SourceHealthResponse>(`/api/sources/health?limit_runs=${limitRuns}`),
   getRuns: (limit = 20, offset = 0) => request<{ total: number; items: any[] }>(`/api/runs?limit=${limit}&offset=${offset}`),
   getReports: () => request<{ reports: any[] }>('/api/reports'),
-  getReportContent: (date: string) => request<{ date: string; content: string }>(`/api/reports/${date}`),
+  getReportContent: (date: string) => request<{ date: string; content: string }>(`/api/reports/${encodeURIComponent(date)}`),
+  deleteReport: (date: string) =>
+    request<{ ok: boolean; deleted: string }>(`/api/reports/${encodeURIComponent(date)}`, {
+      method: 'DELETE',
+    }),
+  batchDeleteReports: (dates: string[]) =>
+    request<{ ok: boolean; deleted: string[]; not_found: string[] }>('/api/reports/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ dates }),
+    }),
   planCombo: (payload: { city?: string; event_ids?: number[]; district?: string; offset?: number }) =>
     request<ComboPlanResponse>('/api/plan/combo', {
       method: 'POST',
