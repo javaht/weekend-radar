@@ -119,57 +119,18 @@
             </button>
             <button
               type="button"
-              @click="enableCustomPushCities"
+              @click="pushMode = 'collected'"
               class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px] transition-colors"
-              :class="pushMode === 'custom'
+              :class="pushMode === 'collected'
                 ? 'border-ink bg-ink font-medium text-white'
                 : 'border-hairline bg-white text-muted hover:text-ink'"
             >
-              指定推送城市{{ pushMode === 'custom' ? ` (${selectedPushCities.length})` : '' }}
+              推送采集所选城市
             </button>
             <span class="text-[11px] text-muted-soft">
               <template v-if="pushMode === 'none'">所有选中城市只抓活动入库，不发任何推送</template>
-              <template v-else>只向下面选中的城市发送推送</template>
+              <template v-else>采集完成后向当前选中的采集城市发送推送</template>
             </span>
-          </div>
-
-          <div v-if="pushMode === 'custom'" class="mt-2 space-y-1.5">
-            <div class="flex flex-wrap items-center gap-2 text-[11px]">
-              <button
-                type="button"
-                @click="selectAllPushPreset"
-                class="rounded-full border px-2.5 py-0.5 font-medium transition-colors"
-                :class="isAllPushCitiesSelected
-                  ? 'border-accent-blue bg-accent-blue text-white'
-                  : 'border-hairline bg-white text-muted hover:text-ink'"
-              >
-                全部城市
-              </button>
-              <button
-                type="button"
-                @click="selectCollectedPushPreset"
-                class="rounded-full border px-2.5 py-0.5 font-medium transition-colors"
-                :class="isCollectedPushPresetActive
-                  ? 'border-accent-blue bg-accent-blue text-white'
-                  : 'border-hairline bg-white text-muted hover:text-ink'"
-              >
-                采集城市
-              </button>
-            </div>
-            <div class="flex flex-wrap gap-1.5">
-              <button
-                v-for="c in cityOptions"
-                :key="'push-' + c"
-                type="button"
-                @click="togglePushCity(c)"
-                class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px] transition-colors"
-                :class="selectedPushCities.includes(c)
-                  ? 'border-accent-blue bg-accent-blue font-medium text-white'
-                  : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
-              >
-                {{ c }}
-              </button>
-            </div>
           </div>
         </div>
       </div>
@@ -506,9 +467,7 @@ const cityOptions = ref<string[]>([props.city])
 const selectedRunCities = ref<string[]>([props.city])
 const runCitiesCustomized = ref(false)
 const runConcurrency = ref(3)
-const pushMode = ref<'none' | 'custom'>('none')
-const pushCitiesCustomized = ref(false)
-const selectedPushCities = ref<string[]>([props.city])
+const pushMode = ref<'none' | 'collected'>('none')
 
 const scheduleTargetMode = ref<'single' | 'all' | 'custom'>('single')
 const scheduleSingleCity = ref(props.city)
@@ -540,8 +499,8 @@ const runButtonCityLabel = computed(() => {
 })
 
 const digestTargetCities = computed(() => {
-  if (pushMode.value === 'custom' && selectedPushCities.value.length) {
-    return selectedPushCities.value
+  if (pushMode.value === 'collected') {
+    return selectedRunCities.value
   }
   return [props.city]
 })
@@ -554,17 +513,6 @@ const digestButtonLabel = computed(() => {
   if (list.length === 1) return list[0]
   return `${list.length} 城`
 })
-
-const isAllPushCitiesSelected = computed(() =>
-  cityOptions.value.length > 0
-  && selectedPushCities.value.length >= cityOptions.value.length
-  && cityOptions.value.every(c => selectedPushCities.value.includes(c))
-)
-
-const isCollectedPushPresetActive = computed(() =>
-  selectedPushCities.value.length === selectedRunCities.value.length
-  && selectedRunCities.value.every(c => selectedPushCities.value.includes(c))
-)
 
 const isAllRunCitiesSelected = computed(() =>
   cityOptions.value.length > 0
@@ -594,37 +542,6 @@ function toggleRunCity(c: string) {
     selectedRunCities.value = cur.filter(x => x !== c)
   } else {
     selectedRunCities.value = [...cur, c]
-  }
-}
-
-function enableCustomPushCities() {
-  pushMode.value = 'custom'
-  if (!selectedPushCities.value.length) {
-    selectedPushCities.value = [props.city]
-  }
-}
-
-function selectAllPushPreset() {
-  pushMode.value = 'custom'
-  pushCitiesCustomized.value = true
-  selectedPushCities.value = [...cityOptions.value]
-}
-
-function selectCollectedPushPreset() {
-  pushMode.value = 'custom'
-  pushCitiesCustomized.value = true
-  selectedPushCities.value = [...selectedRunCities.value]
-}
-
-function togglePushCity(c: string) {
-  pushMode.value = 'custom'
-  pushCitiesCustomized.value = true
-  const cur = selectedPushCities.value
-  if (cur.includes(c)) {
-    if (cur.length <= 1) return
-    selectedPushCities.value = cur.filter(x => x !== c)
-  } else {
-    selectedPushCities.value = [...cur, c]
   }
 }
 
@@ -664,9 +581,6 @@ watch(() => props.city, (v) => {
   if (!runCitiesCustomized.value) {
     selectedRunCities.value = [v]
   }
-  if (!pushCitiesCustomized.value) {
-    selectedPushCities.value = [v]
-  }
   lastTopCity = v
   if (v && !cityOptions.value.includes(v)) {
     cityOptions.value = [...cityOptions.value, v]
@@ -687,15 +601,6 @@ async function loadCities() {
     const rawConc = Number(cfgRes?.sections?.radar?.city_concurrency)
     if (Number.isFinite(rawConc) && rawConc >= 1 && rawConc <= 6) {
       runConcurrency.value = rawConc
-    }
-    const rawWhitelist = String(cfgRes?.sections?.push?.push_cities || '')
-      .split(/[,，、;；]/)
-      .map(s => s.trim())
-      .filter(Boolean)
-    if (rawWhitelist.length && !pushCitiesCustomized.value) {
-      selectedPushCities.value = rawWhitelist
-      pushCitiesCustomized.value = true
-      pushMode.value = 'custom'
     }
   } catch {}
 }
@@ -908,12 +813,12 @@ function setupSSE() {
 async function handleRun() {
   isBusy.value = true
   try {
-    const noPush = pushMode.value === 'none' || selectedPushCities.value.length === 0
+    const noPush = pushMode.value === 'none'
     await api.triggerRun({
       cities: selectedRunCities.value,
       concurrency: runConcurrency.value,
       dry_run: noPush,
-      push_cities: noPush ? [] : selectedPushCities.value,
+      push_cities: noPush ? [] : selectedRunCities.value,
     })
     startFastStatusPoll()
   } catch (e: any) {
