@@ -542,6 +542,7 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
         ("notify_on_source_failure", "true"),
         ("min_new_changes", "3"),
         ("disabled_genres", ""),
+        ("push_cities", ""),
         ("max_chars", "18000"),
         ("public_url", ""),
     ] {
@@ -800,6 +801,7 @@ pub fn apply_env_and_city(cfg: &mut RadarConfig, cli: Option<&CliOverrides>) {
         ("RADAR_LLM_KEY", "llm", "key"),
         ("RADAR_PUSH_ENABLED", "push", "enabled"),
         ("RADAR_PUSH_CHANNEL", "push", "channel"),
+        ("RADAR_PUSH_CITIES", "push", "push_cities"),
         ("RADAR_PUSH_FORMAT", "push", "format"),
         ("RADAR_PUSH_WEBHOOK", "push", "webhook"),
         ("RADAR_PUSH_KEY", "push", "pushkey"),

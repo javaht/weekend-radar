@@ -1271,6 +1271,11 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     );
 
     let mut wl_cfg = RadarConfig::default();
+    check(
+        "默认配置包含 push.push_cities 键",
+        wl_cfg.sections.get("push").is_some_and(|m| m.contains_key("push_cities")),
+        "",
+    );
     wl_cfg.set("push", "push_cities", "");
     check("空推送白名单放行任意城市", is_city_push_allowed(&wl_cfg, "杭州"), "");
     wl_cfg.set("push", "push_cities", "北京,深圳");
