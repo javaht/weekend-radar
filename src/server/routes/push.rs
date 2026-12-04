@@ -9,7 +9,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 use crate::core::push::{send as push_send, SUPPORTED_CHANNELS};
-use crate::server::auth::require_write;
+use crate::server::auth::{require_admin, require_admin_write};
 use crate::server::config_io::validate_url_value;
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
@@ -25,7 +25,10 @@ pub struct PushTestRequest {
     pub fields: Option<BTreeMap<String, String>>,
 }
 
-pub async fn list_supported_channels() -> Response {
+pub async fn list_supported_channels(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err((code, msg)) = require_admin(&st, &headers) {
+        return api_err(code, msg);
+    }
     Json(json!({ "channels": SUPPORTED_CHANNELS })).into_response()
 }
 
@@ -34,7 +37,7 @@ pub async fn test_push_channel(
     headers: HeaderMap,
     Json(req): Json<PushTestRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let mut pcfg = st.get_cfg(None);

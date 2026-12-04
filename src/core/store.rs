@@ -58,6 +58,24 @@ CREATE TABLE IF NOT EXISTS runs(
   sources_fail INTEGER,
   detail    TEXT
 );
+
+CREATE TABLE IF NOT EXISTS users(
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  email         TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  role          TEXT NOT NULL DEFAULT 'user',
+  created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions(
+  token_hash TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ix_user_sessions_user ON user_sessions(user_id);
+CREATE INDEX IF NOT EXISTS ix_user_sessions_exp ON user_sessions(expires_at);
 "#;
 
 const RESCHEDULE_DAYS: i64 = 60;
@@ -260,6 +278,27 @@ pub struct SourceHealthReport {
     pub sources: Vec<SourceHealthItem>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct UserRecord {
+    pub id: i64,
+    pub email: String,
+    pub role: String,
+    pub created_at: String,
+}
+
+#[derive(Debug)]
+pub enum CreateUserError {
+    EmailExists,
+    RegistrationClosed,
+    Db(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for CreateUserError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Db(e)
+    }
+}
+
 pub struct Store {
     pub path: String,
     pub log: LogFn,
@@ -289,6 +328,7 @@ impl Store {
         let _ = conn.busy_timeout(std::time::Duration::from_secs(15));
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        let _ = conn.pragma_update(None, "foreign_keys", "ON");
         let path_str = path.to_string_lossy().into_owned();
         let def_city = default_city.trim().to_string();
         let conf = confirm_runs.max(1);
@@ -1341,5 +1381,152 @@ impl Store {
             runs_analyzed: runs_items.len(),
             sources,
         }
+    }
+
+    pub fn count_admins(&self) -> rusqlite::Result<i64> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM users WHERE role = 'admin'", [], |r| r.get(0))
+    }
+
+    pub fn create_user(
+        &self,
+        email: &str,
+        password_hash: &str,
+        admin_emails: &HashSet<String>,
+        allow_public_register: bool,
+    ) -> Result<UserRecord, CreateUserError> {
+        let _guard = db_write_lock().lock().unwrap();
+        let norm_email = email.trim().to_ascii_lowercase();
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM users WHERE email = ?1",
+                params![norm_email],
+                |r| r.get(0),
+            )
+            .ok();
+        if existing.is_some() {
+            return Err(CreateUserError::EmailExists);
+        }
+
+        let role = if !admin_emails.is_empty() {
+            if admin_emails.contains(&norm_email) {
+                "admin"
+            } else {
+                "user"
+            }
+        } else {
+            let admin_cnt: i64 = self.count_admins()?;
+            if admin_cnt == 0 {
+                "admin"
+            } else {
+                "user"
+            }
+        };
+
+        if role != "admin" && !allow_public_register {
+            return Err(CreateUserError::RegistrationClosed);
+        }
+
+        let created_at = Local::now().to_rfc3339();
+        if let Err(e) = self.conn.execute(
+            "INSERT INTO users(email, password_hash, role, created_at) VALUES(?1, ?2, ?3, ?4)",
+            params![norm_email, password_hash, role, created_at],
+        ) {
+            if let rusqlite::Error::SqliteFailure(err, _) = &e {
+                if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                    || err.code == rusqlite::ErrorCode::ConstraintViolation
+                {
+                    return Err(CreateUserError::EmailExists);
+                }
+            }
+            return Err(CreateUserError::Db(e));
+        }
+        let id = self.conn.last_insert_rowid();
+        Ok(UserRecord {
+            id,
+            email: norm_email,
+            role: role.to_string(),
+            created_at,
+        })
+    }
+
+    pub fn get_user_by_email(&self, email: &str) -> rusqlite::Result<Option<(UserRecord, String)>> {
+        let norm_email = email.trim().to_ascii_lowercase();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, email, password_hash, role, created_at FROM users WHERE email = ?1",
+        )?;
+        let mut rows = stmt.query(params![norm_email])?;
+        if let Some(row) = rows.next()? {
+            let user = UserRecord {
+                id: row.get(0)?,
+                email: row.get(1)?,
+                role: row.get(3)?,
+                created_at: row.get(4)?,
+            };
+            let hash: String = row.get(2)?;
+            Ok(Some((user, hash)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn promote_user_admin(&self, user_id: i64) -> rusqlite::Result<()> {
+        let _guard = db_write_lock().lock().unwrap();
+        self.conn
+            .execute("UPDATE users SET role = 'admin' WHERE id = ?1", params![user_id])?;
+        Ok(())
+    }
+
+    pub fn create_session(
+        &self,
+        user_id: i64,
+        token_hash: &str,
+        now_iso: &str,
+        expires_at: &str,
+    ) -> rusqlite::Result<()> {
+        let _guard = db_write_lock().lock().unwrap();
+        let _ = self.conn.execute(
+            "DELETE FROM user_sessions WHERE expires_at <= ?1",
+            params![now_iso],
+        );
+        self.conn.execute(
+            "INSERT INTO user_sessions(token_hash, user_id, created_at, expires_at) VALUES(?1, ?2, ?3, ?4)",
+            params![token_hash, user_id, now_iso, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_user_by_session(
+        &self,
+        token_hash: &str,
+        now_iso: &str,
+    ) -> rusqlite::Result<Option<UserRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT u.id, u.email, u.role, u.created_at
+             FROM user_sessions s
+             JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = ?1 AND s.expires_at > ?2",
+        )?;
+        let mut rows = stmt.query(params![token_hash, now_iso])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(UserRecord {
+                id: row.get(0)?,
+                email: row.get(1)?,
+                role: row.get(2)?,
+                created_at: row.get(3)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn delete_session(&self, token_hash: &str) -> rusqlite::Result<()> {
+        let _guard = db_write_lock().lock().unwrap();
+        self.conn.execute(
+            "DELETE FROM user_sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        Ok(())
     }
 }

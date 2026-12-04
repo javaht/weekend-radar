@@ -5,7 +5,7 @@ pub mod routes;
 pub mod scheduler;
 pub mod state;
 
-use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::http::{HeaderValue, Method};
 use axum::response::Html;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -15,8 +15,8 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::core::config::abspath;
 use crate::pipeline::{EXIT_FAIL, EXIT_OK};
-use crate::server::auth::{allowed_origins, auth_status};
-use crate::server::routes::{config, events, feeds, llm, push, radar};
+use crate::server::auth::allowed_origins;
+use crate::server::routes::{auth as auth_routes, config, events, feeds, llm, push, radar};
 use crate::server::scheduler::spawn_scheduler;
 use crate::server::state::AppState;
 
@@ -33,7 +33,10 @@ pub fn build_router(state: AppState) -> Router {
 
     let api = Router::new()
         .route("/api/health", get(|| async { Json(json!({ "status": "ok", "app": "weekend-radar" })) }))
-        .route("/api/auth/status", get(|headers: HeaderMap| async move { Json(auth_status(&headers)) }))
+        .route("/api/auth/status", get(auth_routes::get_auth_status))
+        .route("/api/auth/register", post(auth_routes::register))
+        .route("/api/auth/login", post(auth_routes::login))
+        .route("/api/auth/logout", post(auth_routes::logout))
         // config & presets
         .route("/api/presets", get(config::get_presets))
         .route("/api/price-tiers", get(config::get_price_tiers))

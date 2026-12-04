@@ -2,7 +2,7 @@
 
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +21,7 @@ use crate::core::push::{send_with_transport, PushTransport};
 use crate::core::render::{
     render, render_health_alert, render_push_markdown, render_text, render_weekend_digest, RenderMeta,
 };
-use crate::core::store::{DiffReport, SourceStat, Store};
+use crate::core::store::{CreateUserError, DiffReport, SourceStat, Store};
 use crate::core::timerange::{
     event_weekend_dates, is_expired, is_weekend, saturday_of, weekend_groups,
 };
@@ -31,7 +31,10 @@ use crate::pipeline::{
     decide_push, filter_events, merge_events, merge_events_for_city, venue_conflict, EXIT_FAIL,
     EXIT_OK,
 };
-use crate::server::auth::require_write;
+use crate::server::auth::{
+    expires_utc_iso, hash_password, normalize_and_validate_email, now_utc_iso, pbkdf2_hmac_sha256,
+    require_write, sha256_hex, validate_password, verify_password,
+};
 use crate::server::config_io::{split_changes_with_clear, ChangesMap};
 use crate::server::scheduler::normalize_item;
 use crate::sources::base::{coerce_event, parse_flexible_str};
@@ -1418,6 +1421,103 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
         same_elapsed >= 0.20 && diff_elapsed < 0.18,
         &format!("same={same_elapsed:.3}s diff={diff_elapsed:.3}s"),
     );
+
+    log("自测: 邮箱密码鉴权、PBKDF2 与管理员角色隔离");
+    let dk1 = pbkdf2_hmac_sha256(b"password", b"salt", 1, 20);
+    let dk1_hex: String = dk1.iter().map(|b| format!("{b:02x}")).collect();
+    check(
+        "PBKDF2-HMAC-SHA256 RFC6070 向量 (1 iter)",
+        dk1_hex == "120fb6cffcf8b32c43e7225256c4f837a86548c9",
+        &dk1_hex,
+    );
+    let dk2 = pbkdf2_hmac_sha256(b"password", b"salt", 2, 20);
+    let dk2_hex: String = dk2.iter().map(|b| format!("{b:02x}")).collect();
+    check(
+        "PBKDF2-HMAC-SHA256 RFC6070 向量 (2 iter)",
+        dk2_hex == "ae4d0c95af6b46d32d0adff928f06dd02a303f8e",
+        &dk2_hex,
+    );
+
+    let pw_hash = hash_password("SecretPass99");
+    check(
+        "hash_password / verify_password 正确校验与拒绝错误密码",
+        verify_password("SecretPass99", &pw_hash) && !verify_password("WrongPass99", &pw_hash),
+        "",
+    );
+    check(
+        "邮箱格式规范化与密码长度校验",
+        normalize_and_validate_email("  Admin@Example.COM ").as_deref() == Ok("admin@example.com")
+            && normalize_and_validate_email("bad-email").is_err()
+            && validate_password("1234567").is_err()
+            && validate_password("12345678").is_ok(),
+        "",
+    );
+
+    let p_auth = PathBuf::from(format!("{}.auth.sqlite", tmp_base.display()));
+    drop_sqlite(&p_auth);
+    let auth_store = Store::open(&p_auth, log.clone(), 2, &["bili".into()], 2, "北京").unwrap();
+    let empty_wl: HashSet<String> = HashSet::new();
+    let u1 = auth_store
+        .create_user("first@example.com", &pw_hash, &empty_wl, true)
+        .unwrap();
+    let u2 = auth_store
+        .create_user("second@example.com", &pw_hash, &empty_wl, true)
+        .unwrap();
+    let dup = auth_store.create_user("FIRST@example.com", &pw_hash, &empty_wl, true);
+    check(
+        "无白名单时首注册为 admin，次注册为 user，重复邮箱被拒绝",
+        u1.role == "admin"
+            && u2.role == "user"
+            && matches!(dup, Err(CreateUserError::EmailExists)),
+        "",
+    );
+
+    let tok_hash = sha256_hex("session-secret-token");
+    let now_iso = now_utc_iso();
+    let fut_exp = expires_utc_iso(3600);
+    auth_store
+        .create_session(u1.id, &tok_hash, &now_iso, &fut_exp)
+        .unwrap();
+    let hit = auth_store.get_user_by_session(&tok_hash, &now_iso).unwrap();
+    let exp_hash = sha256_hex("expired-token");
+    let past_exp = expires_utc_iso(-60);
+    auth_store
+        .create_session(u1.id, &exp_hash, &now_iso, &past_exp)
+        .unwrap();
+    let miss_exp = auth_store.get_user_by_session(&exp_hash, &now_iso).unwrap();
+    auth_store.delete_session(&tok_hash).unwrap();
+    let miss_del = auth_store.get_user_by_session(&tok_hash, &now_iso).unwrap();
+    check(
+        "Session 创建、有效期校验与登出失效",
+        hit.is_some_and(|u| u.email == "first@example.com" && u.role == "admin")
+            && miss_exp.is_none()
+            && miss_del.is_none(),
+        "",
+    );
+    drop(auth_store);
+    drop_sqlite(&p_auth);
+
+    let p_wl = PathBuf::from(format!("{}.authwl.sqlite", tmp_base.display()));
+    drop_sqlite(&p_wl);
+    let wl_store = Store::open(&p_wl, log.clone(), 2, &["bili".into()], 2, "北京").unwrap();
+    let mut wl: HashSet<String> = HashSet::new();
+    wl.insert("boss@example.com".into());
+    let non_wl = wl_store
+        .create_user("early@example.com", &pw_hash, &wl, true)
+        .unwrap();
+    let closed = wl_store.create_user("other@example.com", &pw_hash, &wl, false);
+    let boss = wl_store
+        .create_user("boss@example.com", &pw_hash, &wl, false)
+        .unwrap();
+    check(
+        "admin_emails 白名单隔离：非白名单首用户仅为 user，关闭公开注册后仅白名单可注册",
+        non_wl.role == "user"
+            && matches!(closed, Err(CreateUserError::RegistrationClosed))
+            && boss.role == "admin",
+        "",
+    );
+    drop(wl_store);
+    drop_sqlite(&p_wl);
 
     println!();
     if fails.is_empty() {

@@ -5,7 +5,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures::stream::Stream;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,7 +24,7 @@ use crate::pipeline::{
     ProcessLockGuard, EXIT_FAIL, EXIT_OK, EXIT_STOPPED,
 };
 use crate::selftest::run_self_test;
-use crate::server::auth::require_write;
+use crate::server::auth::{require_admin, require_admin_write};
 use crate::server::routes::api_err;
 use crate::server::scheduler::{load_schedules, next_run, save_schedules, ScheduleItem};
 use crate::server::state::AppState;
@@ -96,7 +95,10 @@ fn hhmm_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^\d{1,2}:\d{2}$").unwrap())
 }
 
-pub async fn get_status(State(st): State<AppState>) -> Response {
+pub async fn get_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err((code, msg)) = require_admin(&st, &headers) {
+        return api_err(code, msg);
+    }
     Json(st.status_snapshot()).into_response()
 }
 
@@ -136,7 +138,10 @@ fn resolve_req_cities(st: &AppState, city: Option<&str>, cities: &[String]) -> V
     }
 }
 
-pub async fn get_schedules(State(st): State<AppState>) -> Response {
+pub async fn get_schedules(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err((code, msg)) = require_admin(&st, &headers) {
+        return api_err(code, msg);
+    }
     let cfg = st.get_cfg(None);
     let items: Vec<Value> = load_schedules(&cfg).iter().map(schedule_out).collect();
     Json(json!({ "items": items })).into_response()
@@ -147,7 +152,7 @@ pub async fn upsert_schedule(
     headers: HeaderMap,
     Json(req): Json<ScheduleRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let raw_t = req.time.trim();
@@ -283,7 +288,7 @@ pub async fn delete_schedule(
     headers: HeaderMap,
     Path(sid): Path<String>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let cfg = st.get_cfg(None);
@@ -301,9 +306,10 @@ pub async fn delete_schedule(
     Json(json!({ "items": out })).into_response()
 }
 
-pub async fn stream_logs(
-    State(st): State<AppState>,
-) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+pub async fn stream_logs(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err((code, msg)) = require_admin(&st, &headers) {
+        return api_err(code, msg);
+    }
     let (hist, mut rx) = st.logger.subscribe();
     let (tx, mpsc_rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(256);
     tokio::spawn(async move {
@@ -326,15 +332,17 @@ pub async fn stream_logs(
     });
 
     let body_stream = tokio_stream::wrappers::ReceiverStream::new(mpsc_rx);
-    Sse::new(body_stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("ping"),
-    )
+    Sse::new(body_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response()
 }
 
 pub async fn clear_logs(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     st.logger.clear_history();
@@ -729,7 +737,7 @@ pub async fn trigger_run(
     headers: HeaderMap,
     Json(req): Json<RunTaskRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let running = st.task_status.read().map(|r| r.running).unwrap_or(false);
@@ -768,7 +776,7 @@ pub async fn trigger_digest(
     headers: HeaderMap,
     Json(req): Json<DigestTaskRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let running = st.task_status.read().map(|r| r.running).unwrap_or(false);
@@ -794,7 +802,7 @@ pub async fn trigger_digest(
 }
 
 pub async fn stop_run(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let (running, tt) = {
@@ -815,7 +823,7 @@ pub async fn trigger_plan(
     headers: HeaderMap,
     Json(req): Json<CityReq>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let running = st.task_status.read().map(|r| r.running).unwrap_or(false);
@@ -835,7 +843,7 @@ pub async fn trigger_probe(
     headers: HeaderMap,
     Json(req): Json<CityReq>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let Ok(_guard) = st.task_lock.try_lock() else {
@@ -866,7 +874,7 @@ pub async fn trigger_probe(
 }
 
 pub async fn trigger_self_test(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let Ok(_guard) = st.task_lock.try_lock() else {

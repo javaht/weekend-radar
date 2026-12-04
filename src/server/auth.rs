@@ -1,7 +1,25 @@
-//! 写接口的最小防护：绑定面判断 + token 校验 + 跨站 Origin 校验。
+//! 写接口防护 + 邮箱密码注册/登录 + HttpOnly Session Cookie + 管理员鉴权。
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use regex::Regex;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+use crate::core::config::RadarConfig;
+use crate::core::store::UserRecord;
+use crate::server::state::AppState;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const SESSION_COOKIE_NAME: &str = "radar_session";
+pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+pub const PBKDF2_ITERATIONS: u32 = 100_000;
 
 pub fn is_local_host(host: &str) -> bool {
     matches!(
@@ -101,17 +119,335 @@ pub fn writes_are_public() -> bool {
     !is_local_host(&host)
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
         return false;
     }
     let mut diff = 0u8;
-    for (x, y) in ab.iter().zip(bb.iter()) {
+    for (x, y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    constant_time_eq_bytes(a.as_bytes(), b.as_bytes())
+}
+
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(dk_len);
+    let mut block_idx: u32 = 1;
+    while out.len() < dk_len {
+        let mut mac = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
+        mac.update(salt);
+        mac.update(&block_idx.to_be_bytes());
+        let mut u: [u8; 32] = mac.finalize().into_bytes().into();
+        let mut t = u;
+        for _ in 1..iterations {
+            let mut m = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
+            m.update(&u);
+            u = m.finalize().into_bytes().into();
+            for (dst, src) in t.iter_mut().zip(u.iter()) {
+                *dst ^= *src;
+            }
+        }
+        let take = (dk_len - out.len()).min(32);
+        out.extend_from_slice(&t[..take]);
+        block_idx += 1;
+    }
+    out
+}
+
+pub fn hash_password(password: &str) -> String {
+    let mut salt = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut salt);
+    let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, PBKDF2_ITERATIONS, 32);
+    format!(
+        "pbkdf2$sha256${}${}${}",
+        PBKDF2_ITERATIONS,
+        B64URL.encode(salt),
+        B64URL.encode(dk)
+    )
+}
+
+pub fn verify_password(password: &str, encoded: &str) -> bool {
+    let parts: Vec<&str> = encoded.split('$').collect();
+    if parts.len() != 5 || parts[0] != "pbkdf2" || parts[1] != "sha256" {
+        return false;
+    }
+    let Ok(iters) = parts[2].parse::<u32>() else {
+        return false;
+    };
+    if iters == 0 || iters > 2_000_000 {
+        return false;
+    }
+    let Ok(salt) = B64URL.decode(parts[3]) else {
+        return false;
+    };
+    let Ok(expected) = B64URL.decode(parts[4]) else {
+        return false;
+    };
+    if expected.is_empty() {
+        return false;
+    }
+    let actual = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters, expected.len());
+    constant_time_eq_bytes(&actual, &expected)
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn generate_session_token() -> String {
+    let mut buf = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut buf);
+    B64URL.encode(buf)
+}
+
+fn email_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$").unwrap())
+}
+
+pub fn normalize_and_validate_email(raw: &str) -> Result<String, String> {
+    let email = raw.trim().to_ascii_lowercase();
+    if email.is_empty() {
+        return Err("请输入邮箱地址".into());
+    }
+    if email.len() > 254 || !email_re().is_match(&email) {
+        return Err("邮箱格式不正确".into());
+    }
+    Ok(email)
+}
+
+pub fn validate_password(raw: &str) -> Result<(), String> {
+    let n = raw.chars().count();
+    if n < 8 {
+        return Err("密码长度不能少于 8 位".into());
+    }
+    if n > 128 {
+        return Err("密码长度不能超过 128 位".into());
+    }
+    Ok(())
+}
+
+pub fn now_utc_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+pub fn expires_utc_iso(ttl_secs: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(ttl_secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for hv in headers.get_all("cookie") {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    let val = v.trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn request_is_https(headers: &HeaderMap) -> bool {
+    if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+        if proto
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("https")
+        {
+            return true;
+        }
+    }
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        if origin.trim().to_ascii_lowercase().starts_with("https://") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn build_session_cookie(headers: &HeaderMap, token: Option<&str>, max_age: i64) -> HeaderValue {
+    let val = token.unwrap_or("");
+    let secure = if request_is_https(headers) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let s = format!(
+        "{SESSION_COOKIE_NAME}={val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+    );
+    HeaderValue::from_str(&s).unwrap_or_else(|_| {
+        HeaderValue::from_static("radar_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+    })
+}
+
+pub fn configured_admin_emails(cfg: &RadarConfig) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let mut push_raw = |raw: &str| {
+        for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let norm = part.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                set.insert(norm);
+            }
+        }
+    };
+    push_raw(cfg.get("auth", "admin_emails"));
+    if let Ok(v) = std::env::var("RADAR_ADMIN_EMAILS") {
+        push_raw(&v);
+    }
+    if let Ok(v) = std::env::var("RADAR_ADMIN_EMAIL") {
+        push_raw(&v);
+    }
+    set
+}
+
+pub fn allow_public_register(cfg: &RadarConfig) -> bool {
+    if let Ok(v) = std::env::var("RADAR_ALLOW_REGISTER") {
+        let low = v.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+    }
+    let raw = cfg.get("auth", "allow_register").trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return true;
+    }
+    !matches!(raw.as_str(), "0" | "false" | "no" | "off")
+}
+
+fn has_valid_write_token(headers: &HeaderMap) -> bool {
+    let token = std::env::var("RADAR_WRITE_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        return false;
+    }
+    let provided = headers
+        .get("x-radar-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    constant_time_eq(provided, &token)
+}
+
+pub fn resolve_session_user(st: &AppState, headers: &HeaderMap) -> Option<UserRecord> {
+    let token = extract_cookie(headers, SESSION_COOKIE_NAME)?;
+    let token_hash = sha256_hex(&token);
+    let store = st.open_store(None, "").ok()?;
+    let now = now_utc_iso();
+    store.get_user_by_session(&token_hash, &now).ok().flatten()
+}
+
+pub fn is_user_admin(user: &UserRecord, admin_emails: &HashSet<String>) -> bool {
+    if user.role == "admin" {
+        return true;
+    }
+    admin_emails.contains(&user.email.to_ascii_lowercase())
+}
+
+pub fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    if has_valid_write_token(headers) {
+        return Ok(());
+    }
+    let cfg = st.get_cfg(None);
+    let admin_emails = configured_admin_emails(&cfg);
+    match resolve_session_user(st, headers) {
+        Some(user) => {
+            if is_user_admin(&user, &admin_emails) {
+                Ok(())
+            } else {
+                Err((StatusCode::FORBIDDEN, "当前账号无后台管理权限".into()))
+            }
+        }
+        None => Err((StatusCode::UNAUTHORIZED, "请先登录管理员账号".into())),
+    }
+}
+
+pub fn require_admin_write(st: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+    if !is_origin_allowed(headers) {
+        return Err((StatusCode::FORBIDDEN, "跨站来源不允许写操作".into()));
+    }
+    require_admin(st, headers)
+}
+
+pub fn auth_status_for_state(st: &AppState, headers: &HeaderMap) -> Value {
+    let public = writes_are_public();
+    let token = std::env::var("RADAR_WRITE_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let token_configured = !token.is_empty();
+    let origin_ok = is_origin_allowed(headers);
+    let provided = headers
+        .get("x-radar-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token_ok = token_configured && origin_ok && constant_time_eq(provided, &token);
+
+    let cfg = st.get_cfg(None);
+    let admin_emails = configured_admin_emails(&cfg);
+    let allow_register = allow_public_register(&cfg);
+    let has_admin = st
+        .open_store(None, "")
+        .and_then(|s| s.count_admins())
+        .map(|c| c > 0)
+        .unwrap_or(false);
+
+    let user = resolve_session_user(st, headers);
+    let is_admin = token_ok
+        || user
+            .as_ref()
+            .is_some_and(|u| is_user_admin(u, &admin_emails));
+    let authenticated = user.is_some();
+
+    let user_json = user.as_ref().map(|u| {
+        let effective_role = if is_user_admin(u, &admin_emails) {
+            "admin"
+        } else {
+            u.role.as_str()
+        };
+        json!({
+            "id": u.id,
+            "email": u.email,
+            "role": effective_role,
+        })
+    });
+
+    json!({
+        "authenticated": authenticated,
+        "is_admin": is_admin,
+        "has_admin": has_admin,
+        "allow_register": allow_register,
+        "user": user_json,
+        "public": public,
+        "token_required": token_configured || public,
+        "token_configured": token_configured,
+        "unlocked": is_admin,
+        "origin_ok": origin_ok,
+    })
 }
 
 pub fn auth_status(headers: &HeaderMap) -> Value {

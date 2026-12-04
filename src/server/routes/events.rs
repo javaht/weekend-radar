@@ -20,7 +20,7 @@ use crate::core::render::build_layout;
 use crate::core::timerange::{event_weekend_dates, parse_date, weekend_groups};
 use crate::core::weather::{fetch_city_weather, summarize_weekend_weather};
 use crate::pipeline::fill_district;
-use crate::server::auth::require_write;
+use crate::server::auth::{require_admin, require_admin_write};
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
 use crate::sources::base::coerce_event;
@@ -212,7 +212,14 @@ pub async fn get_grouped_events(State(st): State<AppState>, Query(q): Query<City
     .into_response()
 }
 
-pub async fn get_stats(State(st): State<AppState>, Query(q): Query<CityQuery>) -> Response {
+pub async fn get_stats(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CityQuery>,
+) -> Response {
+    if let Err((code, msg)) = require_admin(&st, &headers) {
+        return api_err(code, msg);
+    }
     let base_city = st.get_cfg(None).get("radar", "city").to_string();
     let Ok(store) = st.open_store(None, &base_city) else {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
@@ -245,7 +252,14 @@ pub struct HealthQuery {
     pub city: Option<String>,
 }
 
-pub async fn get_sources_health(State(st): State<AppState>, Query(q): Query<HealthQuery>) -> Response {
+pub async fn get_sources_health(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HealthQuery>,
+) -> Response {
+    if let Err((code, msg)) = require_admin(&st, &headers) {
+        return api_err(code, msg);
+    }
     let base_city = st.get_cfg(None).get("radar", "city").to_string();
     let Ok(store) = st.open_store(None, &base_city) else {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
@@ -261,7 +275,14 @@ pub struct RunsQuery {
     pub city: Option<String>,
 }
 
-pub async fn list_runs(State(st): State<AppState>, Query(q): Query<RunsQuery>) -> Response {
+pub async fn list_runs(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RunsQuery>,
+) -> Response {
+    if let Err((code, msg)) = require_admin(&st, &headers) {
+        return api_err(code, msg);
+    }
     let base_city = st.get_cfg(None).get("radar", "city").to_string();
     let Ok(store) = st.open_store(None, &base_city) else {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
@@ -274,7 +295,10 @@ pub async fn list_runs(State(st): State<AppState>, Query(q): Query<RunsQuery>) -
     .into_response()
 }
 
-pub async fn list_reports(State(st): State<AppState>) -> Response {
+pub async fn list_reports(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err((code, msg)) = require_admin(&st, &headers) {
+        return api_err(code, msg);
+    }
     let cfg = st.get_cfg(None);
     let raw_dir = cfg.get("radar", "out_dir");
     let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
@@ -338,7 +362,14 @@ fn resolve_report_path(out_dir: &FsPath, raw: &str) -> Result<PathBuf, (StatusCo
     Ok(out_dir.join(fname))
 }
 
-pub async fn get_report_content(State(st): State<AppState>, Path(date): Path<String>) -> Response {
+pub async fn get_report_content(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(date): Path<String>,
+) -> Response {
+    if let Err((code, msg)) = require_admin(&st, &headers) {
+        return api_err(code, msg);
+    }
     let cfg = st.get_cfg(None);
     let raw_dir = cfg.get("radar", "out_dir");
     let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
@@ -357,7 +388,7 @@ pub async fn delete_report(
     headers: HeaderMap,
     Path(date): Path<String>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let cfg = st.get_cfg(None);
@@ -388,7 +419,7 @@ pub async fn batch_delete_reports(
     headers: HeaderMap,
     Json(req): Json<BatchDeleteReportsRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let cfg = st.get_cfg(None);
@@ -434,7 +465,7 @@ pub async fn import_events(
     headers: HeaderMap,
     Json(req): Json<ImportEventRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let raw_url = req.url.unwrap_or_default().trim().to_string();

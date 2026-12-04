@@ -24,6 +24,7 @@ pub const SENSITIVE_KEYS: &[(&str, &str)] = &[
     ("push", "telegram_bot_token"),
     ("push", "telegram_chat_id"),
     ("push", "serverchan_sendkey"),
+    ("auth", "admin_password"),
 ];
 
 pub const LOCAL_HEADER: &str = "\

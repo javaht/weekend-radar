@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::core::llm::fetch_model_ids;
-use crate::server::auth::require_write;
+use crate::server::auth::require_admin_write;
 use crate::server::config_io::{validate_url_value, MASK};
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
@@ -26,7 +26,7 @@ pub async fn list_models(
     headers: HeaderMap,
     Json(req): Json<ModelsRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_write(&headers) {
+    if let Err((code, msg)) = require_admin_write(&st, &headers) {
         return api_err(code, msg);
     }
     let mut cfg = st.get_cfg(None);

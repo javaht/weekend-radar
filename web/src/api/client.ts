@@ -178,6 +178,7 @@ export interface ProbeResponse {
 }
 
 export interface PresetsResponse {
+  default_city?: string
   cities: Array<{
     name: string
     adcode: string
@@ -190,12 +191,32 @@ export interface PresetsResponse {
   genres: Array<{ id: string; label: string }>
 }
 
+export interface AuthUser {
+  id: number
+  email: string
+  role: string
+}
+
 export interface AuthStatusResponse {
+  authenticated: boolean
+  is_admin: boolean
+  has_admin: boolean
+  allow_register: boolean
+  user: AuthUser | null
   public: boolean
   token_required: boolean
   token_configured: boolean
   unlocked: boolean
   origin_ok: boolean
+}
+
+export interface AuthSessionResponse {
+  ok: boolean
+  authenticated: boolean
+  is_admin: boolean
+  has_admin: boolean
+  allow_register: boolean
+  user: AuthUser | null
 }
 
 export interface GenrePref {
@@ -271,6 +292,7 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   }
   const res = await fetch(url, {
     ...options,
+    credentials: 'same-origin',
     headers,
   })
   if (!res.ok) {
@@ -279,8 +301,11 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
       const data = await res.json()
       if (data.detail) errMessage = data.detail
     } catch {}
-    if (res.status === 403 && (errMessage.includes('token') || errMessage.includes('写操作') || errMessage.includes('来源'))) {
-      window.dispatchEvent(new CustomEvent('radar:auth-required', { detail: { message: errMessage } }))
+    const isAuthSubmit = url.startsWith('/api/auth/login') || url.startsWith('/api/auth/register')
+    if (res.status === 401 && !isAuthSubmit) {
+      window.dispatchEvent(new CustomEvent('radar:auth-required', { detail: { status: 401, message: errMessage } }))
+    } else if (res.status === 403 && (errMessage.includes('token') || errMessage.includes('写操作') || errMessage.includes('来源'))) {
+      window.dispatchEvent(new CustomEvent('radar:auth-required', { detail: { status: 403, message: errMessage } }))
     }
     throw new ApiError(res.status, errMessage)
   }
@@ -289,6 +314,20 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   getAuthStatus: () => request<AuthStatusResponse>('/api/auth/status'),
+  register: (payload: { email: string; password: string }) =>
+    request<AuthSessionResponse>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  login: (payload: { email: string; password: string }) =>
+    request<AuthSessionResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  logout: () =>
+    request<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    }),
   getPresets: () => request<PresetsResponse>('/api/presets'),
   getGenres: () => request<{ genres: GenrePref[] }>('/api/genres'),
   getPriceTiers: () => request<{ tiers: Array<{ id: string; label: string }> }>('/api/price-tiers'),
