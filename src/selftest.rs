@@ -32,12 +32,15 @@ use crate::pipeline::{
     EXIT_OK,
 };
 use crate::server::auth::{
-    expires_utc_iso, hash_password, normalize_and_validate_email, now_utc_iso, pbkdf2_hmac_sha256,
-    require_write, sha256_hex, validate_password, verify_password,
+    check_rate_limit, expires_utc_iso, hash_password, normalize_and_validate_email, now_utc_iso,
+    pbkdf2_hmac_sha256, require_write, sha256_hex, validate_password, verify_password,
 };
-use crate::server::config_io::{split_changes_with_clear, ChangesMap};
+use crate::server::config_io::{
+    is_web_locked_key, split_changes_with_clear, validate_ini_entry, validate_outbound_url,
+    validate_url_value, ChangesMap,
+};
 use crate::server::scheduler::normalize_item;
-use crate::sources::base::{coerce_event, parse_flexible_str};
+use crate::sources::base::{clean_http_url, coerce_event, parse_flexible_str};
 use crate::sources::fake::FakeSource;
 use crate::sources::html_sources::html_to_text_with_base;
 
@@ -1518,6 +1521,72 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     );
     drop(wl_store);
     drop_sqlite(&p_wl);
+
+    log("自测: 公网安全加固（外链协议白名单 / INI 防注入 / SSRF / 限流 / 会话上限）");
+    check(
+        "clean_http_url 拦截 javascript/data/换行并保留 http(s)",
+        clean_http_url(Some("javascript:alert(1)")).is_empty()
+            && clean_http_url(Some("data:text/html,<script>")).is_empty()
+            && clean_http_url(Some("https://example.com/\nevil")).is_empty()
+            && clean_http_url(Some("//cdn.example.com/a.jpg")) == "https://cdn.example.com/a.jpg"
+            && clean_http_url(Some("https://example.com/event?id=1")) == "https://example.com/event?id=1",
+        "",
+    );
+    check(
+        "INI 换行注入拦截与敏感配置键锁定",
+        validate_ini_entry("radar", "city", "北京\n[auth]\nadmin_emails=evil@x.com").is_err()
+            && validate_ini_entry("radar", "city", "上海").is_ok()
+            && is_web_locked_key("radar", "db")
+            && is_web_locked_key("radar", "out_dir")
+            && is_web_locked_key("llm", "key_file")
+            && is_web_locked_key("auth", "admin_emails"),
+        "",
+    );
+    check(
+        "SSRF 校验：拦截云元数据/内网/回环，放行本机 llm.base_url 与公网 HTTPS",
+        validate_outbound_url("http://169.254.169.254/latest/meta-data/", false, false).is_err()
+            && validate_outbound_url("http://127.0.0.1:8000/api/config", false, false).is_err()
+            && validate_outbound_url("http://10.0.0.1/admin", false, false).is_err()
+            && validate_outbound_url("http://[::1]:8000/", false, false).is_err()
+            && validate_outbound_url("https://example.com/hook", false, false).is_ok()
+            && validate_url_value("llm", "base_url", "http://127.0.0.1:3425").is_ok()
+            && validate_url_value("push", "webhook", "http://127.0.0.1:8000/hook").is_err(),
+        "",
+    );
+    let rl_ok = check_rate_limit("selftest_rl", "ip1", 2, std::time::Duration::from_secs(60)).is_ok()
+        && check_rate_limit("selftest_rl", "ip1", 2, std::time::Duration::from_secs(60)).is_ok()
+        && check_rate_limit("selftest_rl", "ip1", 2, std::time::Duration::from_secs(60)).is_err();
+    check("滑动窗口限流超出阈值后触发拒绝", rl_ok, "");
+
+    let p_cap = PathBuf::from(format!("{}.cap.sqlite", tmp_base.display()));
+    drop_sqlite(&p_cap);
+    let cap_store = Store::open(&p_cap, log.clone(), 2, &["bili".into()], 2, "北京").unwrap();
+    let cap_user = cap_store
+        .create_user("cap@example.com", &pw_hash, &empty_wl, true)
+        .unwrap();
+    let mut cap_tokens = Vec::new();
+    for i in 0..12 {
+        let th = sha256_hex(&format!("cap-tok-{i}"));
+        cap_store
+            .create_session(cap_user.id, &th, &now_iso, &fut_exp)
+            .unwrap();
+        cap_tokens.push(th);
+    }
+    let first_evicted = cap_store
+        .get_user_by_session(&cap_tokens[0], &now_iso)
+        .unwrap()
+        .is_none();
+    let latest_kept = cap_store
+        .get_user_by_session(&cap_tokens[11], &now_iso)
+        .unwrap()
+        .is_some();
+    check(
+        "单用户活跃 Session 上限裁剪（保留最新 10 个）",
+        first_evicted && latest_kept,
+        "",
+    );
+    drop(cap_store);
+    drop_sqlite(&p_cap);
 
     println!();
     if fails.is_empty() {

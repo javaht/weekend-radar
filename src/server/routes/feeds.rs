@@ -15,6 +15,7 @@ use crate::core::models::{price_tier, Event};
 use crate::core::planner::{build_combo_from_events, suggest_weekend_combo_for_day};
 use crate::core::timerange::{event_weekend_dates, parse_date, weekend_groups};
 use crate::core::weather::{fetch_city_weather, summarize_weekend_weather};
+use crate::server::auth::trust_proxy_headers;
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
 
@@ -209,21 +210,35 @@ pub async fn get_rss_feed(
     let site_url = if !pub_url.is_empty() {
         pub_url
     } else {
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(|s| s.trim())
-            .filter(|s| matches!(*s, "http" | "https"))
-            .unwrap_or("http");
-        let host = headers
-            .get("x-forwarded-host")
-            .or_else(|| headers.get(header::HOST))
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("127.0.0.1:8000");
+        let trust_proxy = trust_proxy_headers(&cfg);
+        let proto = if trust_proxy {
+            headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(|s| s.trim())
+                .filter(|s| matches!(*s, "http" | "https"))
+                .unwrap_or("http")
+        } else {
+            "http"
+        };
+        let host = if trust_proxy {
+            headers
+                .get("x-forwarded-host")
+                .or_else(|| headers.get(header::HOST))
+        } else {
+            headers.get(header::HOST)
+        }
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 255
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']'))
+        })
+        .unwrap_or("127.0.0.1:8000");
         format!("{proto}://{host}")
     };
     let self_url = format!("{site_url}/api/feed.xml?city={}", urlencoding::encode(&city_name));

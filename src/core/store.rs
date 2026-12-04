@@ -1494,6 +1494,17 @@ impl Store {
             "INSERT INTO user_sessions(token_hash, user_id, created_at, expires_at) VALUES(?1, ?2, ?3, ?4)",
             params![token_hash, user_id, now_iso, expires_at],
         )?;
+        let _ = self.conn.execute(
+            "DELETE FROM user_sessions
+             WHERE user_id = ?1
+               AND token_hash NOT IN (
+                 SELECT token_hash FROM user_sessions
+                 WHERE user_id = ?1
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 10
+               )",
+            params![user_id],
+        );
         Ok(())
     }
 

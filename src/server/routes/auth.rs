@@ -1,18 +1,21 @@
 //! 邮箱 + 密码注册、登录、登出与会话状态接口。
 
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{header::SET_COOKIE, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
+use std::net::SocketAddr;
+use std::time::Duration;
 
 use crate::core::store::CreateUserError;
 use crate::server::auth::{
-    allow_public_register, auth_status_for_state, build_session_cookie, configured_admin_emails,
-    expires_utc_iso, extract_cookie, generate_session_token, hash_password, is_origin_allowed,
-    is_user_admin, normalize_and_validate_email, now_utc_iso, sha256_hex, validate_password,
-    verify_password, SESSION_COOKIE_NAME, SESSION_TTL_SECS,
+    allow_public_register, auth_status_for_state, build_session_cookie, check_rate_limit, client_ip,
+    configured_admin_emails, expires_utc_iso, extract_cookie, generate_session_token,
+    hash_password_async, is_origin_allowed, is_user_admin, normalize_and_validate_email,
+    now_utc_iso, sha256_hex, trust_proxy_headers, validate_password, verify_password_async,
+    SESSION_COOKIE_NAME, SESSION_TTL_SECS,
 };
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
@@ -31,12 +34,22 @@ pub async fn get_auth_status(State(st): State<AppState>, headers: HeaderMap) -> 
 
 pub async fn register(
     State(st): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(req): Json<AuthCredentialsRequest>,
 ) -> Response {
     if !is_origin_allowed(&headers) {
         return api_err(StatusCode::FORBIDDEN, "跨站来源不允许注册");
     }
+    let cfg = st.get_cfg(None);
+    let ip = client_ip(&headers, peer.map(|c| c.0), trust_proxy_headers(&cfg));
+    if let Err(retry) = check_rate_limit("register_ip", &ip, 5, Duration::from_secs(600)) {
+        return api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("注册请求过于频繁，请 {retry} 秒后再试"),
+        );
+    }
+
     let email = match normalize_and_validate_email(&req.email) {
         Ok(e) => e,
         Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
@@ -45,10 +58,12 @@ pub async fn register(
         return api_err(StatusCode::BAD_REQUEST, msg);
     }
 
-    let cfg = st.get_cfg(None);
     let admin_emails = configured_admin_emails(&cfg);
     let allow_register = allow_public_register(&cfg);
-    let pw_hash = hash_password(&req.password);
+    let pw_hash = match hash_password_async(req.password).await {
+        Ok(h) => h,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
 
     let store = match st.open_store(None, "") {
         Ok(s) => s,
@@ -83,6 +98,7 @@ pub async fn register(
         "authenticated": true,
         "is_admin": is_admin,
         "has_admin": is_admin || store.count_admins().map(|c| c > 0).unwrap_or(false),
+        "admin_whitelist_enabled": !admin_emails.is_empty(),
         "allow_register": allow_register,
         "user": {
             "id": user.id,
@@ -97,21 +113,41 @@ pub async fn register(
 
 pub async fn login(
     State(st): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(req): Json<AuthCredentialsRequest>,
 ) -> Response {
     if !is_origin_allowed(&headers) {
         return api_err(StatusCode::FORBIDDEN, "跨站来源不允许登录");
     }
+    let cfg = st.get_cfg(None);
+    let ip = client_ip(&headers, peer.map(|c| c.0), trust_proxy_headers(&cfg));
+    if let Err(retry) = check_rate_limit("login_ip", &ip, 20, Duration::from_secs(300)) {
+        return api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("登录尝试过于频繁，请 {retry} 秒后再试"),
+        );
+    }
+
     let email = match normalize_and_validate_email(&req.email) {
         Ok(e) => e,
         Err(msg) => return api_err(StatusCode::BAD_REQUEST, msg),
     };
+    if let Err(retry) = check_rate_limit(
+        "login_acct",
+        &format!("{ip}:{email}"),
+        10,
+        Duration::from_secs(300),
+    ) {
+        return api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("登录尝试过于频繁，请 {retry} 秒后再试"),
+        );
+    }
     if req.password.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "请输入密码");
     }
 
-    let cfg = st.get_cfg(None);
     let admin_emails = configured_admin_emails(&cfg);
     let allow_register = allow_public_register(&cfg);
 
@@ -126,8 +162,10 @@ pub async fn login(
         Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("查询用户失败: {e}")),
     };
 
-    if !verify_password(&req.password, &pw_hash) {
-        return api_err(StatusCode::UNAUTHORIZED, "邮箱或密码错误");
+    match verify_password_async(req.password, pw_hash).await {
+        Ok(true) => {}
+        Ok(false) => return api_err(StatusCode::UNAUTHORIZED, "邮箱或密码错误"),
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 
     if user.role != "admin" && admin_emails.contains(&user.email) {
@@ -150,6 +188,7 @@ pub async fn login(
         "authenticated": true,
         "is_admin": is_admin,
         "has_admin": is_admin || store.count_admins().map(|c| c > 0).unwrap_or(false),
+        "admin_whitelist_enabled": !admin_emails.is_empty(),
         "allow_register": allow_register,
         "user": {
             "id": user.id,

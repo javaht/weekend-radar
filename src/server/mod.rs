@@ -5,11 +5,14 @@ pub mod routes;
 pub mod scheduler;
 pub mod state;
 
-use axum::http::{HeaderValue, Method};
-use axum::response::Html;
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::json;
+use std::net::SocketAddr;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -19,6 +22,50 @@ use crate::server::auth::allowed_origins;
 use crate::server::routes::{auth as auth_routes, config, events, feeds, llm, push, radar};
 use crate::server::scheduler::spawn_scheduler;
 use crate::server::state::AppState;
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_asset = req.uri().path().starts_with("/assets/");
+    let mut resp = next.run(req).await;
+    let status = resp.status();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("geolocation=(), microphone=(), camera=()"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ),
+    );
+
+    let is_html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/html"));
+    if is_html {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+        );
+        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    } else if is_asset && status == StatusCode::OK {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
+    resp
+}
 
 pub fn build_router(state: AppState) -> Router {
     let origins: Vec<HeaderValue> = allowed_origins()
@@ -82,7 +129,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors);
 
     let web_dist = abspath("web/dist");
-    if web_dist.is_dir() && web_dist.join("index.html").is_file() {
+    let router = if web_dist.is_dir() && web_dist.join("index.html").is_file() {
         let index_file = web_dist.join("index.html");
         let svc = ServeDir::new(web_dist).fallback(ServeFile::new(index_file));
         api.fallback_service(svc)
@@ -97,7 +144,11 @@ pub fn build_router(state: AppState) -> Router {
 <p>构建完成后刷新此页面即可使用控制台；API 健康检查：<a href="/api/health">/api/health</a>。</p></body></html>"#,
         );
         api.fallback(get(move || async move { guide.clone() }))
-    }
+    };
+
+    router
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn(security_headers_middleware))
 }
 
 pub async fn do_serve(host: &str, port: u16) -> i32 {
@@ -122,7 +173,12 @@ pub async fn do_serve(host: &str, port: u16) -> i32 {
             return EXIT_FAIL;
         }
     };
-    if let Err(e) = axum::serve(listener, app).await {
+    if let Err(e) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    {
         eprintln!("[!] Web 服务异常退出: {e}");
         return EXIT_FAIL;
     }

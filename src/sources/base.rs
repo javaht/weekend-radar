@@ -98,18 +98,27 @@ impl SourceResult {
     }
 }
 
-pub fn clean_cover_url(raw: Option<&str>) -> String {
+pub fn clean_http_url(raw: Option<&str>) -> String {
     let s = raw.unwrap_or("").trim();
-    if s.is_empty() {
+    if s.is_empty() || s.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
         return String::new();
     }
-    if let Some(rest) = s.strip_prefix("//") {
-        return format!("https://{rest}");
+    let candidate = if let Some(rest) = s.strip_prefix("//") {
+        format!("https://{rest}")
+    } else {
+        s.to_string()
+    };
+    let Ok(parsed) = url::Url::parse(&candidate) else {
+        return String::new();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return String::new();
     }
-    if s.starts_with("http://") || s.starts_with("https://") {
-        return s.to_string();
-    }
-    String::new()
+    parsed.to_string()
+}
+
+pub fn clean_cover_url(raw: Option<&str>) -> String {
+    clean_http_url(raw)
 }
 
 fn tri_val(v: Option<&Value>) -> Option<bool> {
@@ -220,10 +229,13 @@ pub fn coerce_event(
         ed = sd;
     }
     let raw_url = val_as_str(obj.get("url"));
-    let url = if raw_url.is_empty() {
-        fallback_url.to_string()
-    } else {
-        raw_url
+    let url = {
+        let u = clean_http_url(Some(&raw_url));
+        if u.is_empty() {
+            clean_http_url(Some(fallback_url))
+        } else {
+            u
+        }
     };
     let mut cat = val_as_str(obj.get("category")).to_uppercase();
     if !matches!(cat.as_str(), "A" | "B" | "C") {

@@ -8,10 +8,13 @@ use rand::RngCore;
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
-use crate::core::config::RadarConfig;
+use crate::core::config::{load_config, RadarConfig};
 use crate::core::store::UserRecord;
 use crate::server::state::AppState;
 
@@ -66,6 +69,35 @@ fn norm_authority(raw: &str, scheme_hint: Option<&str>) -> String {
     s
 }
 
+fn is_valid_host_header(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 255
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']'))
+}
+
+pub fn trust_proxy_headers(cfg: &RadarConfig) -> bool {
+    if let Ok(v) = std::env::var("RADAR_TRUST_PROXY") {
+        let low = v.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    let raw = cfg.get("server", "trust_proxy").trim().to_ascii_lowercase();
+    matches!(raw.as_str(), "1" | "true" | "yes" | "on")
+}
+
+fn trust_proxy_env_or_cfg(cfg: Option<&RadarConfig>) -> bool {
+    match cfg {
+        Some(c) => trust_proxy_headers(c),
+        None => trust_proxy_headers(&load_config(None)),
+    }
+}
+
 pub fn is_same_origin(headers: &HeaderMap, origin: &str) -> bool {
     let Ok(parsed) = url::Url::parse(origin) else {
         return false;
@@ -79,13 +111,22 @@ pub fn is_same_origin(headers: &HeaderMap, origin: &str) -> bool {
         None => host.to_ascii_lowercase(),
     };
 
-    for hname in ["x-forwarded-host", "host"] {
+    let trust_proxy = trust_proxy_env_or_cfg(None);
+    let check_header = |hname: &str| -> bool {
         if let Some(hv) = headers.get(hname).and_then(|v| v.to_str().ok()) {
             let first = hv.split(',').next().unwrap_or("").trim();
-            if !first.is_empty() && norm_authority(first, Some(scheme)) == origin_auth {
+            if is_valid_host_header(first) && norm_authority(first, Some(scheme)) == origin_auth {
                 return true;
             }
         }
+        false
+    };
+
+    if check_header("host") {
+        return true;
+    }
+    if trust_proxy && check_header("x-forwarded-host") {
+        return true;
     }
     false
 }
@@ -194,6 +235,73 @@ pub fn verify_password(password: &str, encoded: &str) -> bool {
     constant_time_eq_bytes(&actual, &expected)
 }
 
+fn pbkdf2_semaphore() -> &'static Semaphore {
+    static SEM: OnceLock<Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| Semaphore::new(4))
+}
+
+pub async fn hash_password_async(password: String) -> Result<String, String> {
+    let _permit = pbkdf2_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "认证服务繁忙".to_string())?;
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| format!("密码哈希失败: {e}"))
+}
+
+pub async fn verify_password_async(password: String, encoded: String) -> Result<bool, String> {
+    let _permit = pbkdf2_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "认证服务繁忙".to_string())?;
+    tokio::task::spawn_blocking(move || verify_password(&password, &encoded))
+        .await
+        .map_err(|e| format!("密码校验失败: {e}"))
+}
+
+pub fn check_rate_limit(bucket: &str, key: &str, max_hits: usize, window: Duration) -> Result<(), u64> {
+    static STORE: OnceLock<Mutex<HashMap<String, Vec<Instant>>>> = OnceLock::new();
+    let map_lock = STORE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let cutoff = now.checked_sub(window).unwrap_or(now);
+
+    if map.len() > 2000 {
+        map.retain(|_, ts| {
+            ts.retain(|t| *t > cutoff);
+            !ts.is_empty()
+        });
+    }
+
+    let full_key = format!("{bucket}:{key}");
+    let entry = map.entry(full_key).or_default();
+    entry.retain(|t| *t > cutoff);
+    if entry.len() >= max_hits {
+        let oldest = entry.first().copied().unwrap_or(now);
+        let elapsed = now.saturating_duration_since(oldest);
+        let retry = window.saturating_sub(elapsed).as_secs().max(1);
+        return Err(retry);
+    }
+    entry.push(now);
+    Ok(())
+}
+
+pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>, trust_proxy: bool) -> String {
+    if trust_proxy {
+        for hname in ["x-forwarded-for", "x-real-ip"] {
+            if let Some(raw) = headers.get(hname).and_then(|v| v.to_str().ok()) {
+                let first = raw.split(',').next().unwrap_or("").trim();
+                if !first.is_empty() && first.len() <= 64 {
+                    return first.to_string();
+                }
+            }
+        }
+    }
+    peer.map(|p| p.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 pub fn sha256_hex(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
     let mut out = String::with_capacity(digest.len() * 2);
@@ -266,16 +374,40 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn request_is_https(headers: &HeaderMap) -> bool {
-    if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
-        if proto
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case("https")
-        {
+fn force_secure_cookie(cfg: Option<&RadarConfig>) -> bool {
+    if let Ok(v) = std::env::var("RADAR_SECURE_COOKIE") {
+        let low = v.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
             return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    if let Some(c) = cfg {
+        let raw = c.get("auth", "secure_cookie").trim().to_ascii_lowercase();
+        if matches!(raw.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+    }
+    false
+}
+
+fn request_is_https(headers: &HeaderMap, cfg: Option<&RadarConfig>) -> bool {
+    if force_secure_cookie(cfg) {
+        return true;
+    }
+    if trust_proxy_env_or_cfg(cfg) {
+        if let Some(proto) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+            if proto
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("https")
+            {
+                return true;
+            }
         }
     }
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
@@ -288,7 +420,7 @@ fn request_is_https(headers: &HeaderMap) -> bool {
 
 pub fn build_session_cookie(headers: &HeaderMap, token: Option<&str>, max_age: i64) -> HeaderValue {
     let val = token.unwrap_or("");
-    let secure = if request_is_https(headers) {
+    let secure = if request_is_https(headers, None) {
         "; Secure"
     } else {
         ""
@@ -440,6 +572,7 @@ pub fn auth_status_for_state(st: &AppState, headers: &HeaderMap) -> Value {
         "authenticated": authenticated,
         "is_admin": is_admin,
         "has_admin": has_admin,
+        "admin_whitelist_enabled": !admin_emails.is_empty(),
         "allow_register": allow_register,
         "user": user_json,
         "public": public,

@@ -7,6 +7,7 @@ use crate::core::genre::{genre_label, genre_of_rich};
 use crate::core::geo::{amap_search_url, extract_district};
 use crate::core::models::Event;
 use crate::core::timerange::parse_date;
+use crate::sources::base::clean_http_url;
 
 fn ics_escape(text: &str) -> String {
     text.replace('\\', "\\\\")
@@ -141,8 +142,9 @@ pub fn build_ics_with_options(
         if !ev.note.is_empty() {
             desc.push(format!("看点：{}", ev.note));
         }
-        if !ev.url.is_empty() {
-            desc.push(format!("详情：{}", ev.url));
+        let safe_url = clean_http_url(Some(&ev.url));
+        if !safe_url.is_empty() {
+            desc.push(format!("详情：{safe_url}"));
         }
         if !map_url.is_empty() {
             desc.push(format!("地图：{map_url}"));
@@ -178,8 +180,8 @@ pub fn build_ics_with_options(
         if !loc.is_empty() {
             lines.push(format!("LOCATION:{}", ics_escape(loc)));
         }
-        if !ev.url.is_empty() {
-            lines.push(format!("URL:{}", ev.url));
+        if !safe_url.is_empty() {
+            lines.push(format!("URL:{safe_url}"));
         }
         if !is_cancelled && alarm_days > 0 {
             lines.push("BEGIN:VALARM".into());
@@ -270,7 +272,9 @@ pub fn build_rss_with_self(events: &[Event], city: &str, site_url: &str, self_ur
         let g_label = genre_label(genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category));
         let map_url = amap_search_url(c, &ev.venue, &ev.name);
         let guid = event_uid(ev, c);
-        let ev_link = if ev.url.is_empty() { link } else { ev.url.as_str() };
+        let safe_url = clean_http_url(Some(&ev.url));
+        let safe_cover = clean_http_url(Some(&ev.cover_url));
+        let ev_link = if safe_url.is_empty() { link } else { safe_url.as_str() };
 
         let span = if !ev.end_date.is_empty() && ev.end_date != ev.start_date {
             format!("{} ~ {}", ev.start_date, ev.end_date)
@@ -279,10 +283,10 @@ pub fn build_rss_with_self(events: &[Event], city: &str, site_url: &str, self_ur
         };
 
         let mut html_parts = Vec::new();
-        if !ev.cover_url.is_empty() {
+        if !safe_cover.is_empty() {
             html_parts.push(format!(
                 "<p><img src=\"{}\" alt=\"{}\" style=\"max-width:480px;border-radius:8px;\" /></p>",
-                html_esc(&ev.cover_url),
+                html_esc(&safe_cover),
                 html_esc(&ev.name)
             ));
         }
@@ -307,8 +311,8 @@ pub fn build_rss_with_self(events: &[Event], city: &str, site_url: &str, self_ur
             html_parts.push(format!("<p><strong>看点：</strong>{}</p>", html_esc(&ev.note)));
         }
         let mut links = Vec::new();
-        if !ev.url.is_empty() {
-            links.push(format!("<a href=\"{}\">查看活动详情 / 购票</a>", html_esc(&ev.url)));
+        if !safe_url.is_empty() {
+            links.push(format!("<a href=\"{}\">查看活动详情 / 购票</a>", html_esc(&safe_url)));
         }
         if !map_url.is_empty() {
             links.push(format!("<a href=\"{}\">高德地图导航</a>", html_esc(&map_url)));
@@ -327,11 +331,11 @@ pub fn build_rss_with_self(events: &[Event], city: &str, site_url: &str, self_ur
             now_rfc.clone()
         };
 
-        let enclosure_xml = if !ev.cover_url.is_empty() {
+        let enclosure_xml = if !safe_cover.is_empty() {
             format!(
                 "\n      <enclosure url=\"{}\" type=\"{}\" length=\"0\" />",
-                xml_escape(&ev.cover_url),
-                cover_mime(&ev.cover_url)
+                xml_escape(&safe_cover),
+                cover_mime(&safe_cover)
             )
         } else {
             String::new()

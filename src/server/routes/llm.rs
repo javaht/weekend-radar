@@ -9,7 +9,9 @@ use serde_json::json;
 
 use crate::core::llm::fetch_model_ids;
 use crate::server::auth::require_admin_write;
-use crate::server::config_io::{validate_url_value, MASK};
+use crate::server::config_io::{
+    allow_private_urls, validate_outbound_url_with_dns, validate_url_value, MASK,
+};
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
 
@@ -43,6 +45,10 @@ pub async fn list_models(
         }
         if field == "base_url" {
             if let Err(e) = validate_url_value("llm", field, val) {
+                return api_err(StatusCode::BAD_REQUEST, e);
+            }
+            let allow_priv = allow_private_urls();
+            if let Err(e) = validate_outbound_url_with_dns(val, true, allow_priv).await {
                 return api_err(StatusCode::BAD_REQUEST, e);
             }
         }

@@ -453,8 +453,8 @@
                 <!-- 第二行：标题 + 右侧醒目价格 -->
                 <div class="mt-1 flex items-baseline justify-between gap-3">
                   <a
-                    v-if="ev.url"
-                    :href="ev.url"
+                    v-if="safeExternalUrl(ev.url)"
+                    :href="safeExternalUrl(ev.url)"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="min-w-0 flex-1 text-[15px] font-semibold leading-snug tracking-tight text-ink hover:underline sm:text-[16px]"
@@ -485,8 +485,8 @@
                       <MapPin class="flex-shrink-0 text-muted-soft" :size="12" />
                       <span class="truncate">{{ ev.venue || '未指定场馆 / 线上' }}</span>
                       <a
-                        v-if="ev.map_url"
-                        :href="ev.map_url"
+                        v-if="safeExternalUrl(ev.map_url)"
+                        :href="safeExternalUrl(ev.map_url)"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="inline-flex flex-shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[11px] text-accent-blue hover:bg-accent-blue/10"
@@ -671,7 +671,7 @@ import ComboModal from '../components/ComboModal.vue'
 import SubscribeModal from '../components/SubscribeModal.vue'
 import ImportEventModal from '../components/ImportEventModal.vue'
 import {
-  api, copyTextSafe, type GroupedEventsResponse, type EventItem,
+  api, copyTextSafe, safeExternalUrl, type GroupedEventsResponse, type EventItem,
   type WeekendWeather, type ComboPlanResponse,
 } from '../api/client'
 

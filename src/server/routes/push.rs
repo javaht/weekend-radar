@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 
 use crate::core::push::{send as push_send, SUPPORTED_CHANNELS};
 use crate::server::auth::{require_admin, require_admin_write};
-use crate::server::config_io::validate_url_value;
+use crate::server::config_io::{
+    allow_private_urls, validate_outbound_url_with_dns, validate_url_value,
+};
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
 
@@ -42,9 +44,13 @@ pub async fn test_push_channel(
     }
     let mut pcfg = st.get_cfg(None);
 
+    let allow_priv = allow_private_urls();
     if let Some(wh) = &req.webhook {
         if !wh.is_empty() {
             if let Err(e) = validate_url_value("push", "webhook", wh) {
+                return api_err(StatusCode::BAD_REQUEST, e);
+            }
+            if let Err(e) = validate_outbound_url_with_dns(wh, allow_priv, allow_priv).await {
                 return api_err(StatusCode::BAD_REQUEST, e);
             }
         }
@@ -100,6 +106,13 @@ pub async fn test_push_channel(
         for (k, v) in fields {
             if let Err(e) = validate_url_value("push", &k, &v) {
                 return api_err(StatusCode::BAD_REQUEST, e);
+            }
+            if (k == "base_url" || k == "endpoint" || k.contains("webhook") || k.ends_with("_url"))
+                && !v.trim().is_empty()
+            {
+                if let Err(e) = validate_outbound_url_with_dns(&v, allow_priv, allow_priv).await {
+                    return api_err(StatusCode::BAD_REQUEST, e);
+                }
             }
             pcfg.set("push", &k, &v);
         }

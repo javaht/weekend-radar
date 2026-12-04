@@ -14,8 +14,8 @@ use crate::core::llm::PROVIDER_PRESETS;
 use crate::core::models::{price_tier_label, PRICE_TIERS};
 use crate::server::auth::{require_admin, require_admin_write};
 use crate::server::config_io::{
-    mask_sections_json, replace_ini_lines, split_changes_with_clear, validate_url_value,
-    ChangesMap, LOCAL_HEADER,
+    is_web_locked_key, mask_sections_json, replace_ini_lines, split_changes_with_clear,
+    validate_ini_entry, validate_url_value, ChangesMap, LOCAL_HEADER,
 };
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
@@ -243,6 +243,15 @@ pub async fn update_config(
 
     for (sec_name, kv) in &changes {
         for (k, v) in kv {
+            if is_web_locked_key(sec_name, k) {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("出于安全考虑，不允许通过 Web 修改 {sec_name}.{k}"),
+                );
+            }
+            if let Err(e) = validate_ini_entry(sec_name, k, v) {
+                return api_err(StatusCode::BAD_REQUEST, e);
+            }
             if let Err(e) = validate_url_value(sec_name, k, v) {
                 return api_err(StatusCode::BAD_REQUEST, e);
             }

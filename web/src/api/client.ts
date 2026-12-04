@@ -201,6 +201,7 @@ export interface AuthStatusResponse {
   authenticated: boolean
   is_admin: boolean
   has_admin: boolean
+  admin_whitelist_enabled?: boolean
   allow_register: boolean
   user: AuthUser | null
   public: boolean
@@ -244,6 +245,12 @@ export function setWriteToken(token: string) {
       window.localStorage.removeItem(TOKEN_STORAGE_KEY)
     }
   } catch {}
+}
+
+export function safeExternalUrl(raw?: string): string {
+  const s = (raw || '').trim()
+  if (!s || /[\r\n\0]/.test(s)) return ''
+  return /^https?:\/\//i.test(s) ? s : ''
 }
 
 export async function copyTextSafe(text: string): Promise<boolean> {

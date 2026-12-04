@@ -5,10 +5,16 @@
     </div>
 
     <div
-      v-if="status && !status.has_admin"
+      v-if="status && !status.has_admin && !status.admin_whitelist_enabled"
       class="rounded-xl border border-accent-blue/25 bg-accent-blue/5 px-3 py-2 text-[12px] leading-relaxed text-ink"
     >
       <span class="font-semibold">首次初始化：</span>首个注册的邮箱账号将自动成为后台管理员。
+    </div>
+    <div
+      v-else-if="status && !status.has_admin && status.admin_whitelist_enabled"
+      class="rounded-xl border border-accent-blue/25 bg-accent-blue/5 px-3 py-2 text-[12px] leading-relaxed text-ink"
+    >
+      <span class="font-semibold">管理员白名单已启用：</span>请使用白名单邮箱注册以解锁后台。
     </div>
 
     <!-- 模式切换：邮箱登录 / 邮箱注册 -->

@@ -31,8 +31,11 @@ COPY --from=builder /src/target/release/weekend-radar /app/weekend-radar
 COPY --from=web /web/dist /app/web/dist
 COPY config.ini /app/config.ini
 COPY docs /app/docs
-RUN mkdir -p /app/data/reports /app/data/config
+RUN groupadd --system radar && useradd --system --gid radar --home-dir /app --shell /usr/sbin/nologin radar \
+    && mkdir -p /app/data/reports /app/data/config \
+    && chown -R radar:radar /app
 
+USER radar
 VOLUME ["/app/data"]
 EXPOSE 8000
 
