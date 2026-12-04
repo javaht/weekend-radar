@@ -56,14 +56,6 @@
             <div class="flex items-center gap-2 text-[11px]">
               <button
                 type="button"
-                @click="selectAllRunCities"
-                class="font-medium text-accent-blue hover:underline"
-              >
-                全选全部城市
-              </button>
-              <span class="text-hairline">|</span>
-              <button
-                type="button"
                 @click="selectSingleRunCity(props.city)"
                 class="text-muted hover:text-ink hover:underline"
               >
@@ -83,6 +75,16 @@
                 : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
             >
               {{ c }}
+            </button>
+            <button
+              type="button"
+              @click="toggleAllRunCities"
+              class="tactile-button rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors"
+              :class="isAllRunCitiesSelected
+                ? 'border-ink bg-ink text-white'
+                : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
+            >
+              All
             </button>
           </div>
         </div>
@@ -553,9 +555,19 @@ const digestCities = computed(() => {
   return selectedRunCities.value
 })
 
-function selectAllRunCities() {
-  runCitiesCustomized.value = true
-  selectedRunCities.value = [...cityOptions.value]
+const isAllRunCitiesSelected = computed(() =>
+  cityOptions.value.length > 0
+  && selectedRunCities.value.length >= cityOptions.value.length
+  && cityOptions.value.every(c => selectedRunCities.value.includes(c))
+)
+
+function toggleAllRunCities() {
+  if (isAllRunCitiesSelected.value) {
+    selectSingleRunCity(props.city)
+  } else {
+    runCitiesCustomized.value = true
+    selectedRunCities.value = [...cityOptions.value]
+  }
 }
 
 function selectSingleRunCity(c: string) {
