@@ -46,6 +46,11 @@ fn mem_cache() -> &'static RwLock<HashMap<String, CacheEntry>> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+fn weather_disk_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 fn now_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -271,6 +276,7 @@ pub async fn fetch_city_weather_with(
             w.insert(c.clone(), rec.clone());
         }
         if let Some(cp) = cache_path {
+            let _disk_guard = weather_disk_lock().lock().unwrap_or_else(|e| e.into_inner());
             let mut disk = load_disk_cache(cp);
             disk.insert(c, rec);
             save_disk_cache(cp, &disk);

@@ -67,6 +67,11 @@ fn initialized_paths() -> &'static Mutex<HashSet<String>> {
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+fn db_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceStat {
     pub name: String,
@@ -281,6 +286,9 @@ impl Store {
             }
         }
         let conn = Connection::open(path)?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(15));
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         let path_str = path.to_string_lossy().into_owned();
         let def_city = default_city.trim().to_string();
         let conf = confirm_runs.max(1);
@@ -313,27 +321,30 @@ impl Store {
                     }
                 }
             }
-            for (eid, ename, evenue) in blank_rows {
-                let mut guessed = def_city.clone();
-                let mut hits = Vec::new();
-                for p in city_presets_list() {
-                    if p.name == def_city {
-                        continue;
+            if !blank_rows.is_empty() {
+                let _wlock = db_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+                for (eid, ename, evenue) in blank_rows {
+                    let mut guessed = def_city.clone();
+                    let mut hits = Vec::new();
+                    for p in city_presets_list() {
+                        if p.name == def_city {
+                            continue;
+                        }
+                        if evenue.contains(&p.name)
+                            || ename.contains(&format!("{}·", p.name))
+                            || ename.contains(&format!("{}站", p.name))
+                        {
+                            hits.push(p.name.clone());
+                        }
                     }
-                    if evenue.contains(&p.name)
-                        || ename.contains(&format!("{}·", p.name))
-                        || ename.contains(&format!("{}站", p.name))
-                    {
-                        hits.push(p.name.clone());
+                    if hits.len() == 1 {
+                        guessed = hits.remove(0);
                     }
+                    let _ = st.conn.execute(
+                        "UPDATE events SET city=? WHERE id=? AND (city IS NULL OR city='')",
+                        params![guessed, eid],
+                    );
                 }
-                if hits.len() == 1 {
-                    guessed = hits.remove(0);
-                }
-                let _ = st.conn.execute(
-                    "UPDATE events SET city=? WHERE id=? AND (city IS NULL OR city='')",
-                    params![guessed, eid],
-                );
             }
         }
         Ok(st)
@@ -657,6 +668,7 @@ impl Store {
         today_iso: &str,
         city: &str,
     ) -> rusqlite::Result<i64> {
+        let _wlock = db_write_lock().lock().unwrap_or_else(|e| e.into_inner());
         let tx = self.conn.unchecked_transaction()?;
         let (nn, sd, ed) = Self::key_of(ev, city);
         let existing: Option<DbEventRow> = tx
@@ -684,6 +696,7 @@ impl Store {
         source_stats: &[SourceStat],
         city: &str,
     ) -> rusqlite::Result<DiffReport> {
+        let _wlock = db_write_lock().lock().unwrap_or_else(|e| e.into_inner());
         let tx = self.conn.unchecked_transaction()?;
         self.expire_on(&tx, today_iso);
         let prev = Self::active_map_on(&tx, if city.is_empty() { None } else { Some(city) });

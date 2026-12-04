@@ -372,6 +372,14 @@ pub fn is_city_push_allowed(cfg: &RadarConfig, city: &str) -> bool {
     tokens.iter().any(|t| normalize_city_name(t) == target)
 }
 
+pub fn city_concurrency(cfg: &RadarConfig) -> usize {
+    cfg.as_int("radar", "city_concurrency", 3).clamp(1, 6) as usize
+}
+
+pub fn llm_concurrency(cfg: &RadarConfig) -> usize {
+    cfg.as_int("llm", "concurrency", 2).clamp(1, 6) as usize
+}
+
 pub fn get_city_preset(city_name: &str) -> CityPreset {
     let c = normalize_city_name(city_name);
     for p in city_presets_list() {
@@ -454,6 +462,7 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
         ("stable_sources", "bili,cpp,cncc,oschina,csdn,csdncalendar"),
         ("stable_confirm_runs", "1"),
         ("confirm_runs", "2"),
+        ("city_concurrency", "3"),
     ] {
         radar.insert(k.into(), v.into());
     }
@@ -483,6 +492,7 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
         ("max_tokens", "8192"),
         ("temperature", "0"),
         ("timeout", "180"),
+        ("concurrency", "2"),
     ] {
         llm.insert(k.into(), v.into());
     }
@@ -794,11 +804,13 @@ pub fn apply_env_and_city(cfg: &mut RadarConfig, cli: Option<&CliOverrides>) {
     let env_map = [
         ("RADAR_CITY", "radar", "city"),
         ("RADAR_WINDOW_DAYS", "radar", "window_days"),
+        ("RADAR_CITY_CONCURRENCY", "radar", "city_concurrency"),
         ("RADAR_LLM_PROVIDER", "llm", "provider"),
         ("RADAR_LLM_BASE_URL", "llm", "base_url"),
         ("RADAR_LLM_MODE", "llm", "mode"),
         ("RADAR_LLM_MODEL", "llm", "model"),
         ("RADAR_LLM_KEY", "llm", "key"),
+        ("RADAR_LLM_CONCURRENCY", "llm", "concurrency"),
         ("RADAR_PUSH_ENABLED", "push", "enabled"),
         ("RADAR_PUSH_CHANNEL", "push", "channel"),
         ("RADAR_PUSH_CITIES", "push", "push_cities"),

@@ -3,14 +3,21 @@
 use clap::{ArgGroup, Parser};
 use std::path::PathBuf;
 use std::process;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use weekend_radar::core::config::{
-    apply_env_and_city, load_config, normalize_city_name, resolve_city_list, CliOverrides,
+    apply_env_and_city, city_concurrency, load_config, normalize_city_name, resolve_city_list,
+    CliOverrides,
 };
-use weekend_radar::core::fetch::default_log;
+use weekend_radar::core::fetch::{default_log, LogFn};
 use weekend_radar::mcp::run_mcp_stdio;
-use weekend_radar::pipeline::{do_install_cron, do_plan, do_probe, do_run, do_weekend_digest};
+use weekend_radar::pipeline::{
+    do_install_cron, do_plan, do_probe, do_run, do_run_unlocked, do_weekend_digest,
+    do_weekend_digest_unlocked, ProcessLockGuard, EXIT_FAIL,
+};
 use weekend_radar::selftest::run_self_test;
 use weekend_radar::server::do_serve;
 
@@ -88,6 +95,10 @@ struct Cli {
     #[arg(long = "push-cities")]
     push_cities: Option<String>,
 
+    /// 覆盖多城市批量采集并发上限（1~6，默认读配置 city_concurrency=3）
+    #[arg(long)]
+    concurrency: Option<usize>,
+
     /// 覆盖 AI Provider
     #[arg(long)]
     provider: Option<String>,
@@ -139,22 +150,15 @@ async fn main() {
             }
         });
 
-        let mut first_err = 0i32;
-        for (idx, city_name) in target_cities.iter().enumerate() {
-            if target_cities.len() > 1 {
-                log(&format!(
-                    "========== [{}/{}] 城市: {city_name} ==========",
-                    idx + 1,
-                    target_cities.len()
-                ));
-            }
-            let mut cfg = base_cfg.clone();
+        if target_cities.len() <= 1 {
+            let city_name = &target_cities[0];
+            let mut cfg = base_cfg;
             let ov = CliOverrides {
                 city: Some(city_name.clone()),
-                provider: cli.provider.clone(),
-                model: cli.model.clone(),
-                base_url: cli.base_url.clone(),
-                channel: cli.channel.clone(),
+                provider: cli.provider,
+                model: cli.model,
+                base_url: cli.base_url,
+                channel: cli.channel,
             };
             apply_env_and_city(&mut cfg, Some(&ov));
 
@@ -168,7 +172,7 @@ async fn main() {
                 }
             }
 
-            let c = if cli.probe {
+            if cli.probe {
                 do_probe(&cfg, &log).await
             } else if cli.run {
                 do_run(&cfg, city_dry_run, cli.force_push, &log, None).await
@@ -176,15 +180,98 @@ async fn main() {
                 do_weekend_digest(&cfg, city_dry_run, cli.refresh, &log, None).await
             } else {
                 do_plan(&cfg, &log).await
+            }
+        } else {
+            let need_proc_lock = cli.run || (cli.weekend_digest && cli.refresh);
+            let _proc_lock = if need_proc_lock {
+                match ProcessLockGuard::acquire_default() {
+                    Ok(g) => Some(g),
+                    Err(msg) => {
+                        log(&format!("[!] {msg}"));
+                        process::exit(EXIT_FAIL);
+                    }
+                }
+            } else {
+                None
             };
-            if c != 0 && first_err == 0 {
-                first_err = c;
+
+            let max_conc = cli
+                .concurrency
+                .unwrap_or_else(|| city_concurrency(&base_cfg))
+                .clamp(1, 6)
+                .min(target_cities.len());
+            log(&format!(
+                "========== 开始并发处理 {} 座城市（并发上限 {max_conc}） ==========",
+                target_cities.len()
+            ));
+
+            let sem = Arc::new(Semaphore::new(max_conc));
+            let mut set = JoinSet::new();
+
+            for (idx, city_name) in target_cities.iter().enumerate() {
+                let sem_c = sem.clone();
+                let mut cfg = base_cfg.clone();
+                let ov = CliOverrides {
+                    city: Some(city_name.clone()),
+                    provider: cli.provider.clone(),
+                    model: cli.model.clone(),
+                    base_url: cli.base_url.clone(),
+                    channel: cli.channel.clone(),
+                };
+                apply_env_and_city(&mut cfg, Some(&ov));
+
+                let mut city_dry_run = cli.dry_run;
+                if let Some(ref allow) = cli_push_allow {
+                    let norm_city = normalize_city_name(city_name);
+                    if allow.iter().any(|c| normalize_city_name(c) == norm_city) {
+                        cfg.set("push", "push_cities", "");
+                    } else {
+                        city_dry_run = true;
+                    }
+                }
+
+                let city_owned = city_name.clone();
+                let base_log = log.clone();
+                let stagger_ms = ((idx % max_conc) as u64) * 350;
+                let run_flag = cli.run;
+                let probe_flag = cli.probe;
+                let digest_flag = cli.weekend_digest;
+                let force_push = cli.force_push;
+                let refresh = cli.refresh;
+
+                set.spawn(async move {
+                    let Ok(_permit) = sem_c.acquire_owned().await else {
+                        return EXIT_FAIL;
+                    };
+                    if stagger_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+                    }
+                    let tag = format!("[{city_owned}] ");
+                    let clog: LogFn = Arc::new(move |msg: &str| {
+                        base_log(&format!("{tag}{msg}"));
+                    });
+                    if probe_flag {
+                        do_probe(&cfg, &clog).await
+                    } else if run_flag {
+                        do_run_unlocked(&cfg, city_dry_run, force_push, &clog, None).await
+                    } else if digest_flag {
+                        do_weekend_digest_unlocked(&cfg, city_dry_run, refresh, &clog, None).await
+                    } else {
+                        do_plan(&cfg, &clog).await
+                    }
+                });
             }
-            if idx + 1 < target_cities.len() {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+
+            let mut first_err = 0i32;
+            while let Some(res) = set.join_next().await {
+                match res {
+                    Ok(c) if c != 0 && first_err == 0 => first_err = c,
+                    Err(_) if first_err == 0 => first_err = EXIT_FAIL,
+                    _ => {}
+                }
             }
+            first_err
         }
-        first_err
     };
 
     if code != 0 {

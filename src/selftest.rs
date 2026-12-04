@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::core::config::{
-    abspath, apply_env_and_city, format_cities_label, is_city_push_allowed, load_config,
-    resolve_city_list, CliOverrides, OrderedSources, RadarConfig,
+    abspath, apply_env_and_city, city_concurrency, format_cities_label, is_city_push_allowed,
+    llm_concurrency, load_config, resolve_city_list, CliOverrides, OrderedSources, RadarConfig,
 };
 use crate::core::export::{build_ics, build_ics_with_options, build_rss};
-use crate::core::fetch::LogFn;
+use crate::core::fetch::{Fetcher, LogFn};
 use crate::core::genre::{genre_of_rich, GENRES};
 use crate::core::geo::{amap_search_url, extract_district, is_indoor_event};
 use crate::core::llm::{build_endpoint_url, resolve_provider_config, PostOverrideFn, LLM};
@@ -28,7 +28,8 @@ use crate::core::timerange::{
 use crate::core::weather::{fetch_city_weather_with, parse_open_meteo_daily, summarize_weekend_weather};
 use crate::mcp;
 use crate::pipeline::{
-    decide_push, filter_events, merge_events, venue_conflict, EXIT_FAIL, EXIT_OK,
+    decide_push, filter_events, merge_events, merge_events_for_city, venue_conflict, EXIT_FAIL,
+    EXIT_OK,
 };
 use crate::server::auth::require_write;
 use crate::server::config_io::{split_changes_with_clear, ChangesMap};
@@ -1303,6 +1304,119 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
             && sch_multi.push_cities == vec!["北京"]
             && !sch_multi.dry_run,
         "",
+    );
+
+    log("自测: 多城市并发保护（配置夹紧 / 无全局串城 / SQLite 并发写 / 按域名限频）");
+    let mut conc_cfg = RadarConfig::default();
+    check(
+        "默认配置含 city_concurrency 与 llm.concurrency",
+        conc_cfg.sections.get("radar").is_some_and(|m| m.contains_key("city_concurrency"))
+            && conc_cfg.sections.get("llm").is_some_and(|m| m.contains_key("concurrency")),
+        "",
+    );
+    conc_cfg.set("radar", "city_concurrency", "99");
+    conc_cfg.set("llm", "concurrency", "0");
+    check(
+        "并发上限安全夹紧在 1..=6",
+        city_concurrency(&conc_cfg) == 6 && llm_concurrency(&conc_cfg) == 1,
+        "",
+    );
+
+    let (m_bj, m_sh) = tokio::join!(
+        async {
+            let e1 = Event {
+                name: "北京·动漫展".into(),
+                start_date: "2026-11-07".into(),
+                venue: "国展顺义馆".into(),
+                ..Default::default()
+            }
+            .finalize();
+            merge_events_for_city(vec![e1], "北京", &log)
+        },
+        async {
+            let e2 = Event {
+                name: "上海·动漫展（上海站）".into(),
+                start_date: "2026-11-07".into(),
+                venue: "上海新国际".into(),
+                ..Default::default()
+            }
+            .finalize();
+            merge_events_for_city(vec![e2], "上海", &log)
+        }
+    );
+    check(
+        "多城市并发 merge_events_for_city 互不串城",
+        m_bj.len() == 1
+            && m_sh.len() == 1
+            && m_bj[0].extra.city == "北京"
+            && m_sh[0].extra.city == "上海"
+            && m_sh[0].name_norm_for_city("上海") == "动漫展",
+        "",
+    );
+
+    let p_conc = PathBuf::from(format!("{}.conc.sqlite", tmp_base.display()));
+    drop_sqlite(&p_conc);
+    // 先初始化一次 schema，再 4 个 tokio 任务同时打开连接并发写入不同城市
+    let _init_store = Store::open(&p_conc, log.clone(), 2, &["bili".into()], 1, "北京").unwrap();
+    drop(_init_store);
+    let mut db_tasks = Vec::new();
+    for c_name in ["北京", "上海", "广州", "深圳"] {
+        let p_c = p_conc.clone();
+        let l_c = log.clone();
+        let cname = c_name.to_string();
+        let fut_d = fut_day.clone();
+        let today_c = today_iso.clone();
+        let stats_c = ok_stats.clone();
+        db_tasks.push(tokio::spawn(async move {
+            let mut st = Store::open(&p_c, l_c, 2, &["bili".into()], 1, &cname).map_err(|e| e.to_string())?;
+            let ev = Event {
+                name: format!("{cname}并发测试活动"),
+                start_date: fut_d,
+                venue: format!("{cname}中心场馆"),
+                source: "bili".into(),
+                ..Default::default()
+            }
+            .finalize();
+            st.apply(&[ev], &today_c, true, &stats_c, &cname)
+                .map_err(|e| e.to_string())
+        }));
+    }
+    let mut db_all_ok = true;
+    for t in db_tasks {
+        if !matches!(t.await, Ok(Ok(_))) {
+            db_all_ok = false;
+        }
+    }
+    let verify_store = Store::open(&p_conc, log.clone(), 2, &["bili".into()], 1, "北京").unwrap();
+    let city_counts = verify_store.get_city_active_counts();
+    drop(verify_store);
+    drop_sqlite(&p_conc);
+    check(
+        "4 个并发写库任务无 SQLITE_BUSY 且 4 城均成功入库",
+        db_all_ok
+            && ["北京", "上海", "广州", "深圳"]
+                .iter()
+                .all(|c| city_counts.get(*c).copied().unwrap_or(0) == 1),
+        "",
+    );
+
+    let tf_fetcher = Fetcher::new(0.25, 5.0, 1, 1.0, vec![], log.clone());
+    let t_same0 = std::time::Instant::now();
+    tokio::join!(
+        tf_fetcher.throttle_for_url("https://same-host.test/a"),
+        tf_fetcher.throttle_for_url("https://same-host.test/b")
+    );
+    let same_elapsed = t_same0.elapsed().as_secs_f64();
+    let t_diff0 = std::time::Instant::now();
+    tokio::join!(
+        tf_fetcher.throttle_for_url("https://host-a.test/1"),
+        tf_fetcher.throttle_for_url("https://host-b.test/1")
+    );
+    let diff_elapsed = t_diff0.elapsed().as_secs_f64();
+    check(
+        "按域名限频：同域名并发串行间隔、不同域名并发不阻塞",
+        same_elapsed >= 0.20 && diff_elapsed < 0.18,
+        &format!("same={same_elapsed:.3}s diff={diff_elapsed:.3}s"),
     );
 
     println!();

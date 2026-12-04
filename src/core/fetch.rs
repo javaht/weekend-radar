@@ -4,11 +4,21 @@ use rand::Rng;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, USER_AGENT};
 use reqwest::Client;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use url::Url;
+
+fn host_limiter(host: &str) -> Arc<Mutex<Option<Instant>>> {
+    static MAP: OnceLock<std::sync::Mutex<HashMap<String, Arc<Mutex<Option<Instant>>>>>> = OnceLock::new();
+    let map = MAP.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(host.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone()
+}
 
 pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -148,6 +158,32 @@ impl Fetcher {
         *guard = Some(Instant::now());
     }
 
+    /// 进程级按域名串行限频，多城市并发时防止同一个站点同时被打爆触发风控。
+    pub async fn throttle_for_url(&self, url: &str) {
+        if self.interval <= 0.0 {
+            return;
+        }
+        let host = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_lowercase()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "_default".to_string());
+        let limiter = host_limiter(&host);
+        let mut guard = limiter.lock().await;
+        if let Some(prev) = *guard {
+            let gap = prev.elapsed().as_secs_f64();
+            if gap < self.interval {
+                let jitter = if self.interval >= 0.5 {
+                    rand::thread_rng().gen_range(0.0..0.25)
+                } else {
+                    0.0
+                };
+                tokio::time::sleep(Duration::from_secs_f64((self.interval - gap) + jitter)).await;
+            }
+        }
+        *guard = Some(Instant::now());
+    }
+
     pub async fn sleep_backoff(&self, attempt: usize) {
         let exp = 2_f64.powi((attempt.saturating_sub(1)) as i32);
         let jitter: f64 = rand::thread_rng().gen_range(0.0..1.0);
@@ -209,7 +245,7 @@ impl Fetcher {
         let mut last_err = String::new();
 
         for attempt in 1..=self.retries {
-            self.throttle().await;
+            self.throttle_for_url(&target).await;
             let t0 = Instant::now();
             let mut req = self.client.get(&target).headers(hdrs.clone());
             if let Some(p) = params {
@@ -219,6 +255,11 @@ impl Fetcher {
                 Ok(resp) => {
                     *self.calls.lock().await += 1;
                     let status = resp.status().as_u16();
+                    let retry_after_secs = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<f64>().ok());
                     let elapsed = t0.elapsed().as_secs_f64();
                     if status == 404 {
                         return FetchResult::err(404, target, "HTTP 404", elapsed);
@@ -231,9 +272,15 @@ impl Fetcher {
                             elapsed,
                         );
                     }
-                    if status >= 500 {
+                    if status == 429 || status >= 500 {
                         last_err = format!("HTTP {status}");
                         if attempt < self.retries {
+                            if status == 429 {
+                                if let Some(ra) = retry_after_secs {
+                                    tokio::time::sleep(Duration::from_secs_f64(ra.clamp(1.0, 30.0))).await;
+                                    continue;
+                                }
+                            }
                             self.sleep_backoff(attempt).await;
                             continue;
                         }
@@ -278,8 +325,10 @@ impl Fetcher {
                                 parsed.scheme(),
                                 parsed.host_str().unwrap_or("")
                             );
+                            self.throttle_for_url(&root).await;
                             let _ = self.client.get(&root).headers(hdrs.clone()).send().await;
                             *self.calls.lock().await += 1;
+                            self.throttle_for_url(&target).await;
                             let mut r2 = self.client.get(&target).headers(hdrs.clone());
                             if let Some(p) = params {
                                 r2 = r2.query(p);

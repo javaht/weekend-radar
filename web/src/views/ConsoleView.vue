@@ -53,7 +53,20 @@
             <span class="font-medium text-ink">
               采集城市（已选 {{ selectedRunCities.length }} / {{ cityOptions.length }} 城）
             </span>
-            <div class="flex items-center gap-2 text-[11px]">
+            <div class="flex flex-wrap items-center gap-2 text-[11px]">
+              <select
+                v-if="selectedRunCities.length > 1"
+                v-model.number="runConcurrency"
+                aria-label="并发上限"
+                class="rounded-lg border border-hairline bg-white px-2 py-0.5 text-[11px] text-ink outline-none"
+                title="同时采集的城市数量（按域名自动限频，防反爬与网关 429）"
+              >
+                <option :value="1">1 (串行)</option>
+                <option :value="2">2 城并发</option>
+                <option :value="3">3 城并发 (推荐)</option>
+                <option :value="4">4 城并发</option>
+                <option :value="6">6 城并发</option>
+              </select>
               <button
                 type="button"
                 @click="selectSingleRunCity(props.city)"
@@ -515,6 +528,7 @@ const schedules = ref<ScheduleItem[]>([])
 const cityOptions = ref<string[]>([props.city])
 const selectedRunCities = ref<string[]>([props.city])
 const runCitiesCustomized = ref(false)
+const runConcurrency = ref(3)
 const pushMode = ref<'default' | 'none' | 'custom'>('default')
 const selectedPushCities = ref<string[]>([props.city])
 
@@ -660,11 +674,18 @@ watch(() => props.city, (v) => {
 
 async function loadCities() {
   try {
-    const res = await api.getPresets()
+    const [res, cfgRes] = await Promise.all([
+      api.getPresets(),
+      api.getConfig().catch(() => null),
+    ])
     const names = (res.cities || []).map(c => c.name).filter(Boolean)
     if (names.length) {
       cityOptions.value = names
       if (!names.includes(scheduleSingleCity.value)) scheduleSingleCity.value = names[0]
+    }
+    const rawConc = Number(cfgRes?.sections?.radar?.city_concurrency)
+    if (Number.isFinite(rawConc) && rawConc >= 1 && rawConc <= 6) {
+      runConcurrency.value = rawConc
     }
   } catch {}
 }
@@ -818,6 +839,7 @@ async function handleDigest() {
   try {
     await api.triggerDigest({
       cities: digestCities.value,
+      concurrency: runConcurrency.value,
       dry_run: pushMode.value === 'none',
     })
     startFastStatusPoll()
@@ -878,6 +900,7 @@ async function handleRun() {
   try {
     await api.triggerRun({
       cities: selectedRunCities.value,
+      concurrency: runConcurrency.value,
       dry_run: pushMode.value === 'none',
       push_cities: pushMode.value === 'custom' ? selectedPushCities.value : undefined,
     })

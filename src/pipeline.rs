@@ -7,7 +7,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::core::config::{
     abspath, is_city_push_allowed, is_known_city, normalize_city_name, project_root, RadarConfig,
@@ -17,7 +17,7 @@ use crate::core::genre::{genre_of_rich, parse_disabled};
 use crate::core::geo::extract_district;
 use crate::core::llm::LLM;
 use crate::core::models::{
-    configure_city, current_city, price_anchor, venue_same_for_city, Event,
+    current_city, get_city_norm_state, price_anchor, venue_same_for_city, Event,
 };
 use crate::core::push::send as push_send;
 use crate::core::render::{
@@ -51,7 +51,7 @@ pub fn build_runtime(
     only: Option<&HashSet<String>>,
 ) -> (Fetcher, LLM, Vec<ConfiguredSource>) {
     let city = cfg.get("radar", "city");
-    configure_city(city);
+    let _ = get_city_norm_state(city);
     let fetcher = Fetcher::new(
         cfg.as_float("fetch", "interval", 2.0),
         cfg.as_float("fetch", "timeout", 20.0),
@@ -190,17 +190,16 @@ fn fuzzy_truncated_same(a: &str, b: &str) -> bool {
     }
 }
 
-pub fn merge_events(events: Vec<Event>, log: &LogFn) -> Vec<Event> {
+pub fn merge_events_for_city(events: Vec<Event>, city: &str, log: &LogFn) -> Vec<Event> {
     let mut merged: Vec<Event> = Vec::new();
     let mut conflicts = 0usize;
-    let def_city = current_city();
+    let def_city = normalize_city_name(city);
 
     for mut ev in events {
-        let ev_city = if ev.extra.city.is_empty() {
-            def_city.as_str()
-        } else {
-            ev.extra.city.as_str()
-        };
+        if ev.extra.city.is_empty() {
+            ev.extra.city = def_city.clone();
+        }
+        let ev_city = ev.extra.city.as_str();
         let ev_norm = ev.name_norm_for_city(ev_city);
         let mut matched_idx: Option<usize> = None;
 
@@ -284,6 +283,10 @@ pub fn merge_events(events: Vec<Event>, log: &LogFn) -> Vec<Event> {
         log(&format!("  [警告] 检出 {conflicts} 处跨源场馆冲突, 已合并并标注待核实"));
     }
     merged
+}
+
+pub fn merge_events(events: Vec<Event>, log: &LogFn) -> Vec<Event> {
+    merge_events_for_city(events, &current_city(), log)
 }
 
 pub fn fill_district(ev: &mut Event, target_city: Option<&str>) {
@@ -572,6 +575,7 @@ fn should_send_health_alert(
     }
 
     let now_ts = chrono::Utc::now().timestamp();
+    let _cd_lock = alert_cooldown_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut map: HashMap<String, i64> = std::fs::read_to_string(cooldown_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -596,17 +600,29 @@ fn should_send_health_alert(
         let _ = std::fs::create_dir_all(p);
     }
     if let Ok(txt) = serde_json::to_string(&map) {
-        let _ = std::fs::write(cooldown_path, txt);
+        let tmp = cooldown_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, txt).is_ok() {
+            let _ = std::fs::rename(&tmp, cooldown_path);
+        }
     }
     (true, format!("健康告警：{} 源异常", need_alert.join("/")))
 }
 
-struct ProcessLockGuard {
+fn alert_cooldown_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub struct ProcessLockGuard {
     path: PathBuf,
 }
 
 impl ProcessLockGuard {
-    fn acquire(path: PathBuf) -> Result<Self, String> {
+    pub fn acquire_default() -> Result<Self, String> {
+        Self::acquire(abspath("data/radar.pid.lock"))
+    }
+
+    pub fn acquire(path: PathBuf) -> Result<Self, String> {
         if let Some(p) = path.parent() {
             let _ = std::fs::create_dir_all(p);
         }
@@ -684,7 +700,7 @@ pub async fn do_plan(cfg: &RadarConfig, log: &LogFn) -> i32 {
     }
     let (events, stats, _) = collect(&sources, &fetcher, &mut llm, log, None).await;
     let raw_n = events.len();
-    let merged = merge_events(events, log);
+    let merged = merge_events_for_city(events, city, log);
     let merged_n = merged.len();
     let exclude = cfg.csv_list("radar", "exclude_keywords");
     let mut final_evs = filter_events(merged, today, days, weekend_only, &exclude, Some(city));
@@ -732,13 +748,24 @@ pub async fn do_run(
     log: &LogFn,
     stop_flag: Option<&AtomicBool>,
 ) -> i32 {
-    let _proc_lock = match ProcessLockGuard::acquire(abspath("data/radar.pid.lock")) {
+    let _proc_lock = match ProcessLockGuard::acquire_default() {
         Ok(g) => g,
         Err(msg) => {
             log(&format!("[!] {msg}"));
             return EXIT_FAIL;
         }
     };
+    do_run_unlocked(cfg, dry_run, force_push, log, stop_flag).await
+}
+
+/// 不单独获取 `radar.pid.lock` 的单城运行逻辑，供多城并发批次外层统一持锁后调用。
+pub async fn do_run_unlocked(
+    cfg: &RadarConfig,
+    dry_run: bool,
+    force_push: bool,
+    log: &LogFn,
+    stop_flag: Option<&AtomicBool>,
+) -> i32 {
     let (today, days, window_end) = window_of(cfg);
     let weekend_only = cfg.as_bool("radar", "weekend_only", true);
     let city = cfg.get("radar", "city").to_string();
@@ -760,7 +787,7 @@ pub async fn do_run(
         log("[停止] 已中止，本轮不入库、不写报告、不推送");
         return EXIT_STOPPED;
     }
-    let merged = merge_events(events, log);
+    let merged = merge_events_for_city(events, &city, log);
     let exclude = cfg.csv_list("radar", "exclude_keywords");
     let final_evs = filter_events(merged, today, days, weekend_only, &exclude, Some(&city));
     let ok_n = stats.iter().filter(|s| s.ok).count();
@@ -895,16 +922,37 @@ pub async fn do_weekend_digest(
     log: &LogFn,
     stop_flag: Option<&AtomicBool>,
 ) -> i32 {
+    let _proc_lock = if refresh {
+        match ProcessLockGuard::acquire_default() {
+            Ok(g) => Some(g),
+            Err(msg) => {
+                log(&format!("[!] {msg}"));
+                return EXIT_FAIL;
+            }
+        }
+    } else {
+        None
+    };
+    do_weekend_digest_unlocked(cfg, dry_run, refresh, log, stop_flag).await
+}
+
+pub async fn do_weekend_digest_unlocked(
+    cfg: &RadarConfig,
+    dry_run: bool,
+    refresh: bool,
+    log: &LogFn,
+    stop_flag: Option<&AtomicBool>,
+) -> i32 {
     let (today, days, _) = window_of(cfg);
     let city = cfg.get("radar", "city").to_string();
-    configure_city(&city);
+    let _ = get_city_norm_state(&city);
     log(&format!(
         "模式: --weekend-digest{}  城市: {city}",
         if dry_run { "（dry-run，不推送）" } else { "" }
     ));
 
     if refresh {
-        let code = do_run(cfg, true, false, log, stop_flag).await;
+        let code = do_run_unlocked(cfg, true, false, log, stop_flag).await;
         if code != EXIT_OK {
             return code;
         }

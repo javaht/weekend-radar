@@ -126,7 +126,7 @@
           <h3 class="mb-3 font-mono text-[11px] font-semibold uppercase tracking-wider text-muted">
             [radar] 引擎规则
           </h3>
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-4">
             <div>
               <label class="field-label">默认城市 (city)</label>
               <select
@@ -156,6 +156,20 @@
               >
                 <option value="true">true (仅看周末及多日跨周末)</option>
                 <option value="false">false (包含工作日活动)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">多城并发数 (city_concurrency)</label>
+              <select
+                v-model="configSections.radar.city_concurrency"
+                @change="savePatch({ radar: { city_concurrency: configSections.radar.city_concurrency } })"
+                class="field"
+              >
+                <option value="1">1（严格串行）</option>
+                <option value="2">2（稳妥低并发）</option>
+                <option value="3">3（推荐）</option>
+                <option value="4">4（较快）</option>
+                <option value="6">6（高并发）</option>
               </select>
             </div>
           </div>
@@ -232,7 +246,7 @@
               {{ modelManual ? '从列表选择' : '手动输入模型 id' }}
             </button>
           </div>
-          <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-4">
             <div class="sm:col-span-2">
               <label class="field-label">API 密钥 (key)</label>
               <div class="flex items-center gap-2">
@@ -275,6 +289,19 @@
                 <option value="auto">auto（自动探测）</option>
                 <option value="openai">openai</option>
                 <option value="anthropic">anthropic</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">LLM 并发上限 (concurrency)</label>
+              <select
+                v-model="configSections.llm.concurrency"
+                @change="savePatch({ llm: { concurrency: configSections.llm.concurrency } })"
+                class="field"
+              >
+                <option value="1">1（严格串行）</option>
+                <option value="2">2（推荐防 429）</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
               </select>
             </div>
           </div>

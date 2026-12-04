@@ -309,14 +309,14 @@ pub fn spawn_scheduler(state: AppState) {
     tokio::spawn(async move {
         while let Some(job) = job_rx.recv().await {
             if job.task_type == "digest" {
-                execute_digest_batch_async(worker_state.clone(), job.cities, false, job.refresh).await;
+                execute_digest_batch_async(worker_state.clone(), job.cities, false, job.refresh, None).await;
             } else {
                 let pc = if job.push_cities.is_empty() {
                     None
                 } else {
                     Some(job.push_cities)
                 };
-                execute_run_batch_async(worker_state.clone(), job.cities, pc, job.dry_run, false, None).await;
+                execute_run_batch_async(worker_state.clone(), job.cities, pc, job.dry_run, false, None, None).await;
             }
         }
     });

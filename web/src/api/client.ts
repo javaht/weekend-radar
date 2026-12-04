@@ -389,12 +389,12 @@ export const api = {
       body: JSON.stringify({ sections, sources, clear_secrets: clearSecrets || [] }),
     }),
   getStatus: () => request<TaskStatus>('/api/radar/status'),
-  triggerRun: (payload: { city?: string; cities?: string[]; push_cities?: string[]; dry_run?: boolean; force_push?: boolean; channel?: string }) =>
+  triggerRun: (payload: { city?: string; cities?: string[]; push_cities?: string[]; concurrency?: number; dry_run?: boolean; force_push?: boolean; channel?: string }) =>
     request<any>('/api/radar/run', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  triggerDigest: (payload: { city?: string; cities?: string[]; dry_run?: boolean; refresh?: boolean }) =>
+  triggerDigest: (payload: { city?: string; cities?: string[]; concurrency?: number; dry_run?: boolean; refresh?: boolean }) =>
     request<any>('/api/radar/digest', {
       method: 'POST',
       body: JSON.stringify(payload),

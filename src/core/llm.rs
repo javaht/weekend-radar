@@ -1,5 +1,6 @@
 //! LLM 客户端 —— 支持 10 大 AI Provider 预设、OpenAI/Anthropic 双协议、max_tokens 自适应放大重发与截断 JSON 抢救。
 
+use rand::Rng;
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::Serialize;
@@ -9,8 +10,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::core::config::{normalize_city_name, RadarConfig};
+use crate::core::config::{llm_concurrency, normalize_city_name, RadarConfig};
 use crate::core::fetch::LogFn;
+
+fn global_llm_semaphore(limit: usize) -> Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<std::sync::Mutex<(usize, Arc<tokio::sync::Semaphore>)>> = OnceLock::new();
+    let lim = limit.clamp(1, 6);
+    let lock = SEM.get_or_init(|| {
+        std::sync::Mutex::new((lim, Arc::new(tokio::sync::Semaphore::new(lim))))
+    });
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 != lim {
+        *g = (lim, Arc::new(tokio::sync::Semaphore::new(lim)));
+    }
+    g.1.clone()
+}
 
 pub const MAGIC_DEFAULT_URL: &str = "http://127.0.0.1:3425";
 pub const MAGIC_DEFAULT_MODEL: &str = "group/deepseek-v4-1-flash";
@@ -420,6 +434,7 @@ pub struct LLM {
     pub max_tokens: usize,
     pub max_tokens_retry_escalation: usize,
     pub max_tokens_retry_max: usize,
+    pub llm_concurrency: usize,
     pub key: String,
     pub log: LogFn,
     pub city: String,
@@ -439,6 +454,7 @@ impl LLM {
         let max_tokens = cfg.as_int("llm", "max_tokens", 8192).max(256) as usize;
         let key = load_key(cfg, &log);
         let city = normalize_city_name(cfg.get("radar", "city"));
+        let conc = llm_concurrency(cfg);
         let resolved = if mode == "auto" { None } else { Some(mode.clone()) };
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -457,6 +473,7 @@ impl LLM {
             max_tokens,
             max_tokens_retry_escalation: 4,
             max_tokens_retry_max: 4,
+            llm_concurrency: conc,
             key,
             log,
             city,
@@ -492,20 +509,46 @@ impl LLM {
                 hm.insert(hn, hv);
             }
         }
-        let resp = self
-            .client
-            .post(url)
-            .headers(hm)
-            .json(payload)
-            .send()
-            .await
-            .map_err(|e| CallErr::Other(e.to_string()))?;
-        let st = resp.status().as_u16();
-        let body = resp.text().await.unwrap_or_default();
-        if st >= 400 {
-            return Err(CallErr::Http(st, body.chars().take(200).collect()));
+
+        for attempt in 0..=2usize {
+            let permit = global_llm_semaphore(self.llm_concurrency)
+                .acquire_owned()
+                .await
+                .map_err(|e| CallErr::Other(e.to_string()))?;
+            let resp_res = self
+                .client
+                .post(url)
+                .headers(hm.clone())
+                .json(payload)
+                .send()
+                .await;
+            let resp = match resp_res {
+                Ok(r) => r,
+                Err(e) => {
+                    drop(permit);
+                    if attempt < 2 {
+                        let jitter: f64 = rand::thread_rng().gen_range(0.0..0.5);
+                        tokio::time::sleep(Duration::from_secs_f64((1 << attempt) as f64 + jitter)).await;
+                        continue;
+                    }
+                    return Err(CallErr::Other(e.to_string()));
+                }
+            };
+            let st = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            drop(permit);
+            if matches!(st, 429 | 502 | 503 | 504) && attempt < 2 {
+                let jitter: f64 = rand::thread_rng().gen_range(0.0..0.8);
+                let wait = ((2u64 << attempt) as f64 + jitter).min(20.0);
+                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                continue;
+            }
+            if st >= 400 {
+                return Err(CallErr::Http(st, body.chars().take(200).collect()));
+            }
+            return Ok((st, body));
         }
-        Ok((st, body))
+        Err(CallErr::Other("LLM 请求重试耗尽".into()))
     }
 
     async fn call_proto(&self, proto: &str, prompt: &str, system: &str, budget: usize) -> Result<(String, String, bool), CallErr> {

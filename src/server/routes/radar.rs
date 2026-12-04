@@ -11,13 +11,18 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::convert::Infallible;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
+use tokio::task::JoinSet;
 
-use crate::core::config::{format_cities_label, normalize_city_name, resolve_city_list};
+use crate::core::config::{
+    city_concurrency, format_cities_label, normalize_city_name, resolve_city_list,
+};
+use crate::core::fetch::LogFn;
 use crate::pipeline::{
-    build_runtime, do_plan, do_run, do_weekend_digest, window_of, EXIT_OK, EXIT_STOPPED,
+    build_runtime, do_plan, do_run_unlocked, do_weekend_digest_unlocked, window_of,
+    ProcessLockGuard, EXIT_FAIL, EXIT_OK, EXIT_STOPPED,
 };
 use crate::selftest::run_self_test;
 use crate::server::auth::require_write;
@@ -34,6 +39,8 @@ pub struct RunTaskRequest {
     #[serde(default)]
     pub push_cities: Option<Vec<String>>,
     #[serde(default)]
+    pub concurrency: Option<usize>,
+    #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
     pub force_push: bool,
@@ -45,6 +52,8 @@ pub struct DigestTaskRequest {
     pub city: Option<String>,
     #[serde(default)]
     pub cities: Vec<String>,
+    #[serde(default)]
+    pub concurrency: Option<usize>,
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
@@ -332,6 +341,43 @@ pub async fn clear_logs(State(st): State<AppState>, headers: HeaderMap) -> Respo
     Json(json!({ "ok": true })).into_response()
 }
 
+#[derive(Default)]
+struct BatchProgress {
+    active: Vec<String>,
+    done: usize,
+    ok: usize,
+    fail: usize,
+    stopped: bool,
+    last_code: i32,
+}
+
+impl BatchProgress {
+    fn label(&self, total: usize) -> String {
+        if total <= 1 {
+            return self.active.first().cloned().unwrap_or_default();
+        }
+        let running_str = if self.active.is_empty() {
+            "收尾中".to_string()
+        } else if self.active.len() <= 3 {
+            self.active.join("、")
+        } else {
+            format!("{} 等{}城", self.active[..2].join("、"), self.active.len())
+        };
+        format!("{running_str} ({}/{total})", self.done)
+    }
+}
+
+fn city_prefixed_log(base: &LogFn, city: &str, multi: bool) -> LogFn {
+    if !multi {
+        return base.clone();
+    }
+    let b = base.clone();
+    let tag = format!("[{city}] ");
+    Arc::new(move |msg: &str| {
+        b(&format!("{tag}{msg}"));
+    })
+}
+
 pub async fn execute_run_batch_async(
     st: AppState,
     cities: Vec<String>,
@@ -339,82 +385,142 @@ pub async fn execute_run_batch_async(
     dry_run: bool,
     force_push: bool,
     channel: Option<String>,
+    concurrency: Option<usize>,
 ) {
     let _guard = st.task_lock.lock().await;
     st.clear_stop();
     let total = cities.len();
     let log = st.log_fn();
+    let _proc_lock = match ProcessLockGuard::acquire_default() {
+        Ok(g) => g,
+        Err(msg) => {
+            log(&format!("[!] {msg}"));
+            let res = json!({
+                "exit_code": EXIT_FAIL,
+                "success": false,
+                "stopped": false,
+                "cities_total": total,
+                "cities_ok": 0,
+                "cities_failed": total,
+                "cities": cities,
+            });
+            st.update_task_status(false, None, None, Some(res));
+            return;
+        }
+    };
+
+    let base_cfg = st.get_cfg(None);
+    let max_conc = concurrency
+        .unwrap_or_else(|| city_concurrency(&base_cfg))
+        .clamp(1, 6)
+        .min(total.max(1));
+    if total > 1 {
+        log(&format!(
+            "========== 开始并发采集 {total} 座城市（并发上限 {max_conc}，按域名限频 + LLM 并发保护） =========="
+        ));
+    }
+
     let push_allow: Option<Vec<String>> = push_cities.map(|list| {
         list.into_iter()
             .map(|s| normalize_city_name(&s))
             .filter(|s| !s.is_empty())
             .collect()
     });
-    let mut ok_n = 0usize;
-    let mut fail_n = 0usize;
-    let mut last_code = EXIT_OK;
-    let mut stopped = false;
+    let progress = Arc::new(StdMutex::new(BatchProgress {
+        last_code: EXIT_OK,
+        ..Default::default()
+    }));
+    let sem = Arc::new(Semaphore::new(max_conc));
+    let mut set = JoinSet::new();
 
     for (idx, city_name) in cities.iter().enumerate() {
-        if st.stop_requested() {
-            stopped = true;
-            break;
-        }
-        let status_city = if total > 1 {
-            format!("{city_name} ({}/{total})", idx + 1)
-        } else {
-            city_name.clone()
-        };
-        st.update_task_status(true, Some("run"), Some(&status_city), None);
-        if total > 1 {
-            log(&format!(
-                "========== [{}/{total}] 开始采集：{city_name} ==========",
-                idx + 1
-            ));
-        }
-        let mut cfg = st.get_cfg(Some(city_name));
-        if let Some(ch) = channel.as_deref().filter(|s| !s.is_empty()) {
-            cfg.set("push", "channel", ch);
-        }
-        let mut city_dry_run = dry_run;
-        if !city_dry_run {
-            if let Some(ref allow) = push_allow {
-                let norm = normalize_city_name(city_name);
-                if allow.iter().any(|c| c == &norm) {
-                    cfg.set("push", "push_cities", "");
-                } else {
-                    city_dry_run = true;
-                    log(&format!(
-                        "  [i] 按本次推送城市设置，城市「{city_name}」仅采集入库、不推送"
-                    ));
-                }
-            }
-        }
-        let code = do_run(&cfg, city_dry_run, force_push, &log, Some(&st.stop_flag)).await;
-        if code == EXIT_STOPPED {
-            stopped = true;
-            last_code = EXIT_STOPPED;
-            break;
-        } else if code == EXIT_OK {
-            ok_n += 1;
-        } else {
-            fail_n += 1;
-            last_code = code;
-        }
+        let sem_c = sem.clone();
+        let st_c = st.clone();
+        let prog_c = progress.clone();
+        let log_c = log.clone();
+        let city_owned = city_name.clone();
+        let allow_c = push_allow.clone();
+        let channel_c = channel.clone();
+        let stagger_ms = ((idx % max_conc) as u64) * 350;
 
-        if idx + 1 < total && !st.stop_requested() {
-            for _ in 0..10 {
-                if st.stop_requested() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+        set.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return;
+            };
+            if st_c.stop_requested() {
+                let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+                p.stopped = true;
+                return;
             }
-        }
+            if total > 1 && stagger_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+                if st_c.stop_requested() {
+                    let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+                    p.stopped = true;
+                    return;
+                }
+            }
+
+            {
+                let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+                p.active.push(city_owned.clone());
+                let lbl = p.label(total);
+                drop(p);
+                st_c.update_task_status(true, Some("run"), Some(&lbl), None);
+            }
+
+            let clog = city_prefixed_log(&log_c, &city_owned, total > 1);
+            if total > 1 {
+                clog(&format!("开始采集（{}/{total}）", idx + 1));
+            }
+            let mut cfg = st_c.get_cfg(Some(&city_owned));
+            if let Some(ch) = channel_c.as_deref().filter(|s| !s.is_empty()) {
+                cfg.set("push", "channel", ch);
+            }
+            let mut city_dry_run = dry_run;
+            if !city_dry_run {
+                if let Some(ref allow) = allow_c {
+                    let norm = normalize_city_name(&city_owned);
+                    if allow.iter().any(|c| c == &norm) {
+                        cfg.set("push", "push_cities", "");
+                    } else {
+                        city_dry_run = true;
+                        clog("  [i] 按本次推送城市设置，该城市仅采集入库、不推送");
+                    }
+                }
+            }
+            let code = do_run_unlocked(&cfg, city_dry_run, force_push, &clog, Some(&st_c.stop_flag)).await;
+
+            {
+                let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+                p.active.retain(|x| x != &city_owned);
+                p.done += 1;
+                if code == EXIT_STOPPED {
+                    p.stopped = true;
+                    p.last_code = EXIT_STOPPED;
+                } else if code == EXIT_OK {
+                    p.ok += 1;
+                } else {
+                    p.fail += 1;
+                    p.last_code = code;
+                }
+                let lbl = p.label(total);
+                drop(p);
+                st_c.update_task_status(true, Some("run"), Some(&lbl), None);
+            }
+        });
     }
+
+    while set.join_next().await.is_some() {}
+
+    let (ok_n, fail_n, stopped, last_code) = {
+        let p = progress.lock().unwrap_or_else(|e| e.into_inner());
+        (p.ok, p.fail, p.stopped, p.last_code)
+    };
 
     if total > 1 {
         log(&format!(
-            "========== 批量采集结束：成功 {ok_n}/{total}，失败 {fail_n}{} ==========",
+            "========== 批量并发采集结束：成功 {ok_n}/{total}，失败 {fail_n}，并发度 {max_conc}{} ==========",
             if stopped { "（已手动中止）" } else { "" }
         ));
     }
@@ -433,6 +539,7 @@ pub async fn execute_run_batch_async(
         "cities_total": total,
         "cities_ok": ok_n,
         "cities_failed": fail_n,
+        "concurrency": max_conc,
         "cities": cities,
     });
     st.update_task_status(false, None, None, Some(res));
@@ -446,7 +553,7 @@ pub async fn execute_run_async(
     channel: Option<String>,
 ) {
     let cities = resolve_req_cities(&st, city.as_deref(), &[]);
-    execute_run_batch_async(st, cities, None, dry_run, force_push, channel).await;
+    execute_run_batch_async(st, cities, None, dry_run, force_push, channel, Some(1)).await;
 }
 
 pub async fn execute_digest_batch_async(
@@ -454,59 +561,120 @@ pub async fn execute_digest_batch_async(
     cities: Vec<String>,
     dry_run: bool,
     refresh: bool,
+    concurrency: Option<usize>,
 ) {
     let _guard = st.task_lock.lock().await;
     st.clear_stop();
     let total = cities.len();
     let log = st.log_fn();
-    let mut ok_n = 0usize;
-    let mut fail_n = 0usize;
-    let mut last_code = EXIT_OK;
-    let mut stopped = false;
-
-    for (idx, city_name) in cities.iter().enumerate() {
-        if st.stop_requested() {
-            stopped = true;
-            break;
-        }
-        let status_city = if total > 1 {
-            format!("{city_name} ({}/{total})", idx + 1)
-        } else {
-            city_name.clone()
-        };
-        st.update_task_status(true, Some("digest"), Some(&status_city), None);
-        if total > 1 {
-            log(&format!(
-                "========== [{}/{total}] 本周末精选：{city_name} ==========",
-                idx + 1
-            ));
-        }
-        let cfg = st.get_cfg(Some(city_name));
-        let code = do_weekend_digest(&cfg, dry_run, refresh, &log, Some(&st.stop_flag)).await;
-        if code == EXIT_STOPPED {
-            stopped = true;
-            last_code = EXIT_STOPPED;
-            break;
-        } else if code == EXIT_OK {
-            ok_n += 1;
-        } else {
-            fail_n += 1;
-            last_code = code;
-        }
-
-        if idx + 1 < total && !st.stop_requested() {
-            for _ in 0..10 {
-                if st.stop_requested() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+    let _proc_lock = if refresh {
+        match ProcessLockGuard::acquire_default() {
+            Ok(g) => Some(g),
+            Err(msg) => {
+                log(&format!("[!] {msg}"));
+                let res = json!({
+                    "exit_code": EXIT_FAIL,
+                    "success": false,
+                    "stopped": false,
+                    "cities_total": total,
+                    "cities_ok": 0,
+                    "cities_failed": total,
+                    "cities": cities,
+                });
+                st.update_task_status(false, None, None, Some(res));
+                return;
             }
         }
+    } else {
+        None
+    };
+
+    let base_cfg = st.get_cfg(None);
+    let max_conc = concurrency
+        .unwrap_or_else(|| city_concurrency(&base_cfg))
+        .clamp(1, 6)
+        .min(total.max(1));
+    if total > 1 {
+        log(&format!(
+            "========== 开始并发处理 {total} 座城市周末精选（并发上限 {max_conc}） =========="
+        ));
     }
+
+    let progress = Arc::new(StdMutex::new(BatchProgress {
+        last_code: EXIT_OK,
+        ..Default::default()
+    }));
+    let sem = Arc::new(Semaphore::new(max_conc));
+    let mut set = JoinSet::new();
+
+    for (idx, city_name) in cities.iter().enumerate() {
+        let sem_c = sem.clone();
+        let st_c = st.clone();
+        let prog_c = progress.clone();
+        let log_c = log.clone();
+        let city_owned = city_name.clone();
+        let stagger_ms = ((idx % max_conc) as u64) * 350;
+
+        set.spawn(async move {
+            let Ok(_permit) = sem_c.acquire_owned().await else {
+                return;
+            };
+            if st_c.stop_requested() {
+                let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+                p.stopped = true;
+                return;
+            }
+            if total > 1 && stagger_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+                if st_c.stop_requested() {
+                    let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+                    p.stopped = true;
+                    return;
+                }
+            }
+
+            {
+                let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+                p.active.push(city_owned.clone());
+                let lbl = p.label(total);
+                drop(p);
+                st_c.update_task_status(true, Some("digest"), Some(&lbl), None);
+            }
+
+            let clog = city_prefixed_log(&log_c, &city_owned, total > 1);
+            let cfg = st_c.get_cfg(Some(&city_owned));
+            let code = do_weekend_digest_unlocked(&cfg, dry_run, refresh, &clog, Some(&st_c.stop_flag)).await;
+
+            {
+                let mut p = prog_c.lock().unwrap_or_else(|e| e.into_inner());
+                p.active.retain(|x| x != &city_owned);
+                p.done += 1;
+                if code == EXIT_STOPPED {
+                    p.stopped = true;
+                    p.last_code = EXIT_STOPPED;
+                } else if code == EXIT_OK {
+                    p.ok += 1;
+                } else {
+                    p.fail += 1;
+                    p.last_code = code;
+                }
+                let lbl = p.label(total);
+                drop(p);
+                st_c.update_task_status(true, Some("digest"), Some(&lbl), None);
+            }
+        });
+    }
+
+    while set.join_next().await.is_some() {}
+
+    let (ok_n, fail_n, stopped, last_code) = {
+        let p = progress.lock().unwrap_or_else(|e| e.into_inner());
+        (p.ok, p.fail, p.stopped, p.last_code)
+    };
 
     if total > 1 {
         log(&format!(
-            "========== 批量周末精选结束：成功 {ok_n}/{total}，失败 {fail_n}{} ==========",
+            "========== 批量周末精选结束：成功 {ok_n}/{total}，失败 {fail_n}，并发度 {max_conc}{} ==========",
             if stopped { "（已手动中止）" } else { "" }
         ));
     }
@@ -525,6 +693,7 @@ pub async fn execute_digest_batch_async(
         "cities_total": total,
         "cities_ok": ok_n,
         "cities_failed": fail_n,
+        "concurrency": max_conc,
         "cities": cities,
     });
     st.update_task_status(false, None, None, Some(res));
@@ -537,7 +706,7 @@ pub async fn execute_digest_async(
     refresh: bool,
 ) {
     let cities = resolve_req_cities(&st, city.as_deref(), &[]);
-    execute_digest_batch_async(st, cities, dry_run, refresh).await;
+    execute_digest_batch_async(st, cities, dry_run, refresh, Some(1)).await;
 }
 
 async fn execute_plan_async(st: AppState, city: Option<String>) {
@@ -578,6 +747,7 @@ pub async fn trigger_run(
             req.dry_run,
             req.force_push,
             req.channel,
+            req.concurrency,
         )
         .await;
     });
@@ -609,7 +779,7 @@ pub async fn trigger_digest(
     let cities_out = cities.clone();
     let st_bg = st.clone();
     tokio::spawn(async move {
-        execute_digest_batch_async(st_bg, cities, req.dry_run, req.refresh).await;
+        execute_digest_batch_async(st_bg, cities, req.dry_run, req.refresh, req.concurrency).await;
     });
     Json(json!({
         "message": "本周末精选任务已触发",
