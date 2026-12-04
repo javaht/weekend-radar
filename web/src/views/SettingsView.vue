@@ -341,6 +341,34 @@
               </button>
             </div>
           </div>
+
+          <div class="mt-4">
+            <label class="field-label">推送城市白名单（可多选，留空表示全部城市允许推送）</label>
+            <div class="mt-1 flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                @click="clearPushCitiesWhitelist"
+                class="tactile-button rounded-full border px-2.5 py-1 text-[11px] transition-colors"
+                :class="pushCitiesList.length === 0
+                  ? 'border-ink bg-ink font-medium text-white'
+                  : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
+              >
+                全部允许（不限制）
+              </button>
+              <button
+                v-for="c in cityPresets"
+                :key="'wl-' + c"
+                type="button"
+                @click="togglePushCityWhitelist(c)"
+                class="tactile-button rounded-full border px-2.5 py-1 text-[11px] transition-colors"
+                :class="pushCitiesList.includes(c)
+                  ? 'border-ink bg-ink font-medium text-white'
+                  : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
+              >
+                {{ c }}
+              </button>
+            </div>
+          </div>
         </div>
 
         <!-- 4. [sources] 数据源开关列表 -->
@@ -575,6 +603,13 @@ const activeChannels = computed(() =>
     .filter(Boolean)
 )
 
+const pushCitiesList = computed(() =>
+  String(configSections.value?.push?.push_cities || '')
+    .split(/[,，、;；]/)
+    .map((s: string) => s.trim())
+    .filter(Boolean)
+)
+
 const defaultChannelHint = computed(() => {
   const list = activeChannels.value
   if (!list.length || list.includes(testChannel.value)) return ''
@@ -751,6 +786,23 @@ async function setAsDefaultChannel(ch: string) {
   const nextVal = supportedChannels.filter(x => cur.has(x)).join(',')
   configSections.value.push.channel = nextVal
   await savePatch({ push: { channel: nextVal } })
+}
+
+async function clearPushCitiesWhitelist() {
+  configSections.value.push.push_cities = ''
+  await savePatch({ push: { push_cities: '' } })
+}
+
+async function togglePushCityWhitelist(cityName: string) {
+  const cur = new Set(pushCitiesList.value)
+  if (cur.has(cityName)) {
+    cur.delete(cityName)
+  } else {
+    cur.add(cityName)
+  }
+  const nextVal = cityPresets.value.filter(c => cur.has(c)).join(',')
+  configSections.value.push.push_cities = nextVal
+  await savePatch({ push: { push_cities: nextVal } })
 }
 
 async function handleFetchModels() {

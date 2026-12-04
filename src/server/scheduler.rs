@@ -7,8 +7,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration as StdDuration;
 
-use crate::core::config::{abspath, RadarConfig};
-use crate::server::routes::radar::{execute_digest_async, execute_run_async};
+use crate::core::config::{
+    abspath, format_cities_label, normalize_city_name, resolve_city_list, RadarConfig,
+};
+use crate::server::routes::radar::{execute_digest_batch_async, execute_run_batch_async};
 use crate::server::state::AppState;
 
 const TICK_SECONDS: u64 = 20;
@@ -24,6 +26,12 @@ pub struct ScheduleItem {
     pub time: String,
     pub weekdays: Vec<i32>,
     pub city: String,
+    #[serde(default)]
+    pub cities: Vec<String>,
+    #[serde(default)]
+    pub push_cities: Vec<String>,
+    #[serde(default)]
+    pub dry_run: bool,
     pub task_type: String,
     #[serde(default)]
     pub eff_city: String,
@@ -97,12 +105,61 @@ pub fn normalize_item(raw: &Value, cfg: Option<&RadarConfig>) -> ScheduleItem {
         days = (1..=7).collect();
     }
 
-    let city = raw
+    let raw_city = raw
         .get("city")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim()
         .to_string();
+    let default_city = cfg
+        .map(|c| {
+            let v = c.get("radar", "city");
+            if v.is_empty() { "北京" } else { v }
+        })
+        .unwrap_or("北京");
+    let raw_cities_arr: Vec<String> = raw
+        .get("cities")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let cities = if !raw_cities_arr.is_empty() {
+        resolve_city_list(&raw_cities_arr, default_city)
+    } else if !raw_city.is_empty() {
+        resolve_city_list(&[raw_city.clone()], default_city)
+    } else {
+        vec![normalize_city_name(default_city)]
+    };
+    let city = if cities.len() == 1 {
+        cities[0].clone()
+    } else {
+        cities.join(",")
+    };
+    let eff_city = format_cities_label(&cities);
+
+    let push_cities: Vec<String> = raw
+        .get("push_cities")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            let mut out = Vec::new();
+            for x in arr {
+                if let Some(s) = x.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let norm = normalize_city_name(s);
+                    if !out.contains(&norm) {
+                        out.push(norm);
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+
     let mut task_type = raw
         .get("task_type")
         .and_then(|v| v.as_str())
@@ -112,24 +169,13 @@ pub fn normalize_item(raw: &Value, cfg: Option<&RadarConfig>) -> ScheduleItem {
     if task_type != "run" && task_type != "digest" {
         task_type = "run".to_string();
     }
+    let dry_run = raw.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) && task_type == "run";
     let id = raw
         .get("id")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..8].to_string());
-
-    let default_city = cfg
-        .map(|c| {
-            let v = c.get("radar", "city");
-            if v.is_empty() { "北京" } else { v }
-        })
-        .unwrap_or("北京");
-    let eff_city = if city.is_empty() {
-        default_city.to_string()
-    } else {
-        city.clone()
-    };
 
     let enabled = raw.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
     let refresh = raw.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -140,6 +186,9 @@ pub fn normalize_item(raw: &Value, cfg: Option<&RadarConfig>) -> ScheduleItem {
         time: format!("{h:02}:{m:02}"),
         weekdays: days,
         city,
+        cities,
+        push_cities,
+        dry_run,
         task_type,
         eff_city,
         enabled,
@@ -203,6 +252,9 @@ pub fn save_schedules(items: &[ScheduleItem], cfg: &RadarConfig) -> Result<Vec<S
             "time": norm.time,
             "weekdays": norm.weekdays,
             "city": norm.city,
+            "cities": norm.cities,
+            "push_cities": norm.push_cities,
+            "dry_run": norm.dry_run,
             "task_type": norm.task_type,
             "enabled": norm.enabled,
             "refresh": norm.refresh,
@@ -244,7 +296,9 @@ fn matches_now(item: &ScheduleItem, now: NaiveDateTime) -> bool {
 }
 
 struct ScheduledJob {
-    city: String,
+    cities: Vec<String>,
+    push_cities: Vec<String>,
+    dry_run: bool,
     task_type: String,
     refresh: bool,
 }
@@ -255,9 +309,14 @@ pub fn spawn_scheduler(state: AppState) {
     tokio::spawn(async move {
         while let Some(job) = job_rx.recv().await {
             if job.task_type == "digest" {
-                execute_digest_async(worker_state.clone(), Some(job.city), false, job.refresh).await;
+                execute_digest_batch_async(worker_state.clone(), job.cities, false, job.refresh).await;
             } else {
-                execute_run_async(worker_state.clone(), Some(job.city), false, false, None).await;
+                let pc = if job.push_cities.is_empty() {
+                    None
+                } else {
+                    Some(job.push_cities)
+                };
+                execute_run_batch_async(worker_state.clone(), job.cities, pc, job.dry_run, false, None).await;
             }
         }
     });
@@ -300,8 +359,15 @@ pub fn spawn_scheduler(state: AppState) {
                     "日常采集"
                 };
 
+                let target_cities = if item.cities.is_empty() {
+                    vec![normalize_city_name(&item.eff_city)]
+                } else {
+                    item.cities.clone()
+                };
                 let job = ScheduledJob {
-                    city: item.eff_city.clone(),
+                    cities: target_cities,
+                    push_cities: item.push_cities.clone(),
+                    dry_run: item.dry_run,
                     task_type: item.task_type.clone(),
                     refresh: item.refresh,
                 };

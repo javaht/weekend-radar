@@ -3,8 +3,11 @@
 use clap::{ArgGroup, Parser};
 use std::path::PathBuf;
 use std::process;
+use std::time::Duration;
 
-use weekend_radar::core::config::{apply_env_and_city, load_config, CliOverrides};
+use weekend_radar::core::config::{
+    apply_env_and_city, load_config, normalize_city_name, resolve_city_list, CliOverrides,
+};
 use weekend_radar::core::fetch::default_log;
 use weekend_radar::mcp::run_mcp_stdio;
 use weekend_radar::pipeline::{do_install_cron, do_plan, do_probe, do_run, do_weekend_digest};
@@ -77,9 +80,13 @@ struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
 
-    /// 覆盖目标城市（如：北京、上海、广州、深圳、杭州、成都）
+    /// 覆盖目标城市（支持逗号分隔多城或 all，如：北京,上海,深圳）
     #[arg(long)]
     city: Option<String>,
+
+    /// 覆盖允许推送的城市（逗号分隔，如：北京,深圳；填 none 表示仅入库不推送）
+    #[arg(long = "push-cities")]
+    push_cities: Option<String>,
 
     /// 覆盖 AI Provider
     #[arg(long)]
@@ -113,25 +120,71 @@ async fn main() {
     } else if cli.serve {
         do_serve(&cli.host, cli.port).await
     } else {
-        let mut cfg = load_config(cli.config.as_deref());
-        let ov = CliOverrides {
-            city: cli.city,
-            provider: cli.provider,
-            model: cli.model,
-            base_url: cli.base_url,
-            channel: cli.channel,
-        };
-        apply_env_and_city(&mut cfg, Some(&ov));
-
-        if cli.probe {
-            do_probe(&cfg, &log).await
-        } else if cli.run {
-            do_run(&cfg, cli.dry_run, cli.force_push, &log, None).await
-        } else if cli.weekend_digest {
-            do_weekend_digest(&cfg, cli.dry_run, cli.refresh, &log, None).await
-        } else {
-            do_plan(&cfg, &log).await
+        let base_cfg = load_config(cli.config.as_deref());
+        let fallback_city = {
+            let c = base_cfg.get("radar", "city");
+            if c.is_empty() { "北京" } else { c }
         }
+        .to_string();
+        let raw_city_vec: Vec<String> = cli.city.clone().into_iter().collect();
+        let target_cities = resolve_city_list(&raw_city_vec, &fallback_city);
+        let cli_push_allow: Option<Vec<String>> = cli.push_cities.as_deref().and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if matches!(trimmed.to_lowercase().as_str(), "none" | "无" | "关闭") {
+                Some(Vec::new())
+            } else {
+                Some(resolve_city_list(&[trimmed.to_string()], &fallback_city))
+            }
+        });
+
+        let mut first_err = 0i32;
+        for (idx, city_name) in target_cities.iter().enumerate() {
+            if target_cities.len() > 1 {
+                log(&format!(
+                    "========== [{}/{}] 城市: {city_name} ==========",
+                    idx + 1,
+                    target_cities.len()
+                ));
+            }
+            let mut cfg = base_cfg.clone();
+            let ov = CliOverrides {
+                city: Some(city_name.clone()),
+                provider: cli.provider.clone(),
+                model: cli.model.clone(),
+                base_url: cli.base_url.clone(),
+                channel: cli.channel.clone(),
+            };
+            apply_env_and_city(&mut cfg, Some(&ov));
+
+            let mut city_dry_run = cli.dry_run;
+            if let Some(ref allow) = cli_push_allow {
+                let norm_city = normalize_city_name(city_name);
+                if allow.iter().any(|c| normalize_city_name(c) == norm_city) {
+                    cfg.set("push", "push_cities", "");
+                } else {
+                    city_dry_run = true;
+                }
+            }
+
+            let c = if cli.probe {
+                do_probe(&cfg, &log).await
+            } else if cli.run {
+                do_run(&cfg, city_dry_run, cli.force_push, &log, None).await
+            } else if cli.weekend_digest {
+                do_weekend_digest(&cfg, city_dry_run, cli.refresh, &log, None).await
+            } else {
+                do_plan(&cfg, &log).await
+            };
+            if c != 0 && first_err == 0 {
+                first_err = c;
+            }
+            if idx + 1 < target_cities.len() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+        first_err
     };
 
     if code != 0 {

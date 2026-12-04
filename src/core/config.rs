@@ -300,6 +300,78 @@ pub fn normalize_city_name(raw_city: &str) -> String {
     s.to_string()
 }
 
+pub fn all_preset_city_names() -> Vec<String> {
+    city_presets_list().iter().map(|p| p.name.clone()).collect()
+}
+
+pub fn resolve_city_list(raw_items: &[String], fallback_city: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw_items {
+        for part in item.split([',', '，', '、', ';', '；']) {
+            let tok = part.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            let low = tok.to_lowercase();
+            if matches!(low.as_str(), "all" | "全部" | "全部城市" | "*") {
+                return all_preset_city_names();
+            }
+            let norm = normalize_city_name(tok);
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    if out.is_empty() {
+        vec![normalize_city_name(fallback_city)]
+    } else {
+        out
+    }
+}
+
+pub fn format_cities_label(cities: &[String]) -> String {
+    let all = all_preset_city_names();
+    if cities.len() >= all.len() && all.iter().all(|c| cities.contains(c)) {
+        return format!("全部 {} 城", cities.len());
+    }
+    if cities.is_empty() {
+        return "北京".to_string();
+    }
+    if cities.len() == 1 {
+        return cities[0].clone();
+    }
+    if cities.len() <= 3 {
+        return cities.join("、");
+    }
+    format!("{} 等 {} 城", cities[..2].join("、"), cities.len())
+}
+
+pub fn is_city_push_allowed(cfg: &RadarConfig, city: &str) -> bool {
+    let raw = cfg.get("push", "push_cities").trim();
+    if raw.is_empty() {
+        return true;
+    }
+    let tokens: Vec<&str> = raw
+        .split([',', '，', '、', ';', '；'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    for t in &tokens {
+        let low = t.to_lowercase();
+        if matches!(low.as_str(), "all" | "全部" | "全部城市" | "*") {
+            return true;
+        }
+        if matches!(low.as_str(), "none" | "无" | "关闭") {
+            return false;
+        }
+    }
+    let target = normalize_city_name(city);
+    tokens.iter().any(|t| normalize_city_name(t) == target)
+}
+
 pub fn get_city_preset(city_name: &str) -> CityPreset {
     let c = normalize_city_name(city_name);
     for p in city_presets_list() {

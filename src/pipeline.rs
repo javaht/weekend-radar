@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
-use crate::core::config::{abspath, is_known_city, normalize_city_name, project_root, RadarConfig};
+use crate::core::config::{
+    abspath, is_city_push_allowed, is_known_city, normalize_city_name, project_root, RadarConfig,
+};
 use crate::core::fetch::{Fetcher, LogFn};
 use crate::core::genre::{genre_of_rich, parse_disabled};
 use crate::core::geo::extract_district;
@@ -861,6 +863,13 @@ pub async fn do_run(
     }
     if !cfg.as_bool("push", "enabled", true) {
         log(&format!("[警告] push.enabled = false，按配置不推送（{reason}）"));
+        return EXIT_OK;
+    }
+    if !force_push && !is_city_push_allowed(cfg, &city) {
+        log(&format!(
+            "推送跳过：城市「{city}」不在推送城市白名单（{}）中",
+            cfg.get("push", "push_cities")
+        ));
         return EXIT_OK;
     }
 

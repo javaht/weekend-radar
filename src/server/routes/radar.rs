@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
+use crate::core::config::{format_cities_label, normalize_city_name, resolve_city_list};
 use crate::pipeline::{
     build_runtime, do_plan, do_run, do_weekend_digest, window_of, EXIT_OK, EXIT_STOPPED,
 };
@@ -29,6 +30,10 @@ use crate::tools::probe::run_probe;
 pub struct RunTaskRequest {
     pub city: Option<String>,
     #[serde(default)]
+    pub cities: Vec<String>,
+    #[serde(default)]
+    pub push_cities: Option<Vec<String>>,
+    #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
     pub force_push: bool,
@@ -38,6 +43,8 @@ pub struct RunTaskRequest {
 #[derive(Deserialize)]
 pub struct DigestTaskRequest {
     pub city: Option<String>,
+    #[serde(default)]
+    pub cities: Vec<String>,
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
@@ -59,6 +66,12 @@ pub struct ScheduleRequest {
     #[serde(default)]
     pub weekdays: Vec<i32>,
     pub city: Option<String>,
+    #[serde(default)]
+    pub cities: Vec<String>,
+    #[serde(default)]
+    pub push_cities: Vec<String>,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
     #[serde(default = "default_task_type")]
     pub task_type: String,
     pub enabled: Option<bool>,
@@ -90,12 +103,28 @@ fn schedule_out(item: &ScheduleItem) -> Value {
         "time": item.time,
         "weekdays": item.weekdays,
         "city": item.city,
+        "cities": item.cities,
         "effective_city": item.eff_city,
+        "push_cities": item.push_cities,
+        "dry_run": item.dry_run,
         "task_type": item.task_type,
         "enabled": item.enabled,
         "refresh": item.refresh,
         "next_run": nxt,
     })
+}
+
+fn resolve_req_cities(st: &AppState, city: Option<&str>, cities: &[String]) -> Vec<String> {
+    let base = st.get_cfg(None);
+    let dc = base.get("radar", "city");
+    let fallback = if dc.trim().is_empty() { "北京" } else { dc.trim() };
+    if !cities.is_empty() {
+        resolve_city_list(cities, fallback)
+    } else if let Some(c) = city.map(str::trim).filter(|s| !s.is_empty()) {
+        resolve_city_list(&[c.to_string()], fallback)
+    } else {
+        vec![normalize_city_name(fallback)]
+    }
 }
 
 pub async fn get_schedules(State(st): State<AppState>) -> Response {
@@ -146,8 +175,17 @@ pub async fn upsert_schedule(
         days = (1..=7).collect();
     }
 
-    let city = req.city.unwrap_or_default().trim().to_string();
-    if city.chars().count() > 20 {
+    let cfg = st.get_cfg(None);
+    let dc = cfg.get("radar", "city");
+    let fallback = if dc.trim().is_empty() { "北京" } else { dc.trim() };
+    let target_cities = if !req.cities.is_empty() {
+        resolve_city_list(&req.cities, fallback)
+    } else if let Some(c) = req.city.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        resolve_city_list(&[c.to_string()], fallback)
+    } else {
+        vec![normalize_city_name(fallback)]
+    };
+    if target_cities.iter().any(|c| c.chars().count() > 20) {
         return api_err(StatusCode::BAD_REQUEST, "城市名过长");
     }
     let task_type = req.task_type.trim().to_lowercase();
@@ -155,13 +193,24 @@ pub async fn upsert_schedule(
         return api_err(StatusCode::BAD_REQUEST, "task_type 仅支持 run / digest");
     }
 
-    let cfg = st.get_cfg(None);
-    let eff_city = if city.is_empty() {
-        let dc = cfg.get("radar", "city");
-        if dc.is_empty() { "北京".to_string() } else { dc.to_string() }
+    let eff_city = format_cities_label(&target_cities);
+    let city = if target_cities.len() == 1 {
+        target_cities[0].clone()
     } else {
-        city.clone()
+        target_cities.join(",")
     };
+    let push_cities: Vec<String> = if req.push_cities.is_empty() {
+        Vec::new()
+    } else {
+        let mut out = Vec::new();
+        for item in resolve_city_list(&req.push_cities, "") {
+            if !item.is_empty() && !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        out
+    };
+    let dry_run = req.dry_run.unwrap_or(false) && task_type == "run";
 
     let mut items = load_schedules(&cfg);
     let formatted_time = format!("{hh:02}:{mm:02}");
@@ -178,7 +227,10 @@ pub async fn upsert_schedule(
             item.time = formatted_time.clone();
             item.weekdays = days.clone();
             item.city = city.clone();
+            item.cities = target_cities.clone();
             item.eff_city = eff_city.clone();
+            item.push_cities = push_cities.clone();
+            item.dry_run = dry_run;
             item.task_type = task_type.clone();
             item.enabled = enabled;
             item.refresh = refresh;
@@ -193,6 +245,9 @@ pub async fn upsert_schedule(
             time: formatted_time.clone(),
             weekdays: days,
             city,
+            cities: target_cities,
+            push_cities,
+            dry_run,
             task_type: task_type.clone(),
             eff_city: eff_city.clone(),
             enabled,
@@ -277,6 +332,112 @@ pub async fn clear_logs(State(st): State<AppState>, headers: HeaderMap) -> Respo
     Json(json!({ "ok": true })).into_response()
 }
 
+pub async fn execute_run_batch_async(
+    st: AppState,
+    cities: Vec<String>,
+    push_cities: Option<Vec<String>>,
+    dry_run: bool,
+    force_push: bool,
+    channel: Option<String>,
+) {
+    let _guard = st.task_lock.lock().await;
+    st.clear_stop();
+    let total = cities.len();
+    let log = st.log_fn();
+    let push_allow: Option<Vec<String>> = push_cities.map(|list| {
+        list.into_iter()
+            .map(|s| normalize_city_name(&s))
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let mut ok_n = 0usize;
+    let mut fail_n = 0usize;
+    let mut last_code = EXIT_OK;
+    let mut stopped = false;
+
+    for (idx, city_name) in cities.iter().enumerate() {
+        if st.stop_requested() {
+            stopped = true;
+            break;
+        }
+        let status_city = if total > 1 {
+            format!("{city_name} ({}/{total})", idx + 1)
+        } else {
+            city_name.clone()
+        };
+        st.update_task_status(true, Some("run"), Some(&status_city), None);
+        if total > 1 {
+            log(&format!(
+                "========== [{}/{total}] 开始采集：{city_name} ==========",
+                idx + 1
+            ));
+        }
+        let mut cfg = st.get_cfg(Some(city_name));
+        if let Some(ch) = channel.as_deref().filter(|s| !s.is_empty()) {
+            cfg.set("push", "channel", ch);
+        }
+        let mut city_dry_run = dry_run;
+        if !city_dry_run {
+            if let Some(ref allow) = push_allow {
+                let norm = normalize_city_name(city_name);
+                if allow.iter().any(|c| c == &norm) {
+                    cfg.set("push", "push_cities", "");
+                } else {
+                    city_dry_run = true;
+                    log(&format!(
+                        "  [i] 按本次推送城市设置，城市「{city_name}」仅采集入库、不推送"
+                    ));
+                }
+            }
+        }
+        let code = do_run(&cfg, city_dry_run, force_push, &log, Some(&st.stop_flag)).await;
+        if code == EXIT_STOPPED {
+            stopped = true;
+            last_code = EXIT_STOPPED;
+            break;
+        } else if code == EXIT_OK {
+            ok_n += 1;
+        } else {
+            fail_n += 1;
+            last_code = code;
+        }
+
+        if idx + 1 < total && !st.stop_requested() {
+            for _ in 0..10 {
+                if st.stop_requested() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    if total > 1 {
+        log(&format!(
+            "========== 批量采集结束：成功 {ok_n}/{total}，失败 {fail_n}{} ==========",
+            if stopped { "（已手动中止）" } else { "" }
+        ));
+    }
+
+    let final_code = if stopped {
+        EXIT_STOPPED
+    } else if fail_n == 0 {
+        EXIT_OK
+    } else {
+        last_code
+    };
+    let res = json!({
+        "exit_code": final_code,
+        "success": !stopped && fail_n == 0,
+        "stopped": stopped,
+        "cities_total": total,
+        "cities_ok": ok_n,
+        "cities_failed": fail_n,
+        "cities": cities,
+    });
+    st.update_task_status(false, None, None, Some(res));
+}
+
 pub async fn execute_run_async(
     st: AppState,
     city: Option<String>,
@@ -284,18 +445,87 @@ pub async fn execute_run_async(
     force_push: bool,
     channel: Option<String>,
 ) {
+    let cities = resolve_req_cities(&st, city.as_deref(), &[]);
+    execute_run_batch_async(st, cities, None, dry_run, force_push, channel).await;
+}
+
+pub async fn execute_digest_batch_async(
+    st: AppState,
+    cities: Vec<String>,
+    dry_run: bool,
+    refresh: bool,
+) {
     let _guard = st.task_lock.lock().await;
-    st.update_task_status(true, Some("run"), city.as_deref(), None);
-    let mut cfg = st.get_cfg(city.as_deref());
-    if let Some(ch) = channel.filter(|s| !s.is_empty()) {
-        cfg.set("push", "channel", ch);
-    }
+    st.clear_stop();
+    let total = cities.len();
     let log = st.log_fn();
-    let code = do_run(&cfg, dry_run, force_push, &log, Some(&st.stop_flag)).await;
+    let mut ok_n = 0usize;
+    let mut fail_n = 0usize;
+    let mut last_code = EXIT_OK;
+    let mut stopped = false;
+
+    for (idx, city_name) in cities.iter().enumerate() {
+        if st.stop_requested() {
+            stopped = true;
+            break;
+        }
+        let status_city = if total > 1 {
+            format!("{city_name} ({}/{total})", idx + 1)
+        } else {
+            city_name.clone()
+        };
+        st.update_task_status(true, Some("digest"), Some(&status_city), None);
+        if total > 1 {
+            log(&format!(
+                "========== [{}/{total}] 本周末精选：{city_name} ==========",
+                idx + 1
+            ));
+        }
+        let cfg = st.get_cfg(Some(city_name));
+        let code = do_weekend_digest(&cfg, dry_run, refresh, &log, Some(&st.stop_flag)).await;
+        if code == EXIT_STOPPED {
+            stopped = true;
+            last_code = EXIT_STOPPED;
+            break;
+        } else if code == EXIT_OK {
+            ok_n += 1;
+        } else {
+            fail_n += 1;
+            last_code = code;
+        }
+
+        if idx + 1 < total && !st.stop_requested() {
+            for _ in 0..10 {
+                if st.stop_requested() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    if total > 1 {
+        log(&format!(
+            "========== 批量周末精选结束：成功 {ok_n}/{total}，失败 {fail_n}{} ==========",
+            if stopped { "（已手动中止）" } else { "" }
+        ));
+    }
+
+    let final_code = if stopped {
+        EXIT_STOPPED
+    } else if fail_n == 0 {
+        EXIT_OK
+    } else {
+        last_code
+    };
     let res = json!({
-        "exit_code": code,
-        "success": code == EXIT_OK,
-        "stopped": code == EXIT_STOPPED,
+        "exit_code": final_code,
+        "success": !stopped && fail_n == 0,
+        "stopped": stopped,
+        "cities_total": total,
+        "cities_ok": ok_n,
+        "cities_failed": fail_n,
+        "cities": cities,
     });
     st.update_task_status(false, None, None, Some(res));
 }
@@ -306,17 +536,8 @@ pub async fn execute_digest_async(
     dry_run: bool,
     refresh: bool,
 ) {
-    let _guard = st.task_lock.lock().await;
-    st.update_task_status(true, Some("digest"), city.as_deref(), None);
-    let cfg = st.get_cfg(city.as_deref());
-    let log = st.log_fn();
-    let code = do_weekend_digest(&cfg, dry_run, refresh, &log, Some(&st.stop_flag)).await;
-    let res = json!({
-        "exit_code": code,
-        "success": code == EXIT_OK,
-        "stopped": code == EXIT_STOPPED,
-    });
-    st.update_task_status(false, None, None, Some(res));
+    let cities = resolve_req_cities(&st, city.as_deref(), &[]);
+    execute_digest_batch_async(st, cities, dry_run, refresh).await;
 }
 
 async fn execute_plan_async(st: AppState, city: Option<String>) {
@@ -345,14 +566,25 @@ pub async fn trigger_run(
         return api_err(StatusCode::CONFLICT, "已有正在运行的任务，请等待其完成");
     }
     st.clear_stop();
+    let cities = resolve_req_cities(&st, req.city.as_deref(), &req.cities);
+    let label = format_cities_label(&cities);
+    let cities_out = cities.clone();
     let st_bg = st.clone();
-    let city_out = req.city.clone();
     tokio::spawn(async move {
-        execute_run_async(st_bg, req.city, req.dry_run, req.force_push, req.channel).await;
+        execute_run_batch_async(
+            st_bg,
+            cities,
+            req.push_cities,
+            req.dry_run,
+            req.force_push,
+            req.channel,
+        )
+        .await;
     });
     Json(json!({
         "message": "任务已触发",
-        "city": city_out,
+        "city": label,
+        "cities": cities_out,
         "dry_run": req.dry_run,
         "force_push": req.force_push,
     }))
@@ -372,14 +604,17 @@ pub async fn trigger_digest(
         return api_err(StatusCode::CONFLICT, "已有正在运行的任务，请等待其完成");
     }
     st.clear_stop();
+    let cities = resolve_req_cities(&st, req.city.as_deref(), &req.cities);
+    let label = format_cities_label(&cities);
+    let cities_out = cities.clone();
     let st_bg = st.clone();
-    let city_out = req.city.clone();
     tokio::spawn(async move {
-        execute_digest_async(st_bg, req.city, req.dry_run, req.refresh).await;
+        execute_digest_batch_async(st_bg, cities, req.dry_run, req.refresh).await;
     });
     Json(json!({
         "message": "本周末精选任务已触发",
-        "city": city_out,
+        "city": label,
+        "cities": cities_out,
         "dry_run": req.dry_run,
         "refresh": req.refresh,
     }))
@@ -394,7 +629,7 @@ pub async fn stop_run(State(st): State<AppState>, headers: HeaderMap) -> Respons
         let r = st.task_status.read().unwrap();
         (r.running, r.task_type.clone())
     };
-    if !running || tt.as_deref() != Some("run") {
+    if !running || !matches!(tt.as_deref(), Some("run") | Some("digest")) {
         return api_err(StatusCode::CONFLICT, "当前没有可停止的运行任务");
     }
     st.request_stop();

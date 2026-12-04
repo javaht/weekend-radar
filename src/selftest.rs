@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::core::config::{
-    abspath, apply_env_and_city, load_config, CliOverrides, OrderedSources, RadarConfig,
+    abspath, apply_env_and_city, format_cities_label, is_city_push_allowed, load_config,
+    resolve_city_list, CliOverrides, OrderedSources, RadarConfig,
 };
 use crate::core::export::{build_ics, build_ics_with_options, build_rss};
 use crate::core::fetch::LogFn;
@@ -1244,6 +1245,58 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     check(
         "MCP search_events 返回 meta 新鲜度字段",
         search_r.is_some_and(|v| v["result"]["content"][0]["text"].as_str().unwrap_or("").contains("available_cities")),
+        "",
+    );
+
+    log("自测: 多城市批量采集解析、推送城市白名单与多城定时任务");
+    let all_resolved = resolve_city_list(&["all".into()], "北京");
+    check(
+        "all 解析出 13 座预设城市",
+        all_resolved.len() == 13 && all_resolved.contains(&"北京".to_string()) && all_resolved.contains(&"长沙".to_string()),
+        "",
+    );
+    let mix_resolved = resolve_city_list(&["北京, 上海市、深圳".into()], "北京");
+    check(
+        "混合分隔符多城市名归一化且保序",
+        mix_resolved == vec!["北京", "上海", "深圳"],
+        "",
+    );
+    check(
+        "城市列表摘要标签正确",
+        format_cities_label(&["北京".into()]) == "北京"
+            && format_cities_label(&["北京".into(), "上海".into()]) == "北京、上海"
+            && format_cities_label(&["北京".into(), "上海".into(), "广州".into(), "深圳".into()]) == "北京、上海 等 4 城"
+            && format_cities_label(&all_resolved) == "全部 13 城",
+        "",
+    );
+
+    let mut wl_cfg = RadarConfig::default();
+    wl_cfg.set("push", "push_cities", "");
+    check("空推送白名单放行任意城市", is_city_push_allowed(&wl_cfg, "杭州"), "");
+    wl_cfg.set("push", "push_cities", "北京,深圳");
+    check(
+        "指定推送白名单仅放行配置城市",
+        is_city_push_allowed(&wl_cfg, "北京")
+            && is_city_push_allowed(&wl_cfg, "深圳市")
+            && !is_city_push_allowed(&wl_cfg, "杭州"),
+        "",
+    );
+    wl_cfg.set("push", "push_cities", "none");
+    check("push_cities=none 禁止推送", !is_city_push_allowed(&wl_cfg, "北京"), "");
+
+    let sch_legacy = normalize_item(&json!({"city": "北京", "time": "09:00", "mode": "daily"}), None);
+    let sch_multi = normalize_item(
+        &json!({"cities": ["北京", "上海"], "push_cities": ["北京"], "dry_run": false, "time": "09:00", "mode": "daily"}),
+        None,
+    );
+    check(
+        "定时任务向后兼容单城并支持多城与推送白名单",
+        sch_legacy.cities == vec!["北京"]
+            && sch_legacy.eff_city == "北京"
+            && sch_multi.cities == vec!["北京", "上海"]
+            && sch_multi.eff_city == "北京、上海"
+            && sch_multi.push_cities == vec!["北京"]
+            && !sch_multi.dry_run,
         "",
     );
 
