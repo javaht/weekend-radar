@@ -6,7 +6,7 @@
         <div>
           <h2 class="text-[16px] font-semibold tracking-tight text-ink">手动运行与源探测</h2>
           <p class="mt-1 text-[12px] text-muted">
-            探测与试跑跟随顶部城市 <strong class="text-ink">{{ city }}</strong>；下方「采集城市」与「推送城市」独立选择，互不影响
+            探测与试跑跟随顶部城市 <strong class="text-ink">{{ city }}</strong>；正式采集支持多选或 All，推送可独立控制
           </p>
         </div>
 
@@ -29,11 +29,11 @@
           </button>
           <button
             @click="handleDigest"
-            :disabled="isBusy || props.taskStatus.running || pushDisabled || selectedPushCities.length === 0"
+            :disabled="isBusy || props.taskStatus.running"
             class="tactile-button flex h-[38px] items-center gap-1.5 rounded-xl border border-hairline bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:cursor-not-allowed disabled:opacity-50"
-            title="仅向下方选中的「推送城市」发送本周末精选"
+            title="从现有活动库生成并推送本周末精选"
           >
-            <span>{{ pushDisabled ? '已选不推送' : `推送本周末精选 · ${pushButtonLabel}` }}</span>
+            <span>推送本周末精选 · {{ digestButtonLabel }}</span>
           </button>
           <button
             @click="handleRun"
@@ -41,12 +41,12 @@
             class="btn-primary tactile-button flex h-[38px] items-center disabled:cursor-not-allowed disabled:opacity-50"
           >
             <span v-if="isBusy || props.taskStatus.running" class="mr-2 inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent align-middle"></span>
-            立即执行 · 采 {{ runButtonCityLabel }}
+            立即执行 · {{ runButtonCityLabel }}
           </button>
         </div>
       </div>
 
-      <!-- 采集城市与推送城市独立选择区 -->
+      <!-- 采集城市与推送范围选择器 -->
       <div class="mt-4 space-y-3 rounded-xl border border-hairline bg-surface-soft/70 p-3.5">
         <!-- 1. 采集城市 -->
         <div>
@@ -103,67 +103,74 @@
           </div>
         </div>
 
-        <!-- 2. 推送城市（独立选择，绝不因采集多选而全部推送） -->
-        <div class="border-t border-hairline/70 pt-3">
-          <div class="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-            <span class="font-medium text-ink">
-              推送城市（{{ pushDisabled ? '本次不推送' : `已选 ${selectedPushCities.length} 城` }}）
+        <!-- 2. 推送范围 -->
+        <div class="border-t border-hairline/70 pt-2.5">
+          <div class="flex flex-wrap items-center gap-2 text-[12px]">
+            <span class="font-medium text-ink">推送范围</span>
+            <button
+              type="button"
+              @click="pushMode = 'none'"
+              class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px] transition-colors"
+              :class="pushMode === 'none'
+                ? 'border-ink bg-ink font-medium text-white'
+                : 'border-hairline bg-white text-muted hover:text-ink'"
+            >
+              仅入库不推送
+            </button>
+            <button
+              type="button"
+              @click="enableCustomPushCities"
+              class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px] transition-colors"
+              :class="pushMode === 'custom'
+                ? 'border-ink bg-ink font-medium text-white'
+                : 'border-hairline bg-white text-muted hover:text-ink'"
+            >
+              指定推送城市{{ pushMode === 'custom' ? ` (${selectedPushCities.length})` : '' }}
+            </button>
+            <span class="text-[11px] text-muted-soft">
+              <template v-if="pushMode === 'none'">所有选中城市只抓活动入库，不发任何推送</template>
+              <template v-else>只向下面选中的城市发送推送</template>
             </span>
-            <div class="flex items-center gap-2 text-[11px]">
+          </div>
+
+          <div v-if="pushMode === 'custom'" class="mt-2 space-y-1.5">
+            <div class="flex flex-wrap items-center gap-2 text-[11px]">
               <button
                 type="button"
-                @click="pushDisabled = !pushDisabled"
-                class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px] transition-colors"
-                :class="pushDisabled
-                  ? 'border-ink bg-ink font-medium text-white'
-                  : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
+                @click="selectAllPushPreset"
+                class="rounded-full border px-2.5 py-0.5 font-medium transition-colors"
+                :class="isAllPushCitiesSelected
+                  ? 'border-accent-blue bg-accent-blue text-white'
+                  : 'border-hairline bg-white text-muted hover:text-ink'"
               >
-                {{ pushDisabled ? '✓ 仅入库不推送' : '不推送' }}
+                全部城市
               </button>
               <button
-                v-if="pushDisabled || selectedPushCities.length !== 1 || selectedPushCities[0] !== props.city"
                 type="button"
-                @click="selectSinglePushCity(props.city)"
-                class="text-muted hover:text-ink hover:underline"
+                @click="selectCollectedPushPreset"
+                class="rounded-full border px-2.5 py-0.5 font-medium transition-colors"
+                :class="isCollectedPushPresetActive
+                  ? 'border-accent-blue bg-accent-blue text-white'
+                  : 'border-hairline bg-white text-muted hover:text-ink'"
               >
-                仅推 {{ props.city }}
+                采集城市
+              </button>
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="c in cityOptions"
+                :key="'push-' + c"
+                type="button"
+                @click="togglePushCity(c)"
+                class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px] transition-colors"
+                :class="selectedPushCities.includes(c)
+                  ? 'border-accent-blue bg-accent-blue font-medium text-white'
+                  : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
+              >
+                {{ c }}
               </button>
             </div>
           </div>
-
-          <div class="mt-2 flex flex-wrap gap-1.5" :class="{ 'opacity-45': pushDisabled }">
-            <button
-              v-for="c in cityOptions"
-              :key="'push-' + c"
-              type="button"
-              @click="togglePushCity(c)"
-              class="tactile-button rounded-full border px-2.5 py-1 text-[11px] transition-colors"
-              :class="!pushDisabled && selectedPushCities.includes(c)
-                ? 'border-accent-blue bg-accent-blue font-medium text-white'
-                : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
-            >
-              {{ c }}
-            </button>
-            <button
-              type="button"
-              @click="toggleAllPushCities"
-              class="tactile-button rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors"
-              :class="!pushDisabled && isAllPushCitiesSelected
-                ? 'border-accent-blue bg-accent-blue text-white'
-                : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
-            >
-              All
-            </button>
-          </div>
-
-          <p class="mt-2 text-[11px] text-muted-soft">
-            <template v-if="pushDisabled">
-              本次仅采集并写入 SQLite（{{ selectedRunCities.length }} 城），不发送任何推送通知。
-            </template>
-            <template v-else>
-              立即执行：采集 <strong class="text-ink">{{ selectedRunCities.length }} 城</strong>，仅推送 <strong class="text-accent-blue">{{ effectiveRunPushLabel }}</strong>；精选按钮：仅推送 <strong class="text-accent-blue">{{ pushCitiesSummary }}</strong>
-            </template>
-          </p>
         </div>
       </div>
 
@@ -340,57 +347,28 @@
         </button>
       </div>
 
-      <div v-if="schedule.task_type === 'run'" class="mt-3 space-y-2 rounded-xl border border-hairline/70 bg-surface-soft/50 p-3">
+      <div v-if="schedule.task_type === 'run'" class="mt-3 rounded-xl border border-hairline/70 bg-surface-soft/50 p-3">
         <div class="flex flex-wrap items-center gap-2 text-[12px]">
           <span class="font-medium text-ink">定时推送</span>
           <button
             type="button"
-            @click="schedulePushMode = 'custom'"
+            @click="schedulePushDryRun = false"
             class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px]"
-            :class="schedulePushMode === 'custom' ? 'border-ink bg-ink text-white' : 'border-hairline bg-white text-muted'"
+            :class="!schedulePushDryRun ? 'border-ink bg-ink font-medium text-white' : 'border-hairline bg-white text-muted hover:text-ink'"
           >
-            指定推送城市 ({{ schedulePushCities.length }})
+            推送本任务城市
           </button>
           <button
             type="button"
-            @click="schedulePushMode = 'none'"
+            @click="schedulePushDryRun = true"
             class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px]"
-            :class="schedulePushMode === 'none' ? 'border-ink bg-ink text-white' : 'border-hairline bg-white text-muted'"
+            :class="schedulePushDryRun ? 'border-ink bg-ink font-medium text-white' : 'border-hairline bg-white text-muted hover:text-ink'"
           >
             仅入库不推
           </button>
-          <button
-            type="button"
-            @click="schedulePushMode = 'default'"
-            class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px]"
-            :class="schedulePushMode === 'default' ? 'border-ink bg-ink text-white' : 'border-hairline bg-white text-muted'"
-          >
-            按全局白名单
-          </button>
-        </div>
-        <div v-if="schedulePushMode === 'custom'" class="flex flex-wrap gap-1.5">
-          <button
-            v-for="c in cityOptions"
-            :key="'schp-' + c"
-            type="button"
-            @click="toggleSchedulePushCity(c)"
-            class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px]"
-            :class="schedulePushCities.includes(c)
-              ? 'border-accent-blue bg-accent-blue text-white'
-              : 'border-hairline bg-white text-muted hover:text-ink'"
-          >
-            {{ c }}
-          </button>
-          <button
-            type="button"
-            @click="toggleAllSchedulePushCities"
-            class="tactile-button rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
-            :class="schedulePushCities.length >= cityOptions.length
-              ? 'border-accent-blue bg-accent-blue text-white'
-              : 'border-hairline bg-white text-muted hover:text-ink'"
-          >
-            All
-          </button>
+          <span class="text-[11px] text-muted-soft">
+            {{ schedulePushDryRun ? '只抓活动入库，不发任何通知' : '仅推送当前定时任务里选中的城市' }}
+          </span>
         </div>
       </div>
 
@@ -528,15 +506,14 @@ const cityOptions = ref<string[]>([props.city])
 const selectedRunCities = ref<string[]>([props.city])
 const runCitiesCustomized = ref(false)
 const runConcurrency = ref(3)
-const pushDisabled = ref(false)
+const pushMode = ref<'none' | 'custom'>('none')
 const pushCitiesCustomized = ref(false)
 const selectedPushCities = ref<string[]>([props.city])
 
 const scheduleTargetMode = ref<'single' | 'all' | 'custom'>('single')
 const scheduleSingleCity = ref(props.city)
 const scheduleCustomCities = ref<string[]>([props.city])
-const schedulePushMode = ref<'default' | 'none' | 'custom'>('custom')
-const schedulePushCities = ref<string[]>([props.city])
+const schedulePushDryRun = ref(false)
 let lastTopCity = props.city
 const schedule = ref({
   mode: 'daily' as 'daily' | 'weekly',
@@ -562,36 +539,31 @@ const runButtonCityLabel = computed(() => {
   return `${n} 城`
 })
 
-function formatCityListLabel(list: string[]): string {
-  if (!list.length) return '无'
+const digestTargetCities = computed(() => {
+  if (pushMode.value === 'custom' && selectedPushCities.value.length) {
+    return selectedPushCities.value
+  }
+  return [props.city]
+})
+
+const digestButtonLabel = computed(() => {
+  const list = digestTargetCities.value
   if (list.length >= cityOptions.value.length && cityOptions.value.length > 1) {
     return `全部 ${list.length} 城`
   }
   if (list.length === 1) return list[0]
-  if (list.length <= 2) return list.join('、')
-  return `${list.slice(0, 2).join('、')} 等 ${list.length} 城`
-}
-
-const pushButtonLabel = computed(() => {
-  if (selectedPushCities.value.length >= cityOptions.value.length && cityOptions.value.length > 1) {
-    return `全部 ${selectedPushCities.value.length} 城`
-  }
-  if (selectedPushCities.value.length === 1) return selectedPushCities.value[0]
-  return `${selectedPushCities.value.length} 城`
-})
-
-const pushCitiesSummary = computed(() => formatCityListLabel(selectedPushCities.value))
-
-const effectiveRunPushLabel = computed(() => {
-  const active = selectedPushCities.value.filter(c => selectedRunCities.value.includes(c))
-  if (!active.length) return '无（推送城市未在本次采集内）'
-  return formatCityListLabel(active)
+  return `${list.length} 城`
 })
 
 const isAllPushCitiesSelected = computed(() =>
   cityOptions.value.length > 0
   && selectedPushCities.value.length >= cityOptions.value.length
   && cityOptions.value.every(c => selectedPushCities.value.includes(c))
+)
+
+const isCollectedPushPresetActive = computed(() =>
+  selectedPushCities.value.length === selectedRunCities.value.length
+  && selectedRunCities.value.every(c => selectedPushCities.value.includes(c))
 )
 
 const isAllRunCitiesSelected = computed(() =>
@@ -625,24 +597,27 @@ function toggleRunCity(c: string) {
   }
 }
 
-function selectSinglePushCity(c: string) {
-  pushDisabled.value = false
-  pushCitiesCustomized.value = false
-  selectedPushCities.value = [c]
-}
-
-function toggleAllPushCities() {
-  pushDisabled.value = false
-  pushCitiesCustomized.value = true
-  if (isAllPushCitiesSelected.value) {
+function enableCustomPushCities() {
+  pushMode.value = 'custom'
+  if (!selectedPushCities.value.length) {
     selectedPushCities.value = [props.city]
-  } else {
-    selectedPushCities.value = [...cityOptions.value]
   }
 }
 
+function selectAllPushPreset() {
+  pushMode.value = 'custom'
+  pushCitiesCustomized.value = true
+  selectedPushCities.value = [...cityOptions.value]
+}
+
+function selectCollectedPushPreset() {
+  pushMode.value = 'custom'
+  pushCitiesCustomized.value = true
+  selectedPushCities.value = [...selectedRunCities.value]
+}
+
 function togglePushCity(c: string) {
-  pushDisabled.value = false
+  pushMode.value = 'custom'
   pushCitiesCustomized.value = true
   const cur = selectedPushCities.value
   if (cur.includes(c)) {
@@ -653,14 +628,6 @@ function togglePushCity(c: string) {
   }
 }
 
-function toggleAllSchedulePushCities() {
-  if (schedulePushCities.value.length >= cityOptions.value.length) {
-    schedulePushCities.value = [props.city]
-  } else {
-    schedulePushCities.value = [...cityOptions.value]
-  }
-}
-
 function toggleScheduleCustomCity(c: string) {
   const cur = scheduleCustomCities.value
   if (cur.includes(c)) {
@@ -668,16 +635,6 @@ function toggleScheduleCustomCity(c: string) {
     scheduleCustomCities.value = cur.filter(x => x !== c)
   } else {
     scheduleCustomCities.value = [...cur, c]
-  }
-}
-
-function toggleSchedulePushCity(c: string) {
-  const cur = schedulePushCities.value
-  if (cur.includes(c)) {
-    if (cur.length <= 1) return
-    schedulePushCities.value = cur.filter(x => x !== c)
-  } else {
-    schedulePushCities.value = [...cur, c]
   }
 }
 
@@ -710,21 +667,9 @@ watch(() => props.city, (v) => {
   if (!pushCitiesCustomized.value) {
     selectedPushCities.value = [v]
   }
-  if (schedulePushMode.value === 'custom' && schedulePushCities.value.length === 1 && schedulePushCities.value[0] === lastTopCity) {
-    schedulePushCities.value = [v]
-  }
   lastTopCity = v
   if (v && !cityOptions.value.includes(v)) {
     cityOptions.value = [...cityOptions.value, v]
-  }
-})
-
-watch(scheduleTargetMode, (mode) => {
-  if (mode !== 'single' && schedulePushMode.value === 'default') {
-    schedulePushMode.value = 'custom'
-    if (!schedulePushCities.value.length) {
-      schedulePushCities.value = [props.city]
-    }
   }
 })
 
@@ -750,7 +695,7 @@ async function loadCities() {
     if (rawWhitelist.length && !pushCitiesCustomized.value) {
       selectedPushCities.value = rawWhitelist
       pushCitiesCustomized.value = true
-      schedulePushCities.value = rawWhitelist
+      pushMode.value = 'custom'
     }
   } catch {}
 }
@@ -789,8 +734,8 @@ async function saveSchedule() {
       time: schedule.value.time,
       weekdays: schedule.value.weekdays,
       cities,
-      push_cities: isRun && schedulePushMode.value === 'custom' ? schedulePushCities.value : [],
-      dry_run: isRun && schedulePushMode.value === 'none',
+      push_cities: isRun && !schedulePushDryRun.value ? cities : [],
+      dry_run: isRun && schedulePushDryRun.value,
       task_type: schedule.value.task_type,
       enabled: true,
       refresh: schedule.value.task_type === 'digest' ? schedule.value.refresh : false,
@@ -900,14 +845,10 @@ async function handlePlan() {
 }
 
 async function handleDigest() {
-  if (pushDisabled.value || selectedPushCities.value.length === 0) {
-    notifyErr('请先选择至少一个推送城市')
-    return
-  }
   isBusy.value = true
   try {
     await api.triggerDigest({
-      cities: selectedPushCities.value,
+      cities: digestTargetCities.value,
       concurrency: runConcurrency.value,
       dry_run: false,
     })
@@ -967,7 +908,7 @@ function setupSSE() {
 async function handleRun() {
   isBusy.value = true
   try {
-    const noPush = pushDisabled.value || selectedPushCities.value.length === 0
+    const noPush = pushMode.value === 'none' || selectedPushCities.value.length === 0
     await api.triggerRun({
       cities: selectedRunCities.value,
       concurrency: runConcurrency.value,
