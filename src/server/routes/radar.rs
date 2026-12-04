@@ -642,7 +642,9 @@ pub async fn execute_digest_batch_async(
             }
 
             let clog = city_prefixed_log(&log_c, &city_owned, total > 1);
-            let cfg = st_c.get_cfg(Some(&city_owned));
+            let mut cfg = st_c.get_cfg(Some(&city_owned));
+            // 批量精选由调用方显式指定目标城市列表，不再被全局 push_cities 误拦
+            cfg.set("push", "push_cities", "");
             let code = do_weekend_digest_unlocked(&cfg, dry_run, refresh, &clog, Some(&st_c.stop_flag)).await;
 
             {

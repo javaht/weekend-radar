@@ -1007,6 +1007,13 @@ pub async fn do_weekend_digest_unlocked(
         log("[警告] push.enabled = false，按配置不推送本周末精选");
         return EXIT_OK;
     }
+    if !is_city_push_allowed(cfg, &city) {
+        log(&format!(
+            "本周末精选推送跳过：城市「{city}」不在推送城市白名单（{}）中",
+            cfg.get("push", "push_cities")
+        ));
+        return EXIT_OK;
+    }
 
     let title = format!("{city}本周末去哪儿 · {} 精选速览", today.format("%m-%d"));
     let res = push_send(cfg, &title, &content, log, 25).await;
