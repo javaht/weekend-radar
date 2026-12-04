@@ -2,7 +2,7 @@
 
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +21,7 @@ use crate::core::push::{send_with_transport, PushTransport};
 use crate::core::render::{
     render, render_health_alert, render_push_markdown, render_text, render_weekend_digest, RenderMeta,
 };
-use crate::core::store::{CreateUserError, DiffReport, SourceStat, Store};
+use crate::core::store::{DiffReport, SourceStat, Store};
 use crate::core::timerange::{
     event_weekend_dates, is_expired, is_weekend, saturday_of, weekend_groups,
 };
@@ -31,16 +31,10 @@ use crate::pipeline::{
     decide_push, filter_events, merge_events, merge_events_for_city, venue_conflict, EXIT_FAIL,
     EXIT_OK,
 };
-use crate::server::auth::{
-    check_rate_limit, expires_utc_iso, hash_password, normalize_and_validate_email, now_utc_iso,
-    pbkdf2_hmac_sha256, require_write, sha256_hex, validate_password, verify_password,
-};
-use crate::server::config_io::{
-    is_web_locked_key, split_changes_with_clear, validate_ini_entry, validate_outbound_url,
-    validate_url_value, ChangesMap,
-};
+use crate::server::auth::require_write;
+use crate::server::config_io::{split_changes_with_clear, ChangesMap};
 use crate::server::scheduler::normalize_item;
-use crate::sources::base::{clean_http_url, coerce_event, parse_flexible_str};
+use crate::sources::base::{coerce_event, parse_flexible_str};
 use crate::sources::fake::FakeSource;
 use crate::sources::html_sources::html_to_text_with_base;
 
@@ -1424,169 +1418,6 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
         same_elapsed >= 0.20 && diff_elapsed < 0.18,
         &format!("same={same_elapsed:.3}s diff={diff_elapsed:.3}s"),
     );
-
-    log("自测: 邮箱密码鉴权、PBKDF2 与管理员角色隔离");
-    let dk1 = pbkdf2_hmac_sha256(b"password", b"salt", 1, 20);
-    let dk1_hex: String = dk1.iter().map(|b| format!("{b:02x}")).collect();
-    check(
-        "PBKDF2-HMAC-SHA256 RFC6070 向量 (1 iter)",
-        dk1_hex == "120fb6cffcf8b32c43e7225256c4f837a86548c9",
-        &dk1_hex,
-    );
-    let dk2 = pbkdf2_hmac_sha256(b"password", b"salt", 2, 20);
-    let dk2_hex: String = dk2.iter().map(|b| format!("{b:02x}")).collect();
-    check(
-        "PBKDF2-HMAC-SHA256 RFC6070 向量 (2 iter)",
-        dk2_hex == "ae4d0c95af6b46d32d0adff928f06dd02a303f8e",
-        &dk2_hex,
-    );
-
-    let pw_hash = hash_password("SecretPass99");
-    check(
-        "hash_password / verify_password 正确校验与拒绝错误密码",
-        verify_password("SecretPass99", &pw_hash) && !verify_password("WrongPass99", &pw_hash),
-        "",
-    );
-    check(
-        "邮箱格式规范化与密码长度校验",
-        normalize_and_validate_email("  Admin@Example.COM ").as_deref() == Ok("admin@example.com")
-            && normalize_and_validate_email("bad-email").is_err()
-            && validate_password("1234567").is_err()
-            && validate_password("12345678").is_ok(),
-        "",
-    );
-
-    let p_auth = PathBuf::from(format!("{}.auth.sqlite", tmp_base.display()));
-    drop_sqlite(&p_auth);
-    let auth_store = Store::open(&p_auth, log.clone(), 2, &["bili".into()], 2, "北京").unwrap();
-    let empty_wl: HashSet<String> = HashSet::new();
-    let u1 = auth_store
-        .create_user("first@example.com", &pw_hash, &empty_wl, true)
-        .unwrap();
-    let u2 = auth_store
-        .create_user("second@example.com", &pw_hash, &empty_wl, true)
-        .unwrap();
-    let dup = auth_store.create_user("FIRST@example.com", &pw_hash, &empty_wl, true);
-    check(
-        "无白名单时首注册为 admin，次注册为 user，重复邮箱被拒绝",
-        u1.role == "admin"
-            && u2.role == "user"
-            && matches!(dup, Err(CreateUserError::EmailExists)),
-        "",
-    );
-
-    let tok_hash = sha256_hex("session-secret-token");
-    let now_iso = now_utc_iso();
-    let fut_exp = expires_utc_iso(3600);
-    auth_store
-        .create_session(u1.id, &tok_hash, &now_iso, &fut_exp)
-        .unwrap();
-    let hit = auth_store.get_user_by_session(&tok_hash, &now_iso).unwrap();
-    let exp_hash = sha256_hex("expired-token");
-    let past_exp = expires_utc_iso(-60);
-    auth_store
-        .create_session(u1.id, &exp_hash, &now_iso, &past_exp)
-        .unwrap();
-    let miss_exp = auth_store.get_user_by_session(&exp_hash, &now_iso).unwrap();
-    auth_store.delete_session(&tok_hash).unwrap();
-    let miss_del = auth_store.get_user_by_session(&tok_hash, &now_iso).unwrap();
-    check(
-        "Session 创建、有效期校验与登出失效",
-        hit.is_some_and(|u| u.email == "first@example.com" && u.role == "admin")
-            && miss_exp.is_none()
-            && miss_del.is_none(),
-        "",
-    );
-    drop(auth_store);
-    drop_sqlite(&p_auth);
-
-    let p_wl = PathBuf::from(format!("{}.authwl.sqlite", tmp_base.display()));
-    drop_sqlite(&p_wl);
-    let wl_store = Store::open(&p_wl, log.clone(), 2, &["bili".into()], 2, "北京").unwrap();
-    let mut wl: HashSet<String> = HashSet::new();
-    wl.insert("boss@example.com".into());
-    let non_wl = wl_store
-        .create_user("early@example.com", &pw_hash, &wl, true)
-        .unwrap();
-    let closed = wl_store.create_user("other@example.com", &pw_hash, &wl, false);
-    let boss = wl_store
-        .create_user("boss@example.com", &pw_hash, &wl, false)
-        .unwrap();
-    check(
-        "admin_emails 白名单隔离：非白名单首用户仅为 user，关闭公开注册后仅白名单可注册",
-        non_wl.role == "user"
-            && matches!(closed, Err(CreateUserError::RegistrationClosed))
-            && boss.role == "admin",
-        "",
-    );
-    drop(wl_store);
-    drop_sqlite(&p_wl);
-
-    log("自测: 公网安全加固（外链协议白名单 / INI 防注入 / SSRF / 限流 / 会话上限）");
-    check(
-        "clean_http_url 拦截 javascript/data/换行并保留 http(s)",
-        clean_http_url(Some("javascript:alert(1)")).is_empty()
-            && clean_http_url(Some("data:text/html,<script>")).is_empty()
-            && clean_http_url(Some("https://example.com/\nevil")).is_empty()
-            && clean_http_url(Some("//cdn.example.com/a.jpg")) == "https://cdn.example.com/a.jpg"
-            && clean_http_url(Some("https://example.com/event?id=1")) == "https://example.com/event?id=1",
-        "",
-    );
-    check(
-        "INI 换行注入拦截与敏感配置键锁定",
-        validate_ini_entry("radar", "city", "北京\n[auth]\nadmin_emails=evil@x.com").is_err()
-            && validate_ini_entry("radar", "city", "上海").is_ok()
-            && is_web_locked_key("radar", "db")
-            && is_web_locked_key("radar", "out_dir")
-            && is_web_locked_key("llm", "key_file")
-            && is_web_locked_key("auth", "admin_emails"),
-        "",
-    );
-    check(
-        "SSRF 校验：拦截云元数据/内网/回环，放行本机 llm.base_url 与公网 HTTPS",
-        validate_outbound_url("http://169.254.169.254/latest/meta-data/", false, false).is_err()
-            && validate_outbound_url("http://127.0.0.1:8000/api/config", false, false).is_err()
-            && validate_outbound_url("http://10.0.0.1/admin", false, false).is_err()
-            && validate_outbound_url("http://[::1]:8000/", false, false).is_err()
-            && validate_outbound_url("https://example.com/hook", false, false).is_ok()
-            && validate_url_value("llm", "base_url", "http://127.0.0.1:3425").is_ok()
-            && validate_url_value("push", "webhook", "http://127.0.0.1:8000/hook").is_err(),
-        "",
-    );
-    let rl_ok = check_rate_limit("selftest_rl", "ip1", 2, std::time::Duration::from_secs(60)).is_ok()
-        && check_rate_limit("selftest_rl", "ip1", 2, std::time::Duration::from_secs(60)).is_ok()
-        && check_rate_limit("selftest_rl", "ip1", 2, std::time::Duration::from_secs(60)).is_err();
-    check("滑动窗口限流超出阈值后触发拒绝", rl_ok, "");
-
-    let p_cap = PathBuf::from(format!("{}.cap.sqlite", tmp_base.display()));
-    drop_sqlite(&p_cap);
-    let cap_store = Store::open(&p_cap, log.clone(), 2, &["bili".into()], 2, "北京").unwrap();
-    let cap_user = cap_store
-        .create_user("cap@example.com", &pw_hash, &empty_wl, true)
-        .unwrap();
-    let mut cap_tokens = Vec::new();
-    for i in 0..12 {
-        let th = sha256_hex(&format!("cap-tok-{i}"));
-        cap_store
-            .create_session(cap_user.id, &th, &now_iso, &fut_exp)
-            .unwrap();
-        cap_tokens.push(th);
-    }
-    let first_evicted = cap_store
-        .get_user_by_session(&cap_tokens[0], &now_iso)
-        .unwrap()
-        .is_none();
-    let latest_kept = cap_store
-        .get_user_by_session(&cap_tokens[11], &now_iso)
-        .unwrap()
-        .is_some();
-    check(
-        "单用户活跃 Session 上限裁剪（保留最新 10 个）",
-        first_evicted && latest_kept,
-        "",
-    );
-    drop(cap_store);
-    drop_sqlite(&p_cap);
 
     println!();
     if fails.is_empty() {

@@ -20,11 +20,10 @@ use crate::core::render::build_layout;
 use crate::core::timerange::{event_weekend_dates, parse_date, weekend_groups};
 use crate::core::weather::{fetch_city_weather, summarize_weekend_weather};
 use crate::pipeline::fill_district;
-use crate::server::auth::{require_admin, require_admin_write};
-use crate::server::config_io::{allow_private_urls, validate_outbound_url_with_dns};
+use crate::server::auth::require_write;
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
-use crate::sources::base::{clean_http_url, coerce_event};
+use crate::sources::base::coerce_event;
 use crate::sources::html_sources::html_to_text_with_base;
 
 const ENDING_SOON_DAYS: i64 = 3;
@@ -75,7 +74,7 @@ fn serialize_event(ev: &Event, today: NaiveDate, city: &str, extra: Option<(&str
         "end_date": ev.end_date,
         "venue": ev.venue,
         "district": dist,
-        "cover_url": clean_http_url(Some(&ev.cover_url)),
+        "cover_url": ev.cover_url,
         "map_url": amap_search_url(eff_city, &ev.venue, &ev.name),
         "indoor": is_indoor_event(&ev.name, &ev.venue, genre, &ev.category),
         "price_text": ev.price_text,
@@ -86,7 +85,7 @@ fn serialize_event(ev: &Event, today: NaiveDate, city: &str, extra: Option<(&str
         "price_tier_label": price_tier_label(tier),
         "derived_tags": derived_tags(ev, today),
         "this_weekend": this_wknd,
-        "url": clean_http_url(Some(&ev.url)),
+        "url": ev.url,
         "source": ev.source,
         "deadline": ev.deadline,
         "has_goods": ev.has_goods,
@@ -213,14 +212,7 @@ pub async fn get_grouped_events(State(st): State<AppState>, Query(q): Query<City
     .into_response()
 }
 
-pub async fn get_stats(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<CityQuery>,
-) -> Response {
-    if let Err((code, msg)) = require_admin(&st, &headers) {
-        return api_err(code, msg);
-    }
+pub async fn get_stats(State(st): State<AppState>, Query(q): Query<CityQuery>) -> Response {
     let base_city = st.get_cfg(None).get("radar", "city").to_string();
     let Ok(store) = st.open_store(None, &base_city) else {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
@@ -253,14 +245,7 @@ pub struct HealthQuery {
     pub city: Option<String>,
 }
 
-pub async fn get_sources_health(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<HealthQuery>,
-) -> Response {
-    if let Err((code, msg)) = require_admin(&st, &headers) {
-        return api_err(code, msg);
-    }
+pub async fn get_sources_health(State(st): State<AppState>, Query(q): Query<HealthQuery>) -> Response {
     let base_city = st.get_cfg(None).get("radar", "city").to_string();
     let Ok(store) = st.open_store(None, &base_city) else {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
@@ -276,14 +261,7 @@ pub struct RunsQuery {
     pub city: Option<String>,
 }
 
-pub async fn list_runs(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<RunsQuery>,
-) -> Response {
-    if let Err((code, msg)) = require_admin(&st, &headers) {
-        return api_err(code, msg);
-    }
+pub async fn list_runs(State(st): State<AppState>, Query(q): Query<RunsQuery>) -> Response {
     let base_city = st.get_cfg(None).get("radar", "city").to_string();
     let Ok(store) = st.open_store(None, &base_city) else {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
@@ -296,10 +274,7 @@ pub async fn list_runs(
     .into_response()
 }
 
-pub async fn list_reports(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err((code, msg)) = require_admin(&st, &headers) {
-        return api_err(code, msg);
-    }
+pub async fn list_reports(State(st): State<AppState>) -> Response {
     let cfg = st.get_cfg(None);
     let raw_dir = cfg.get("radar", "out_dir");
     let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
@@ -363,14 +338,7 @@ fn resolve_report_path(out_dir: &FsPath, raw: &str) -> Result<PathBuf, (StatusCo
     Ok(out_dir.join(fname))
 }
 
-pub async fn get_report_content(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    Path(date): Path<String>,
-) -> Response {
-    if let Err((code, msg)) = require_admin(&st, &headers) {
-        return api_err(code, msg);
-    }
+pub async fn get_report_content(State(st): State<AppState>, Path(date): Path<String>) -> Response {
     let cfg = st.get_cfg(None);
     let raw_dir = cfg.get("radar", "out_dir");
     let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
@@ -389,7 +357,7 @@ pub async fn delete_report(
     headers: HeaderMap,
     Path(date): Path<String>,
 ) -> Response {
-    if let Err((code, msg)) = require_admin_write(&st, &headers) {
+    if let Err((code, msg)) = require_write(&headers) {
         return api_err(code, msg);
     }
     let cfg = st.get_cfg(None);
@@ -420,7 +388,7 @@ pub async fn batch_delete_reports(
     headers: HeaderMap,
     Json(req): Json<BatchDeleteReportsRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_admin_write(&st, &headers) {
+    if let Err((code, msg)) = require_write(&headers) {
         return api_err(code, msg);
     }
     let cfg = st.get_cfg(None);
@@ -466,7 +434,7 @@ pub async fn import_events(
     headers: HeaderMap,
     Json(req): Json<ImportEventRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_admin_write(&st, &headers) {
+    if let Err((code, msg)) = require_write(&headers) {
         return api_err(code, msg);
     }
     let raw_url = req.url.unwrap_or_default().trim().to_string();
@@ -474,11 +442,8 @@ pub async fn import_events(
     if raw_url.is_empty() && raw_text.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "请至少输入活动网页 URL 或活动文案");
     }
-    if !raw_url.is_empty() {
-        let allow_priv = allow_private_urls();
-        if let Err(e) = validate_outbound_url_with_dns(&raw_url, allow_priv, allow_priv).await {
-            return api_err(StatusCode::BAD_REQUEST, e);
-        }
+    if !raw_url.is_empty() && !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
+        return api_err(StatusCode::BAD_REQUEST, "URL 必须以 http:// 或 https:// 开头");
     }
 
     let base_city = st.get_cfg(None).get("radar", "city").to_string();

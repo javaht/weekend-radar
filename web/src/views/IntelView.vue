@@ -28,7 +28,6 @@
         </button>
 
         <button
-          v-if="isAdmin"
           @click="importOpen = true"
           class="tactile-button inline-flex items-center gap-1 rounded-full border border-hairline bg-white px-2.5 py-1.5 text-[12px] text-ink transition-colors hover:border-ink/25"
           title="粘贴网页链接或小红书/公众号活动文案导入"
@@ -327,42 +326,37 @@
     <!-- 冷启动空库引导 -->
     <div v-else-if="data && data.has_data === false" class="my-8 rounded-2xl border border-hairline bg-surface-soft p-6">
       <h2 class="text-[16px] font-semibold text-ink">「{{ data.city }}」还没有活动数据</h2>
-      <template v-if="isAdmin">
-        <p class="mt-1 text-[13px] text-muted">首次使用或切换新城市后，按下面 3 步即可开始发现本周末好去处：</p>
-        <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div class="rounded-xl border border-hairline bg-white p-3.5 text-[12px]">
-            <div class="font-semibold text-ink">1. 确认目标城市</div>
-            <p class="mt-1 text-muted">当前已选「{{ data.city }}」，支持右上角随时切换 13 座预设城市。</p>
-          </div>
-          <div class="rounded-xl border border-hairline bg-white p-3.5 text-[12px]">
-            <div class="font-semibold text-ink">2. 配置模型网关</div>
-            <p class="mt-1 text-muted">在「配置渠道」填入 DeepSeek / OpenAI 等 Key（也可纯跑免费 JSON 源）。</p>
-            <button @click="$emit('navigate', 'settings')" class="mt-2 font-medium text-accent-blue hover:underline">
-              去配置渠道 →
-            </button>
-          </div>
-          <div class="rounded-xl border border-hairline bg-white p-3.5 text-[12px]">
-            <div class="font-semibold text-ink">3. 触发首次采集</div>
-            <p class="mt-1 text-muted">采集并建立 SQLite 差分基线，支持一键跳转到运行日志查看进度。</p>
-            <button
-              @click="triggerCityRunNow"
-              :disabled="triggeringRun"
-              class="mt-2 rounded-lg bg-ink px-3 py-1 font-medium text-white hover:opacity-90 disabled:opacity-50"
-            >
-              {{ triggeringRun ? '触发中…' : `立即采集 ${data.city}` }}
-            </button>
-          </div>
+      <p class="mt-1 text-[13px] text-muted">首次使用或切换新城市后，按下面 3 步即可开始发现本周末好去处：</p>
+      <div class="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div class="rounded-xl border border-hairline bg-white p-3.5 text-[12px]">
+          <div class="font-semibold text-ink">1. 确认目标城市</div>
+          <p class="mt-1 text-muted">当前已选「{{ data.city }}」，支持右上角随时切换 13 座预设城市。</p>
         </div>
-        <div class="mt-4 flex flex-wrap items-center gap-3 text-[12px] text-muted">
-          <span>或者只想快速记几场看到的活动？</span>
-          <button @click="importOpen = true" class="font-medium text-ink underline underline-offset-2">
-            粘贴链接 / 小红书文案手动导入
+        <div class="rounded-xl border border-hairline bg-white p-3.5 text-[12px]">
+          <div class="font-semibold text-ink">2. 配置模型网关</div>
+          <p class="mt-1 text-muted">在「配置渠道」填入 DeepSeek / OpenAI 等 Key（也可纯跑免费 JSON 源）。</p>
+          <button @click="$emit('navigate', 'settings')" class="mt-2 font-medium text-accent-blue hover:underline">
+            去配置渠道 →
           </button>
         </div>
-      </template>
-      <p v-else class="mt-1.5 text-[13px] text-muted">
-        当前城市暂未收录周末活动，请在右上角切换至已有数据的城市查看。
-      </p>
+        <div class="rounded-xl border border-hairline bg-white p-3.5 text-[12px]">
+          <div class="font-semibold text-ink">3. 触发首次采集</div>
+          <p class="mt-1 text-muted">采集并建立 SQLite 差分基线，支持一键跳转到运行日志查看进度。</p>
+          <button
+            @click="triggerCityRunNow"
+            :disabled="triggeringRun"
+            class="mt-2 rounded-lg bg-ink px-3 py-1 font-medium text-white hover:opacity-90 disabled:opacity-50"
+          >
+            {{ triggeringRun ? '触发中…' : `立即采集 ${data.city}` }}
+          </button>
+        </div>
+      </div>
+      <div class="mt-4 flex flex-wrap items-center gap-3 text-[12px] text-muted">
+        <span>或者只想快速记几场看到的活动？</span>
+        <button @click="importOpen = true" class="font-medium text-ink underline underline-offset-2">
+          粘贴链接 / 小红书文案手动导入
+        </button>
+      </div>
     </div>
 
     <!-- 筛选后无结果 -->
@@ -453,8 +447,8 @@
                 <!-- 第二行：标题 + 右侧醒目价格 -->
                 <div class="mt-1 flex items-baseline justify-between gap-3">
                   <a
-                    v-if="safeExternalUrl(ev.url)"
-                    :href="safeExternalUrl(ev.url)"
+                    v-if="ev.url"
+                    :href="ev.url"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="min-w-0 flex-1 text-[15px] font-semibold leading-snug tracking-tight text-ink hover:underline sm:text-[16px]"
@@ -485,8 +479,8 @@
                       <MapPin class="flex-shrink-0 text-muted-soft" :size="12" />
                       <span class="truncate">{{ ev.venue || '未指定场馆 / 线上' }}</span>
                       <a
-                        v-if="safeExternalUrl(ev.map_url)"
-                        :href="safeExternalUrl(ev.map_url)"
+                        v-if="ev.map_url"
+                        :href="ev.map_url"
                         target="_blank"
                         rel="noopener noreferrer"
                         class="inline-flex flex-shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[11px] text-accent-blue hover:bg-accent-blue/10"
@@ -649,9 +643,8 @@
       @close="subOpen = false"
     />
 
-    <!-- 一键导入活动弹窗（仅管理员） -->
+    <!-- 一键导入活动弹窗 -->
     <ImportEventModal
-      v-if="isAdmin"
       :open="importOpen"
       :city="city"
       @close="importOpen = false"
@@ -671,7 +664,7 @@ import ComboModal from '../components/ComboModal.vue'
 import SubscribeModal from '../components/SubscribeModal.vue'
 import ImportEventModal from '../components/ImportEventModal.vue'
 import {
-  api, copyTextSafe, safeExternalUrl, type GroupedEventsResponse, type EventItem,
+  api, copyTextSafe, type GroupedEventsResponse, type EventItem,
   type WeekendWeather, type ComboPlanResponse,
 } from '../api/client'
 
@@ -679,7 +672,6 @@ const props = defineProps<{
   city: string
   taskStatus?: any
   dataVersion?: number
-  isAdmin?: boolean
 }>()
 
 const emit = defineEmits<{

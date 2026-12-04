@@ -9,10 +9,8 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 use crate::core::push::{send as push_send, SUPPORTED_CHANNELS};
-use crate::server::auth::{require_admin, require_admin_write};
-use crate::server::config_io::{
-    allow_private_urls, validate_outbound_url_with_dns, validate_url_value,
-};
+use crate::server::auth::require_write;
+use crate::server::config_io::validate_url_value;
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
 
@@ -27,10 +25,7 @@ pub struct PushTestRequest {
     pub fields: Option<BTreeMap<String, String>>,
 }
 
-pub async fn list_supported_channels(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err((code, msg)) = require_admin(&st, &headers) {
-        return api_err(code, msg);
-    }
+pub async fn list_supported_channels() -> Response {
     Json(json!({ "channels": SUPPORTED_CHANNELS })).into_response()
 }
 
@@ -39,18 +34,14 @@ pub async fn test_push_channel(
     headers: HeaderMap,
     Json(req): Json<PushTestRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_admin_write(&st, &headers) {
+    if let Err((code, msg)) = require_write(&headers) {
         return api_err(code, msg);
     }
     let mut pcfg = st.get_cfg(None);
 
-    let allow_priv = allow_private_urls();
     if let Some(wh) = &req.webhook {
         if !wh.is_empty() {
             if let Err(e) = validate_url_value("push", "webhook", wh) {
-                return api_err(StatusCode::BAD_REQUEST, e);
-            }
-            if let Err(e) = validate_outbound_url_with_dns(wh, allow_priv, allow_priv).await {
                 return api_err(StatusCode::BAD_REQUEST, e);
             }
         }
@@ -106,13 +97,6 @@ pub async fn test_push_channel(
         for (k, v) in fields {
             if let Err(e) = validate_url_value("push", &k, &v) {
                 return api_err(StatusCode::BAD_REQUEST, e);
-            }
-            if (k == "base_url" || k == "endpoint" || k.contains("webhook") || k.ends_with("_url"))
-                && !v.trim().is_empty()
-            {
-                if let Err(e) = validate_outbound_url_with_dns(&v, allow_priv, allow_priv).await {
-                    return api_err(StatusCode::BAD_REQUEST, e);
-                }
             }
             pcfg.set("push", &k, &v);
         }

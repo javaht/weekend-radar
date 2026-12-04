@@ -9,31 +9,18 @@
       :authStatus="authStatus"
       :taskStatus="taskStatus"
       @open-auth="openAuthModal('')"
-      @logout="handleLogout"
     />
 
     <ToastBar :visible="toastVisible" :message="toastMsg" :kind="toastKind" />
 
     <!-- 主体内容 -->
     <main class="flex-1 pb-16">
-      <div v-if="isAdminRoute && !authLoaded" class="mx-auto max-w-[460px] px-4 py-16 text-center text-[13px] text-muted">
-        正在验证登录状态…
-      </div>
-      <AdminGateView
-        v-else-if="isAdminRoute && !isAdmin"
-        :authStatus="authStatus"
-        :reason="authReason"
-        @authenticated="onAuthAuthenticated"
-        @logout="handleLogout"
-        @back-home="goHome"
-      />
-      <KeepAlive v-else :key="isAdmin ? 'admin' : 'guest'">
+      <KeepAlive>
         <component
           :is="currentViewComponent"
           :city="currentCity"
           :taskStatus="taskStatus"
           :dataVersion="dataVersion"
-          :isAdmin="isAdmin"
           @task-finished="fetchStatus"
           @navigate="activeTab = $event"
           @city-changed="onCityChangedFromSettings"
@@ -43,12 +30,12 @@
       </KeepAlive>
     </main>
 
-    <AccountAuthModal
+    <AuthUnlockModal
       :open="authModalOpen"
       :reason="authReason"
       :status="authStatus"
       @close="authModalOpen = false"
-      @authenticated="onAuthAuthenticated"
+      @unlocked="onAuthUnlocked"
     />
 
     <!-- 底部版权与架构声明 -->
@@ -74,30 +61,21 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import HeaderNav from './components/HeaderNav.vue'
-import AccountAuthModal from './components/AccountAuthModal.vue'
+import AuthUnlockModal from './components/AuthUnlockModal.vue'
 import ToastBar from './components/ToastBar.vue'
 import IntelView from './views/IntelView.vue'
 import InsightsView from './views/InsightsView.vue'
 import ConsoleView from './views/ConsoleView.vue'
 import SettingsView from './views/SettingsView.vue'
-import AdminGateView from './views/AdminGateView.vue'
-import { api, type TaskStatus, type AuthStatusResponse, type AuthSessionResponse } from './api/client'
+import { api, type TaskStatus, type AuthStatusResponse } from './api/client'
 
-const ADMIN_TABS = new Set(['insights', 'console', 'settings'])
-const VALID_TABS = new Set(['intel', 'insights', 'console', 'settings', 'admin'])
-
-function isAdminPathname(): boolean {
-  return window.location.pathname.replace(/\/+$/, '') === '/admin'
-}
+const VALID_TABS = new Set(['intel', 'insights', 'console', 'settings'])
 
 function parseHash(): { tab?: string; city?: string } {
   const raw = (window.location.hash || '').replace(/^#/, '')
-  if (!raw) {
-    return isAdminPathname() ? { tab: 'admin' } : {}
-  }
+  if (!raw) return {}
   const [pathPart, queryPart] = raw.split('?')
-  const cleanTab = pathPart.replace(/^\/+/, '')
-  const tab = VALID_TABS.has(cleanTab) ? cleanTab : isAdminPathname() ? 'admin' : undefined
+  const tab = VALID_TABS.has(pathPart) ? pathPart : undefined
   const sp = new URLSearchParams(queryPart || '')
   const city = sp.get('city') || undefined
   return { tab, city }
@@ -113,15 +91,8 @@ const cityCounts = ref<Record<string, number>>({})
 const dataVersion = ref(0)
 
 const authStatus = ref<AuthStatusResponse | null>(null)
-const authLoaded = ref(false)
 const authModalOpen = ref(false)
 const authReason = ref('')
-const pendingAdminTab = ref<string | null>(
-  initParsed.tab && ADMIN_TABS.has(initParsed.tab) ? initParsed.tab : null
-)
-
-const isAdmin = computed(() => Boolean(authStatus.value?.is_admin))
-const isAdminRoute = computed(() => activeTab.value === 'admin' || ADMIN_TABS.has(activeTab.value))
 
 const toastVisible = ref(false)
 const toastMsg = ref('')
@@ -145,11 +116,9 @@ const taskStatus = ref<TaskStatus>({
 })
 
 const currentViewComponent = computed(() => {
-  if (isAdmin.value) {
-    if (activeTab.value === 'insights') return InsightsView
-    if (activeTab.value === 'console' || activeTab.value === 'admin') return ConsoleView
-    if (activeTab.value === 'settings') return SettingsView
-  }
+  if (activeTab.value === 'insights') return InsightsView
+  if (activeTab.value === 'console') return ConsoleView
+  if (activeTab.value === 'settings') return SettingsView
   return IntelView
 })
 
@@ -160,69 +129,18 @@ function syncHash() {
   }
 }
 
-watch([activeTab, currentCity], () => {
-  if (ADMIN_TABS.has(activeTab.value) && !isAdmin.value) {
-    pendingAdminTab.value = activeTab.value
-  }
-  syncHash()
-})
+watch([activeTab, currentCity], syncHash)
 
 function onHashChange() {
   const parsed = parseHash()
-  if (parsed.tab) {
-    if (ADMIN_TABS.has(parsed.tab) && !isAdmin.value) {
-      pendingAdminTab.value = parsed.tab
-    }
-    activeTab.value = parsed.tab
-  }
+  if (parsed.tab) activeTab.value = parsed.tab
   if (parsed.city) currentCity.value = parsed.city
-}
-
-function defaultTaskStatus(): TaskStatus {
-  return {
-    running: false,
-    task_type: null,
-    city: null,
-    started_at: null,
-    stopping: false,
-  }
-}
-
-let timer: number | null = null
-
-function startStatusPolling() {
-  if (timer) return
-  fetchStatus()
-  timer = window.setInterval(fetchStatus, 10000)
-}
-
-function stopStatusPolling() {
-  if (timer) {
-    clearInterval(timer)
-    timer = null
-  }
-  wasRunning = false
-  taskStatus.value = defaultTaskStatus()
 }
 
 async function fetchAuth() {
   try {
     authStatus.value = await api.getAuthStatus()
-    if (authStatus.value.is_admin) {
-      if (activeTab.value === 'admin') {
-        activeTab.value = pendingAdminTab.value || 'console'
-        pendingAdminTab.value = null
-      }
-      if (isAdminPathname()) {
-        window.history.replaceState(null, '', `/#${activeTab.value}?city=${encodeURIComponent(currentCity.value)}`)
-      }
-      startStatusPolling()
-    } else {
-      stopStatusPolling()
-    }
-  } catch {} finally {
-    authLoaded.value = true
-  }
+  } catch {}
 }
 
 function openAuthModal(reason: string) {
@@ -233,55 +151,12 @@ function openAuthModal(reason: string) {
 
 function onAuthRequired(e: Event) {
   const detail = (e as CustomEvent).detail || {}
-  authReason.value = detail.message || '请登录管理员账号后继续'
-  if (isAdminRoute.value) {
-    fetchAuth()
-  } else {
-    openAuthModal(authReason.value)
-  }
+  openAuthModal(detail.message || '此操作需要提供写操作 Token')
 }
 
-async function onAuthAuthenticated(payload?: AuthSessionResponse) {
-  authReason.value = ''
-  await fetchAuth()
-  if (payload?.is_admin || authStatus.value?.is_admin) {
-    if (activeTab.value === 'admin' || pendingAdminTab.value) {
-      activeTab.value = pendingAdminTab.value || 'console'
-      pendingAdminTab.value = null
-    }
-    if (isAdminPathname()) {
-      window.history.replaceState(null, '', `/#${activeTab.value}?city=${encodeURIComponent(currentCity.value)}`)
-    }
-    showToast('管理员登录成功，后台已解锁', 'ok')
-  } else {
-    showToast('已登录', 'ok')
-  }
-}
-
-async function handleLogout() {
-  try {
-    await api.logout()
-  } catch {}
-  pendingAdminTab.value = null
-  authReason.value = ''
-  stopStatusPolling()
-  await fetchAuth()
-  if (isAdminRoute.value) {
-    activeTab.value = 'intel'
-  }
-  if (isAdminPathname()) {
-    window.history.replaceState(null, '', `/#intel?city=${encodeURIComponent(currentCity.value)}`)
-  }
-  showToast('已退出登录', 'info')
-}
-
-function goHome() {
-  pendingAdminTab.value = null
-  authReason.value = ''
-  activeTab.value = 'intel'
-  if (isAdminPathname()) {
-    window.history.replaceState(null, '', `/#intel?city=${encodeURIComponent(currentCity.value)}`)
-  }
+function onAuthUnlocked() {
+  fetchAuth()
+  showToast('写操作认证状态已更新', 'ok')
 }
 
 function onCityChangedFromSettings(newCity: string) {
@@ -296,7 +171,7 @@ function onDataMutated() {
   refreshCityCounts()
 }
 
-async function refreshCityCounts(): Promise<string | undefined> {
+async function refreshCityCounts() {
   try {
     const res = await api.getPresets()
     if (res.cities && res.cities.length > 0) {
@@ -307,16 +182,13 @@ async function refreshCityCounts(): Promise<string | undefined> {
       }
       cityCounts.value = map
     }
-    return res.default_city
-  } catch {
-    return undefined
-  }
+  } catch {}
 }
 
 let wasRunning = false
 
 async function fetchStatus() {
-  if (document.hidden || !isAdmin.value) return
+  if (document.hidden) return
   try {
     const s = await api.getStatus()
     if (wasRunning && !s.running) {
@@ -332,9 +204,12 @@ async function fetchStatus() {
 
 async function initPresets() {
   try {
-    const defCity = await refreshCityCounts()
-    if (!initParsed.city && defCity && cityList.value.includes(defCity)) {
-      currentCity.value = defCity
+    await refreshCityCounts()
+    if (!initParsed.city) {
+      const cfg = await api.getConfig()
+      if (cfg.sections?.radar?.city) {
+        currentCity.value = cfg.sections.radar.city
+      }
     }
     syncHash()
   } catch (e) {
@@ -342,15 +217,19 @@ async function initPresets() {
   }
 }
 
+let timer: number | null = null
+
 onMounted(() => {
   initPresets()
   fetchAuth()
+  fetchStatus()
   window.addEventListener('hashchange', onHashChange)
   window.addEventListener('radar:auth-required', onAuthRequired)
+  timer = window.setInterval(fetchStatus, 10000)
 })
 
 onUnmounted(() => {
-  stopStatusPolling()
+  if (timer) clearInterval(timer)
   if (toastTimer) clearTimeout(toastTimer)
   window.removeEventListener('hashchange', onHashChange)
   window.removeEventListener('radar:auth-required', onAuthRequired)

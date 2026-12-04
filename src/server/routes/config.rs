@@ -12,10 +12,10 @@ use crate::core::config::{city_presets_list, writable_config_paths, RadarConfig}
 use crate::core::genre::{dump_genres, is_known_genre, parse_disabled, GENRES};
 use crate::core::llm::PROVIDER_PRESETS;
 use crate::core::models::{price_tier_label, PRICE_TIERS};
-use crate::server::auth::{require_admin, require_admin_write};
+use crate::server::auth::require_write;
 use crate::server::config_io::{
-    is_web_locked_key, mask_sections_json, replace_ini_lines, split_changes_with_clear,
-    validate_ini_entry, validate_url_value, ChangesMap, LOCAL_HEADER,
+    mask_sections_json, replace_ini_lines, split_changes_with_clear, validate_url_value,
+    ChangesMap, LOCAL_HEADER,
 };
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
@@ -55,7 +55,6 @@ pub async fn get_presets(State(st): State<AppState>) -> Response {
         .map(|(k, v)| json!({ "id": k, "label": v }))
         .collect();
     Json(json!({
-        "default_city": base_city,
         "cities": cities,
         "providers": providers,
         "genres": genres,
@@ -71,10 +70,7 @@ pub async fn get_price_tiers() -> Response {
     Json(json!({ "tiers": tiers })).into_response()
 }
 
-pub async fn get_genres(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err((code, msg)) = require_admin(&st, &headers) {
-        return api_err(code, msg);
-    }
+pub async fn get_genres(State(st): State<AppState>) -> Response {
     let cfg = st.get_cfg(None);
     let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
     let genres: Vec<Value> = GENRES
@@ -95,7 +91,7 @@ pub async fn update_genres(
     headers: HeaderMap,
     Json(req): Json<GenrePrefsRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_admin_write(&st, &headers) {
+    if let Err((code, msg)) = require_write(&headers) {
         return api_err(code, msg);
     }
     let unknown: Vec<&str> = req
@@ -148,10 +144,7 @@ fn config_payload(cfg: &RadarConfig) -> Value {
     })
 }
 
-pub async fn get_config(State(st): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err((code, msg)) = require_admin(&st, &headers) {
-        return api_err(code, msg);
-    }
+pub async fn get_config(State(st): State<AppState>) -> Response {
     let cfg = st.get_cfg(None);
     let mut payload = config_payload(&cfg);
     if let Some(obj) = payload.as_object_mut() {
@@ -171,7 +164,7 @@ pub async fn reveal_secret(
     headers: HeaderMap,
     Query(q): Query<SecretQuery>,
 ) -> Response {
-    if let Err((code, msg)) = require_admin(&st, &headers) {
+    if let Err((code, msg)) = require_write(&headers) {
         return api_err(code, msg);
     }
     let sec = q.section.as_deref().unwrap_or("llm");
@@ -209,7 +202,7 @@ pub async fn update_config(
     headers: HeaderMap,
     Json(req): Json<UpdateConfigRequest>,
 ) -> Response {
-    if let Err((code, msg)) = require_admin_write(&st, &headers) {
+    if let Err((code, msg)) = require_write(&headers) {
         return api_err(code, msg);
     }
     let (ini_path, local_path) = match writable_config_paths() {
@@ -243,15 +236,6 @@ pub async fn update_config(
 
     for (sec_name, kv) in &changes {
         for (k, v) in kv {
-            if is_web_locked_key(sec_name, k) {
-                return api_err(
-                    StatusCode::BAD_REQUEST,
-                    format!("出于安全考虑，不允许通过 Web 修改 {sec_name}.{k}"),
-                );
-            }
-            if let Err(e) = validate_ini_entry(sec_name, k, v) {
-                return api_err(StatusCode::BAD_REQUEST, e);
-            }
             if let Err(e) = validate_url_value(sec_name, k, v) {
                 return api_err(StatusCode::BAD_REQUEST, e);
             }

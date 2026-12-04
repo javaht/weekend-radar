@@ -111,8 +111,8 @@
               </div>
               <div class="mt-2 flex items-start justify-between gap-2">
                 <a
-                  v-if="safeExternalUrl(item.url)"
-                  :href="safeExternalUrl(item.url)"
+                  v-if="item.url"
+                  :href="item.url"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="text-[14px] font-semibold text-ink hover:underline"
@@ -122,8 +122,8 @@
               <div class="mt-1 flex items-center justify-between gap-2 text-[12px] text-muted">
                 <span class="truncate">{{ item.venue }}</span>
                 <a
-                  v-if="safeExternalUrl(item.map_url)"
-                  :href="safeExternalUrl(item.map_url)"
+                  v-if="item.map_url"
+                  :href="item.map_url"
                   target="_blank"
                   rel="noopener noreferrer"
                   class="flex-shrink-0 text-[11px] text-accent-blue hover:underline"
@@ -181,7 +181,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { CalendarPlus, Copy, MapPin, RefreshCw, Sparkles, X } from 'lucide-vue-next'
-import { api, copyTextSafe, safeExternalUrl, type ComboPlanResponse } from '../api/client'
+import { api, copyTextSafe, type ComboPlanResponse } from '../api/client'
 
 const props = defineProps<{
   open: boolean
