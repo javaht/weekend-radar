@@ -1,32 +1,23 @@
 <template>
-  <div class="mx-auto max-w-[880px] px-4 pb-24 pt-5 sm:px-6">
-    <!-- 面包屑（纯指示，无假交互） -->
-    <nav class="flex items-center gap-1.5 text-[12px] text-muted" aria-label="当前位置">
-      <span>首页</span>
-      <ChevronRight class="text-muted-soft" :size="12" />
-      <span>城市</span>
-      <ChevronRight class="text-muted-soft" :size="12" />
-      <span class="font-medium text-ink">{{ data?.city || city }}</span>
-    </nav>
-
-    <!-- 城市大标题 + 快捷动作 -->
-    <div class="mt-4 flex flex-wrap items-start justify-between gap-4">
-      <div class="flex items-start gap-3">
-        <div class="mt-1 flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full border border-hairline bg-surface-soft">
-          <MapPin class="text-ink" :size="16" />
+  <div class="mx-auto max-w-[880px] px-4 pb-24 pt-4 sm:px-6">
+    <!-- 城市头部 + 快捷动作 -->
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <div class="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full border border-hairline bg-surface-soft">
+          <MapPin class="text-ink" :size="15" />
         </div>
         <div class="min-w-0">
-          <h1 class="text-[26px] font-semibold leading-tight tracking-tight text-ink">
+          <h1 class="text-[22px] font-semibold leading-tight tracking-tight text-ink">
             {{ data?.city || city }}
           </h1>
-          <p class="mt-1 text-[13px] leading-relaxed text-muted">
+          <p class="mt-0.5 truncate text-[12px] text-muted">
             {{ summaryLine }}
           </p>
         </div>
       </div>
 
-      <!-- 订阅、导入与行程动作条 -->
-      <div class="flex flex-wrap items-center gap-2">
+      <!-- 动作条 -->
+      <div class="flex flex-wrap items-center gap-1.5">
         <button
           @click="openAutoCombo"
           :disabled="!data?.has_data"
@@ -42,7 +33,7 @@
           title="粘贴网页链接或小红书/公众号活动文案导入"
         >
           <Plus :size="13" />
-          <span>导入活动</span>
+          <span>导入</span>
         </button>
 
         <button
@@ -56,32 +47,32 @@
       </div>
     </div>
 
-    <!-- 筛选区 -->
-    <div class="mt-5 space-y-2.5">
-      <!-- 品类胶囊（始终可见） -->
-      <div class="flex items-center gap-2 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0">
-        <button
-          v-for="cat in categories"
-          :key="cat.id"
-          @click="selectedCategory = cat.id"
-          class="tactile-button flex-shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-[12px] font-medium transition-colors"
-          :class="selectedCategory === cat.id
-            ? 'bg-ink text-white'
-            : 'border border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
-        >
-          {{ cat.label }}
-        </button>
-      </div>
+    <!-- 时间主切换（下划线 Tab，作为核心一级导航） -->
+    <div v-if="data?.has_data" class="mt-3 flex items-center gap-4 overflow-x-auto border-b border-hairline">
+      <button
+        v-for="sub in subTabs"
+        :key="sub.id"
+        @click="activeSubTab = sub.id"
+        class="-mb-px inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-0.5 py-2 text-[13px] transition-colors"
+        :class="activeSubTab === sub.id
+          ? 'border-ink font-semibold text-ink'
+          : 'border-transparent text-muted hover:text-ink'"
+      >
+        <span>{{ sub.tabLabel || sub.label }}</span>
+        <span class="text-[11px] font-normal text-muted-soft">{{ sub.filteredCount }}</span>
+      </button>
+    </div>
 
-      <!-- 搜索 + 移动端筛选开关 + 清空 + 刷新 -->
+    <!-- 单行紧凑筛选栏 + 可折叠「更多筛选」抽屉 -->
+    <div class="mt-3 space-y-2">
       <div class="flex flex-wrap items-center gap-2">
-        <div class="relative min-w-[180px] flex-1 sm:max-w-[260px]">
-          <Search class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" :size="13" />
+        <div class="relative min-w-[160px] flex-1 sm:max-w-[240px]">
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" :size="13" />
           <input
             v-model="searchKeyword"
             type="text"
-            placeholder="搜索活动名 / 场馆 / 看点..."
-            class="field py-1.5 pl-8 pr-7"
+            placeholder="搜索活动 / 场馆..."
+            class="field py-1.5 pl-8 pr-7 text-[12px]"
           />
           <button
             v-if="searchKeyword"
@@ -93,14 +84,28 @@
           </button>
         </div>
 
-        <button
-          @click="mobileFiltersOpen = !mobileFiltersOpen"
-          class="tactile-button inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-[12px] sm:hidden"
-          :class="activeExtraFilterCount > 0 ? 'border-ink bg-ink text-white' : 'border-hairline bg-white text-muted'"
+        <select
+          v-model="selectedCategory"
+          aria-label="品类"
+          class="field w-auto py-1.5 pr-7 text-[12px]"
         >
-          <SlidersHorizontal :size="12" />
-          <span>筛选{{ activeExtraFilterCount > 0 ? ` (${activeExtraFilterCount})` : '' }}</span>
-        </button>
+          <option value="ALL">全部品类</option>
+          <option v-for="cat in categories.slice(1)" :key="cat.id" :value="cat.id">
+            {{ cat.label }}
+          </option>
+        </select>
+
+        <select
+          v-if="districtOptions.length"
+          v-model="districtSelectValue"
+          aria-label="区域"
+          class="field w-auto py-1.5 pr-7 text-[12px]"
+        >
+          <option value="">全城区域</option>
+          <option v-for="d in districtOptions" :key="d.name" :value="d.name">
+            {{ d.name }} ({{ d.count }})
+          </option>
+        </select>
 
         <select
           v-model="sortMode"
@@ -113,105 +118,92 @@
         </select>
 
         <button
-          v-if="hasAnyFilter"
-          @click="resetAllFilters"
-          class="tactile-button rounded-full border border-hairline bg-surface-soft px-2.5 py-1.5 text-[11px] text-muted hover:text-ink"
+          @click="moreFiltersOpen = !moreFiltersOpen"
+          class="tactile-button inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-[12px] transition-colors"
+          :class="moreFiltersOpen || activeMoreFilterCount > 0
+            ? 'border-ink bg-ink font-medium text-white'
+            : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
         >
-          清除筛选
+          <SlidersHorizontal :size="12" />
+          <span>筛选{{ activeMoreFilterCount > 0 ? ` (${activeMoreFilterCount})` : '' }}</span>
         </button>
 
         <button
           @click="loadData"
           :disabled="loading"
           title="刷新情报"
-          class="tactile-button ml-auto inline-flex flex-shrink-0 items-center justify-center rounded-full border border-hairline bg-white p-2 text-muted transition-colors hover:border-ink/25 hover:text-ink disabled:opacity-50"
+          class="tactile-button ml-auto inline-flex flex-shrink-0 items-center justify-center rounded-full border border-hairline bg-white p-1.5 text-muted transition-colors hover:border-ink/25 hover:text-ink disabled:opacity-50"
         >
           <RefreshCw :class="{ 'animate-spin': loading }" :size="14" />
         </button>
       </div>
 
-      <!-- 次要筛选：桌面端常显，移动端折叠至「筛选」抽屉 -->
-      <div :class="mobileFiltersOpen ? 'block space-y-2.5 pt-1' : 'hidden sm:block sm:space-y-2.5'">
-        <!-- 行政区筛选 -->
-        <div v-if="districtOptions.length" class="flex flex-wrap items-center gap-1.5">
-          <span class="text-[11px] text-muted-soft">区域</span>
+      <!-- 折叠抽屉：票价 + 条件开关 -->
+      <div
+        v-if="moreFiltersOpen"
+        class="space-y-2 rounded-xl border border-hairline bg-surface-soft/70 px-3.5 py-2.5"
+      >
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="mr-1 text-[11px] text-muted-soft">票价</span>
           <button
-            @click="selectedDistrict = null"
-            class="tactile-button rounded-full border px-2.5 py-1 text-[12px] transition-colors"
-            :class="!selectedDistrict
+            @click="selectedPriceTier = null"
+            class="tactile-button rounded-full border px-2.5 py-0.5 text-[12px] transition-colors"
+            :class="!selectedPriceTier
               ? 'border-ink bg-ink font-medium text-white'
               : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
           >
-            全城
+            全部
           </button>
           <button
-            v-for="d in districtOptions"
-            :key="d.name"
-            @click="selectedDistrict = selectedDistrict === d.name ? null : d.name"
-            class="tactile-button rounded-full border px-2.5 py-1 text-[12px] transition-colors"
-            :class="selectedDistrict === d.name
+            v-for="t in priceTiers"
+            :key="t.id"
+            @click="selectedPriceTier = selectedPriceTier === t.id ? null : t.id"
+            class="tactile-button rounded-full border px-2.5 py-0.5 text-[12px] transition-colors"
+            :class="selectedPriceTier === t.id
               ? 'border-ink bg-ink font-medium text-white'
               : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
           >
-            {{ d.name }}
-            <span class="ml-0.5 text-[10px] opacity-65">{{ d.count }}</span>
+            {{ t.label }}
           </button>
         </div>
 
-        <!-- 票价 + 偏好开关 -->
-        <div class="flex flex-wrap items-center gap-2">
-          <div class="flex flex-wrap items-center gap-1.5">
-            <span class="text-[11px] text-muted-soft">票价</span>
-            <button
-              v-for="t in priceTiers"
-              :key="t.id"
-              @click="selectedPriceTier = selectedPriceTier === t.id ? null : t.id"
-              class="tactile-button rounded-full border px-2.5 py-1 text-[12px] transition-colors"
-              :class="selectedPriceTier === t.id
-                ? 'border-ink bg-ink font-medium text-white'
-                : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
-            >
-              {{ t.label }}
-            </button>
-          </div>
-
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="mr-1 text-[11px] text-muted-soft">条件</span>
           <button
             @click="onlyEndingSoon = !onlyEndingSoon"
-            class="tactile-button inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] transition-colors"
+            class="tactile-button inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] transition-colors"
             :class="onlyEndingSoon
               ? 'border-accent/40 bg-accent-soft font-medium text-accent'
               : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
           >
-            <span class="h-1.5 w-1.5 rounded-full" :class="onlyEndingSoon ? 'bg-accent' : 'bg-hairline'"></span>
             即将结束
           </button>
 
           <button
             @click="onlyGoods = !onlyGoods"
-            class="tactile-button inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] transition-colors"
+            class="tactile-button inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] transition-colors"
             :class="onlyGoods
               ? 'border-accent-amber/40 bg-accent-amber/10 font-medium text-accent-amber'
               : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
           >
-            <span class="h-1.5 w-1.5 rounded-full" :class="onlyGoods ? 'bg-accent-amber' : 'bg-hairline'"></span>
             有周边物料
           </button>
 
           <button
             @click="indoorFirst = !indoorFirst"
-            class="tactile-button inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] transition-colors"
+            class="tactile-button inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] transition-colors"
             :class="indoorFirst
               ? 'border-accent-blue/40 bg-accent-blue/10 font-medium text-accent-blue'
               : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
-            title="雨天时优先把室内场馆/沙龙排到前面"
+            title="优先把室内场馆/沙龙排到前面"
           >
-            <CloudRain :size="12" />
+            <CloudRain :size="11" />
             <span>室内优先</span>
           </button>
 
           <button
             @click="onlyWanted = !onlyWanted"
-            class="tactile-button inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] transition-colors"
+            class="tactile-button inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] transition-colors"
             :class="onlyWanted
               ? 'border-accent-amber/40 bg-accent-amber/10 font-medium text-accent-amber'
               : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
@@ -223,51 +215,95 @@
           <button
             v-if="hiddenCountInCity > 0"
             @click="restoreHidden"
-            class="text-[11px] text-muted-soft underline-offset-2 hover:text-ink hover:underline"
+            class="ml-auto text-[11px] text-muted-soft underline-offset-2 hover:text-ink hover:underline"
           >
             恢复已隐藏 ({{ hiddenCountInCity }})
           </button>
         </div>
       </div>
-    </div>
 
-    <!-- 雨天提示条 -->
-    <div
-      v-if="firstWeekendRainTip"
-      class="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent-blue/25 bg-accent-blue/5 px-3.5 py-2.5 text-[12px] text-ink"
-    >
-      <div class="flex items-center gap-2">
-        <CloudRain class="text-accent-blue" :size="14" />
-        <span>本周末预报有雨（{{ data?.weekends?.[0]?.weather?.summary }}），{{ firstWeekendRainTip }}</span>
-      </div>
-      <button
-        v-if="!indoorFirst"
-        @click="indoorFirst = true"
-        class="text-[11px] font-medium text-accent-blue hover:underline"
-      >
-        开启室内优先排序
-      </button>
-    </div>
-
-    <!-- 子视图切换（显示过滤后的真实条数） -->
-    <div v-if="data?.has_data" class="mt-5 flex items-center gap-1 overflow-x-auto border-b border-hairline pb-2">
-      <button
-        v-for="sub in subTabs"
-        :key="sub.id"
-        @click="activeSubTab = sub.id"
-        class="tactile-button inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[12px] transition-colors"
-        :class="activeSubTab === sub.id
-          ? 'bg-ink font-semibold text-white'
-          : 'text-muted hover:text-ink'"
-      >
-        <span>{{ sub.tabLabel || sub.label }}</span>
-        <span
-          class="rounded-full px-1.5 text-[10px] font-medium leading-4"
-          :class="activeSubTab === sub.id ? 'bg-white/20 text-white' : 'bg-surface-subtle text-muted'"
+      <!-- 已启用筛选摘要条（仅当有筛选条件时展示） -->
+      <div v-if="hasAnyFilter" class="flex flex-wrap items-center gap-1.5 text-[11px]">
+        <span class="text-muted-soft">已筛选：</span>
+        <button
+          v-if="searchKeyword.trim()"
+          @click="searchKeyword = ''"
+          class="inline-flex items-center gap-1 rounded-full bg-surface-subtle px-2 py-0.5 text-ink hover:bg-hairline"
         >
-          {{ sub.filteredCount }}
-        </span>
-      </button>
+          <span>关键词：{{ searchKeyword.trim() }}</span>
+          <X :size="10" />
+        </button>
+        <button
+          v-if="selectedCategory !== 'ALL'"
+          @click="selectedCategory = 'ALL'"
+          class="inline-flex items-center gap-1 rounded-full bg-surface-subtle px-2 py-0.5 text-ink hover:bg-hairline"
+        >
+          <span>{{ labelOf(selectedCategory) }}</span>
+          <X :size="10" />
+        </button>
+        <button
+          v-if="selectedDistrict"
+          @click="selectedDistrict = null"
+          class="inline-flex items-center gap-1 rounded-full bg-surface-subtle px-2 py-0.5 text-ink hover:bg-hairline"
+        >
+          <span>{{ selectedDistrict }}</span>
+          <X :size="10" />
+        </button>
+        <button
+          v-if="selectedPriceTier"
+          @click="selectedPriceTier = null"
+          class="inline-flex items-center gap-1 rounded-full bg-surface-subtle px-2 py-0.5 text-ink hover:bg-hairline"
+        >
+          <span>{{ priceTierLabelOf(selectedPriceTier) }}</span>
+          <X :size="10" />
+        </button>
+        <button
+          v-if="onlyEndingSoon"
+          @click="onlyEndingSoon = false"
+          class="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2 py-0.5 text-accent"
+        >
+          <span>即将结束</span>
+          <X :size="10" />
+        </button>
+        <button
+          v-if="onlyGoods"
+          @click="onlyGoods = false"
+          class="inline-flex items-center gap-1 rounded-full bg-accent-amber/10 px-2 py-0.5 text-accent-amber"
+        >
+          <span>有周边物料</span>
+          <X :size="10" />
+        </button>
+        <button
+          v-if="indoorFirst"
+          @click="indoorFirst = false"
+          class="inline-flex items-center gap-1 rounded-full bg-accent-blue/10 px-2 py-0.5 text-accent-blue"
+        >
+          <span>室内优先</span>
+          <X :size="10" />
+        </button>
+        <button
+          v-if="onlyWanted"
+          @click="onlyWanted = false"
+          class="inline-flex items-center gap-1 rounded-full bg-accent-amber/10 px-2 py-0.5 text-accent-amber"
+        >
+          <span>仅看想去</span>
+          <X :size="10" />
+        </button>
+        <button
+          v-if="sortMode !== 'default'"
+          @click="sortMode = 'default'"
+          class="inline-flex items-center gap-1 rounded-full bg-surface-subtle px-2 py-0.5 text-ink hover:bg-hairline"
+        >
+          <span>{{ sortMode === 'price_asc' ? '价格最低优先' : '即将结束优先' }}</span>
+          <X :size="10" />
+        </button>
+        <button
+          @click="resetAllFilters"
+          class="ml-1 text-muted-soft underline-offset-2 hover:text-ink hover:underline"
+        >
+          清除全部
+        </button>
+      </div>
     </div>
 
     <!-- 加载中 -->
@@ -337,28 +373,37 @@
 
     <!-- 日期分组列表 -->
     <div v-else class="mt-2">
-      <section v-for="group in displayGroups" :key="group.key" class="pt-6">
-        <!-- 分组头 -->
-        <div class="mb-1 flex flex-wrap items-baseline gap-2">
+      <section v-for="group in displayGroups" :key="group.key" class="pt-4">
+        <!-- 分组头（天气 + 室内优先快捷开关合并至此，避免重复横幅） -->
+        <div class="mb-1 flex flex-wrap items-center gap-2">
           <h2 class="text-[15px] font-semibold tracking-tight text-ink">{{ group.title }}</h2>
-          <span v-if="group.subtitle" class="text-[13px] text-muted">{{ group.subtitle }}</span>
+          <span v-if="group.subtitle" class="text-[12px] text-muted">{{ group.subtitle }}</span>
           <span
             v-if="group.weather"
             class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px]"
             :class="group.weather.rainy ? 'border-accent-blue/30 bg-accent-blue/10 text-accent-blue' : 'border-hairline bg-surface-soft text-muted'"
+            :title="group.weather.tip || ''"
           >
             {{ group.weather.summary }}
           </span>
+          <button
+            v-if="group.weather?.rainy"
+            @click="indoorFirst = !indoorFirst"
+            class="text-[11px] font-medium text-accent-blue hover:underline"
+            :title="group.weather.tip || '优先将室内场馆排在前面'"
+          >
+            {{ indoorFirst ? '✓ 室内优先中' : '优先看室内' }}
+          </button>
           <span class="ml-auto text-[11px] text-muted-soft">{{ group.items.length }} 场</span>
         </div>
 
         <!-- 行列表 -->
         <ul class="divide-y divide-hairline">
-          <li v-for="ev in group.items" :key="eventKey(ev)" class="py-5">
-            <div class="flex gap-4">
+          <li v-for="ev in group.items" :key="eventKey(ev)" class="py-3.5">
+            <div class="flex gap-3.5">
               <!-- 缩略图 -->
               <div
-                class="relative flex h-[88px] w-[88px] flex-shrink-0 items-center justify-center overflow-hidden rounded-xl sm:h-[110px] sm:w-[110px]"
+                class="relative flex h-[72px] w-[72px] flex-shrink-0 items-center justify-center overflow-hidden rounded-xl sm:h-[84px] sm:w-[84px]"
                 :class="thumbClass(ev.genre || 'other')"
               >
                 <img
@@ -370,77 +415,87 @@
                   @error="markCoverBroken(ev)"
                   class="h-full w-full object-cover"
                 />
-                <span v-else class="text-[18px] font-semibold tracking-tight opacity-60">
+                <span v-else class="text-[16px] font-semibold tracking-tight opacity-55">
                   {{ categoryInitial(ev.genre || 'other') }}
                 </span>
               </div>
 
               <!-- 右侧内容 -->
               <div class="min-w-0 flex-1">
-                <!-- 标签 chips -->
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="rounded-md border border-hairline bg-surface-soft px-1.5 py-0.5 text-[10px] font-medium text-muted">
-                    {{ getCategoryName(ev.genre || 'other') }}
+                <!-- 第一行：轻量纯文字分类/区域/室内外 + 少量高价值状态标签 -->
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span class="text-muted">
+                    {{ cardMetaLine(ev) }}
                   </span>
-                  <span v-if="ev.district" class="rounded-md border border-hairline bg-white px-1.5 py-0.5 text-[10px] font-medium text-ink">
-                    {{ ev.district }}
-                  </span>
-                  <span v-if="ev.indoor === true" class="rounded-md border border-hairline bg-surface-soft px-1.5 py-0.5 text-[10px] text-muted">
-                    室内
-                  </span>
-                  <span v-else-if="ev.indoor === false" class="rounded-md border border-accent-amber/30 bg-accent-amber/10 px-1.5 py-0.5 text-[10px] text-accent-amber">
-                    户外
-                  </span>
-                  <span v-if="ev.price_tier === 'free'" class="rounded-md border border-accent-green/30 bg-accent-green/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-green">
-                    免费
-                  </span>
-                  <span v-if="hasTag(ev, 'ending_soon')" class="rounded-md border border-accent/30 bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                  <span v-if="hasTag(ev, 'ending_soon')" class="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
                     即将结束
                   </span>
-                  <span v-if="hasTag(ev, 'new')" class="rounded-md border border-accent-blue/30 bg-accent-blue/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-blue">
+                  <span v-if="hasTag(ev, 'new')" class="rounded bg-accent-blue/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-blue">
                     新发现
                   </span>
-                  <span v-if="ev.this_weekend && !group.isWeekendBucket" class="rounded-md border border-hairline bg-surface-soft px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                  <span v-if="ev.this_weekend && !group.isWeekendBucket" class="rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-muted">
                     本周末可去
                   </span>
-                  <span v-if="ev.has_goods === true" class="rounded-md border border-accent-amber/30 bg-accent-amber/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-amber">
+                  <span v-if="ev.has_goods === true" class="rounded bg-accent-amber/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-amber">
                     周边
                   </span>
-                  <span v-if="ev.source" class="text-[10px] lowercase text-muted-soft">
-                    {{ ev.source }}
+                  <span v-if="getUserState(ev) === 'done'" class="rounded bg-accent-green/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-green">
+                    已去
                   </span>
                 </div>
 
-                <!-- 标题 -->
-                <a
-                  v-if="ev.url"
-                  :href="ev.url"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="mt-1.5 block text-[17px] font-semibold leading-snug tracking-tight text-ink hover:underline"
-                >
-                  {{ ev.name }}
-                </a>
-                <h3 v-else class="mt-1.5 text-[17px] font-semibold leading-snug tracking-tight text-ink">
-                  {{ ev.name }}
-                </h3>
+                <!-- 第二行：标题 + 右侧醒目价格 -->
+                <div class="mt-1 flex items-baseline justify-between gap-3">
+                  <a
+                    v-if="ev.url"
+                    :href="ev.url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="min-w-0 flex-1 text-[15px] font-semibold leading-snug tracking-tight text-ink hover:underline sm:text-[16px]"
+                  >
+                    {{ ev.name }}
+                  </a>
+                  <h3 v-else class="min-w-0 flex-1 text-[15px] font-semibold leading-snug tracking-tight text-ink sm:text-[16px]">
+                    {{ ev.name }}
+                  </h3>
+                  <span class="flex-shrink-0 text-[13px] font-semibold" :class="priceClass(ev)">
+                    {{ priceLabel(ev) }}
+                  </span>
+                </div>
 
-                <!-- 一句话描述 -->
-                <p class="mt-1 truncate text-[13px] leading-relaxed text-muted">
-                  {{ ev.note || ev.venue || '暂无更多说明' }}
+                <!-- 第三行：仅当看点与场馆不重复时展示 -->
+                <p v-if="hasDistinctNote(ev)" class="mt-0.5 truncate text-[12px] leading-relaxed text-muted">
+                  {{ ev.note }}
                 </p>
 
-                <!-- 元信息：时间 + 个人标记/分享/行程 -->
-                <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[13px] text-muted">
-                  <div class="flex items-center gap-1.5">
-                    <Clock class="flex-shrink-0 text-muted-soft" :size="13" />
-                    <span>{{ dateRange(ev) }}</span>
+                <!-- 第四行：时间/地点 + 2 个高频按钮 + 更多菜单 -->
+                <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
+                  <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+                    <span class="inline-flex items-center gap-1 whitespace-nowrap">
+                      <Clock class="flex-shrink-0 text-muted-soft" :size="12" />
+                      <span>{{ dateRange(ev) }}</span>
+                    </span>
+                    <span class="inline-flex min-w-0 max-w-full items-center gap-1">
+                      <MapPin class="flex-shrink-0 text-muted-soft" :size="12" />
+                      <span class="truncate">{{ ev.venue || '未指定场馆 / 线上' }}</span>
+                      <a
+                        v-if="ev.map_url"
+                        :href="ev.map_url"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="inline-flex flex-shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[11px] text-accent-blue hover:bg-accent-blue/10"
+                        title="在高德地图中查看位置"
+                      >
+                        <Navigation :size="10" />
+                        <span>地图</span>
+                      </a>
+                    </span>
                   </div>
 
-                  <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <div class="relative flex flex-shrink-0 items-center gap-1.5 text-[11px]">
                     <button
                       @click="toggleUserState(ev, 'want')"
-                      class="inline-flex items-center gap-0.5 rounded-lg border px-2 py-0.5 transition-colors"
+                      class="inline-flex items-center gap-0.5 rounded-lg border px-2 py-1 transition-colors"
                       :class="getUserState(ev) === 'want'
                         ? 'border-accent-amber/40 bg-accent-amber/10 font-medium text-accent-amber'
                         : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
@@ -449,46 +504,11 @@
                       <Star :size="11" />
                       <span>{{ getUserState(ev) === 'want' ? '已想去' : '想去' }}</span>
                     </button>
-                    <button
-                      @click="toggleUserState(ev, 'done')"
-                      class="inline-flex items-center gap-0.5 rounded-lg border px-2 py-0.5 transition-colors"
-                      :class="getUserState(ev) === 'done'
-                        ? 'border-accent-green/40 bg-accent-green/10 font-medium text-accent-green'
-                        : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
-                      title="标记为已参加"
-                    >
-                      <Check :size="11" />
-                      <span>已去</span>
-                    </button>
-                    <button
-                      @click="toggleUserState(ev, 'hidden')"
-                      class="inline-flex items-center rounded-lg border border-hairline bg-white px-1.5 py-0.5 text-muted-soft transition-colors hover:border-accent/30 hover:text-accent"
-                      title="隐藏此活动"
-                    >
-                      <EyeOff :size="11" />
-                    </button>
-                    <button
-                      @click="shareSingleEvent(ev)"
-                      class="inline-flex items-center gap-0.5 rounded-lg border border-hairline bg-white px-2 py-0.5 text-muted transition-colors hover:border-ink/25 hover:text-ink"
-                      title="复制单场分享文案"
-                    >
-                      <Share2 :size="11" />
-                      <span>分享</span>
-                    </button>
-                    <a
-                      v-if="ev.id"
-                      :href="api.eventCalendarUrl(ev.id)"
-                      :download="`event-${ev.id}.ics`"
-                      class="inline-flex items-center gap-1 rounded-lg border border-hairline bg-white px-2 py-0.5 text-muted transition-colors hover:border-ink/25 hover:text-ink"
-                      title="下载该活动的 .ics 日历文件"
-                    >
-                      <CalendarPlus :size="11" />
-                      <span>加日历</span>
-                    </a>
+
                     <button
                       v-if="ev.id"
                       @click="toggleSelect(ev.id)"
-                      class="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 transition-colors"
+                      class="inline-flex items-center gap-0.5 rounded-lg border px-2 py-1 transition-colors"
                       :class="isSelected(ev.id)
                         ? 'border-ink bg-ink font-medium text-white'
                         : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
@@ -497,27 +517,61 @@
                       <Plus v-else :size="11" />
                       <span>{{ isSelected(ev.id) ? '已入行程' : '加入行程' }}</span>
                     </button>
-                  </div>
-                </div>
 
-                <!-- 元信息：地点 + 高德地图 + 价格 -->
-                <div class="mt-1.5 flex items-center gap-1.5 text-[13px]">
-                  <MapPin class="flex-shrink-0 text-muted-soft" :size="13" />
-                  <span class="truncate text-muted">{{ ev.venue || '未指定场馆 / 线上' }}</span>
-                  <a
-                    v-if="ev.map_url"
-                    :href="ev.map_url"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="inline-flex flex-shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-accent-blue hover:bg-accent-blue/10"
-                    title="在高德地图中查看位置"
-                  >
-                    <Navigation :size="10" />
-                    <span>地图</span>
-                  </a>
-                  <span class="ml-auto flex-shrink-0 pl-3 text-[13px] font-semibold" :class="priceClass(ev)">
-                    {{ priceLabel(ev) }}
-                  </span>
+                    <button
+                      @click.stop="toggleCardMenu(eventKey(ev))"
+                      class="inline-flex items-center justify-center rounded-lg border border-hairline bg-white px-1.5 py-1 text-muted transition-colors hover:border-ink/25 hover:text-ink"
+                      aria-label="更多操作"
+                      title="更多操作"
+                    >
+                      <MoreHorizontal :size="13" />
+                    </button>
+
+                    <!-- 更多操作气泡菜单 -->
+                    <div
+                      v-if="openMenuKey === eventKey(ev)"
+                      @click.stop
+                      class="absolute bottom-full right-0 z-30 mb-1.5 w-36 rounded-xl border border-hairline bg-white p-1 text-[12px] text-ink shadow-lg"
+                    >
+                      <button
+                        @click="toggleUserState(ev, 'done'); openMenuKey = null"
+                        class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-surface-soft"
+                      >
+                        <Check :size="12" class="text-muted" />
+                        <span>{{ getUserState(ev) === 'done' ? '取消已去' : '标记为已去' }}</span>
+                      </button>
+                      <button
+                        @click="shareSingleEvent(ev); openMenuKey = null"
+                        class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-surface-soft"
+                      >
+                        <Share2 :size="12" class="text-muted" />
+                        <span>复制分享文案</span>
+                      </button>
+                      <a
+                        v-if="ev.id"
+                        :href="api.eventCalendarUrl(ev.id)"
+                        :download="`event-${ev.id}.ics`"
+                        @click="openMenuKey = null"
+                        class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-surface-soft"
+                      >
+                        <CalendarPlus :size="12" class="text-muted" />
+                        <span>下载日历 (.ics)</span>
+                      </a>
+                      <button
+                        @click="toggleUserState(ev, 'hidden'); openMenuKey = null"
+                        class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-accent hover:bg-accent-soft/60"
+                      >
+                        <EyeOff :size="12" />
+                        <span>隐藏此活动</span>
+                      </button>
+                      <div
+                        v-if="ev.source"
+                        class="mt-1 border-t border-hairline px-2.5 py-1 text-[10px] text-muted-soft"
+                      >
+                        来源：{{ ev.source }}
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -600,11 +654,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onActivated, watch } from 'vue'
+import { ref, computed, onMounted, onActivated, onBeforeUnmount, watch } from 'vue'
 import {
-  CalendarPlus, Check, ChevronRight, Clock, CloudRain, EyeOff, MapPin,
-  Navigation, Plus, RefreshCw, Rss, Search, Share2, SlidersHorizontal,
-  Sparkles, Star, X,
+  CalendarPlus, Check, Clock, CloudRain, EyeOff, MapPin,
+  MoreHorizontal, Navigation, Plus, RefreshCw, Rss, Search, Share2,
+  SlidersHorizontal, Sparkles, Star, X,
 } from 'lucide-vue-next'
 import ComboModal from '../components/ComboModal.vue'
 import SubscribeModal from '../components/SubscribeModal.vue'
@@ -643,7 +697,15 @@ const onlyWanted = ref(false)
 const sortMode = ref<'default' | 'price_asc' | 'ending_soon'>('default')
 const searchKeyword = ref('')
 const activeSubTab = ref('all')
-const mobileFiltersOpen = ref(false)
+const moreFiltersOpen = ref(false)
+const openMenuKey = ref<string | null>(null)
+
+const districtSelectValue = computed({
+  get: () => selectedDistrict.value || '',
+  set: (v: string) => {
+    selectedDistrict.value = v || null
+  },
+})
 
 const brokenCovers = ref<Record<string, boolean>>({})
 const subOpen = ref(false)
@@ -729,9 +791,8 @@ const categories = computed(() => {
 
 const districtOptions = computed(() => data.value?.districts || [])
 
-const activeExtraFilterCount = computed(() => {
+const activeMoreFilterCount = computed(() => {
   let n = 0
-  if (selectedDistrict.value) n++
   if (selectedPriceTier.value) n++
   if (onlyEndingSoon.value) n++
   if (onlyGoods.value) n++
@@ -742,7 +803,8 @@ const activeExtraFilterCount = computed(() => {
 
 const hasAnyFilter = computed(() =>
   selectedCategory.value !== 'ALL'
-  || activeExtraFilterCount.value > 0
+  || Boolean(selectedDistrict.value)
+  || activeMoreFilterCount.value > 0
   || Boolean(searchKeyword.value.trim())
   || sortMode.value !== 'default'
 )
@@ -759,11 +821,39 @@ function resetAllFilters() {
   searchKeyword.value = ''
 }
 
-const firstWeekendRainTip = computed(() => {
-  const w = data.value?.weekends?.[0]?.weather
-  if (!w || !w.rainy) return ''
-  return w.tip || '建议优先选择室内展馆或沙龙'
-})
+function priceTierLabelOf(id: string) {
+  return priceTiers.value.find(t => t.id === id)?.label || id
+}
+
+function toggleCardMenu(key: string) {
+  openMenuKey.value = openMenuKey.value === key ? null : key
+}
+
+function closeCardMenu() {
+  openMenuKey.value = null
+}
+
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    openMenuKey.value = null
+  }
+}
+
+function hasDistinctNote(ev: EventItem) {
+  const note = (ev.note || '').trim()
+  if (!note) return false
+  const venue = (ev.venue || '').trim()
+  return note !== venue
+}
+
+function cardMetaLine(ev: EventItem) {
+  const parts = [
+    getCategoryName(ev.genre || 'other'),
+    ev.district || '',
+    ev.indoor === true ? '室内' : ev.indoor === false ? '户外' : '',
+  ].filter(Boolean)
+  return parts.join(' · ')
+}
 
 function eventKey(ev: EventItem) {
   return `${ev.id || ''}-${ev.name}-${ev.start_date}`
@@ -972,12 +1062,19 @@ function loadCatalogOnce() {
 }
 
 onMounted(() => {
+  window.addEventListener('click', closeCardMenu)
+  window.addEventListener('keydown', onGlobalKeydown)
   loadCatalogOnce()
   if (!dataLoaded) {
     dataLoaded = true
     lastSeenVersion = props.dataVersion || 0
     loadData()
   }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('click', closeCardMenu)
+  window.removeEventListener('keydown', onGlobalKeydown)
 })
 
 onActivated(() => {

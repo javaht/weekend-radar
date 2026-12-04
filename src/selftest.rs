@@ -848,7 +848,10 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     check(
         "伪区名(园区/保税区)不被误抓",
         extract_district("深圳", "坂田生态科技园区", "", "", "") == "龙岗区"
-            && extract_district("深圳", "某产业园区A栋", "", "", "").is_empty(),
+            && extract_district("深圳", "某产业园区A栋", "", "", "").is_empty()
+            && extract_district("北京", "", "", "", "朝阳") == "朝阳区"
+            && extract_district("北京", "", "", "", "海淀") == "海淀区"
+            && extract_district("北京", "", "", "", "丰台") == "丰台区",
         "",
     );
     check(
@@ -885,6 +888,24 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
         w_sum
             .as_ref()
             .is_some_and(|w| w.rainy && w.summary.contains("☀️") && w.summary.contains("🌧️")),
+        "",
+    );
+    let snow_meteo = json!({
+        "daily": {
+            "time": ["2026-12-05", "2026-12-06"],
+            "weather_code": [71, 73],
+            "temperature_2m_max": [6.0, 5.0],
+            "temperature_2m_min": [3.0, 0.0],
+            "precipitation_probability_max": [70, 80],
+        }
+    });
+    let snow_days = parse_open_meteo_daily(&snow_meteo);
+    let snow_sum = summarize_weekend_weather(&["2026-12-05".into(), "2026-12-06".into()], &snow_days);
+    check(
+        "降雪天气提示使用雨雪文案而非降雨",
+        snow_sum
+            .as_ref()
+            .is_some_and(|w| w.rainy && w.tip.contains("雨雪") && !w.tip.contains("降雨")),
         "",
     );
     let w_cache_file = PathBuf::from(format!("{}.wcache.json", tmp_base.display()));

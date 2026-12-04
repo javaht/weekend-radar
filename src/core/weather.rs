@@ -333,14 +333,20 @@ pub fn summarize_weekend_weather(
     }
 
     let rainy = picked.iter().any(|d| d.is_rainy);
+    let snowy = picked
+        .iter()
+        .any(|d| d.label.contains('雪') || d.label.contains("冰雹"));
+    let tip = if snowy {
+        "有雨雪预报，建议优先选择室内展馆或沙龙".to_string()
+    } else if rainy {
+        "有降雨预报，建议优先选择室内展馆或沙龙".to_string()
+    } else {
+        String::new()
+    };
     Some(WeekendWeather {
         days: picked,
         summary: parts.join(" · "),
         rainy,
-        tip: if rainy {
-            "有降雨预报，建议优先选择室内展馆或沙龙".to_string()
-        } else {
-            String::new()
-        },
+        tip,
     })
 }

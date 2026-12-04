@@ -1063,13 +1063,11 @@ impl Store {
                         } else {
                             city.unwrap_or(&self.default_city)
                         };
-                        let eff_dist = if !r.district.trim().is_empty() {
-                            r.district.trim().to_string()
-                        } else {
-                            extract_district(eff_city, &r.venue, &r.note, &r.name, "")
-                        };
+                        let eff_dist = extract_district(eff_city, &r.venue, &r.note, &r.name, &r.district);
                         if let Some(df) = district_filter.filter(|s| !s.is_empty()) {
-                            if eff_dist != df {
+                            let norm_df = extract_district(eff_city, "", "", "", df);
+                            let target = if norm_df.is_empty() { df } else { norm_df.as_str() };
+                            if eff_dist != target {
                                 continue;
                             }
                         }
@@ -1113,11 +1111,7 @@ impl Store {
                     } else {
                         city.unwrap_or(&self.default_city)
                     };
-                    let eff_dist = if !r.district.trim().is_empty() {
-                        r.district.trim().to_string()
-                    } else {
-                        extract_district(eff_city, &r.venue, &r.note, &r.name, "")
-                    };
+                    let eff_dist = extract_district(eff_city, &r.venue, &r.note, &r.name, &r.district);
                     let tier = price_tier(&r.price_text, r.is_free);
                     let mut val = r.to_json_value();
                     val["price_tier"] = Value::String(tier.to_string());

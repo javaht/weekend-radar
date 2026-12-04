@@ -59,11 +59,7 @@ fn serialize_event(ev: &Event, today: NaiveDate, city: &str, extra: Option<(&str
     let genre = genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category);
     let tier = price_tier(&ev.price_text, ev.is_free);
     let eff_city = if ev.extra.city.is_empty() { city } else { ev.extra.city.as_str() };
-    let dist = if !ev.district.trim().is_empty() {
-        ev.district.trim().to_string()
-    } else {
-        extract_district(eff_city, &ev.venue, &ev.note, &ev.name, "")
-    };
+    let dist = extract_district(eff_city, &ev.venue, &ev.note, &ev.name, &ev.district);
     let sd = parse_date(&ev.start_date, Some(today.year()));
     let ed = parse_date(&ev.end_date, Some(today.year())).or(sd);
     let this_wknd = sd
@@ -173,11 +169,7 @@ pub async fn get_grouped_events(State(st): State<AppState>, Query(q): Query<City
 
     let mut dist_counts: HashMap<String, usize> = HashMap::new();
     for e in &events {
-        let dist = if !e.district.trim().is_empty() {
-            e.district.trim().to_string()
-        } else {
-            extract_district(&city_name, &e.venue, &e.note, &e.name, "")
-        };
+        let dist = extract_district(&city_name, &e.venue, &e.note, &e.name, &e.district);
         if !dist.is_empty() {
             *dist_counts.entry(dist).or_insert(0) += 1;
         }

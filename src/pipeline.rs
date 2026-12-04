@@ -285,15 +285,13 @@ pub fn merge_events(events: Vec<Event>, log: &LogFn) -> Vec<Event> {
 }
 
 pub fn fill_district(ev: &mut Event, target_city: Option<&str>) {
-    if ev.district.is_empty() {
-        ev.district = extract_district(
-            target_city.unwrap_or("北京"),
-            &ev.venue,
-            &ev.note,
-            &ev.name,
-            "",
-        );
-    }
+    ev.district = extract_district(
+        target_city.unwrap_or("北京"),
+        &ev.venue,
+        &ev.note,
+        &ev.name,
+        &ev.district,
+    );
 }
 
 pub fn filter_events(
