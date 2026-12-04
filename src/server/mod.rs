@@ -5,7 +5,8 @@ pub mod routes;
 pub mod scheduler;
 pub mod state;
 
-use axum::http::{HeaderValue, Method};
+use axum::http::{HeaderMap, HeaderValue, Method};
+use axum::response::Html;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::json;
@@ -14,7 +15,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::core::config::abspath;
 use crate::pipeline::{EXIT_FAIL, EXIT_OK};
-use crate::server::auth::allowed_origins;
+use crate::server::auth::{allowed_origins, auth_status};
 use crate::server::routes::{config, events, feeds, llm, push, radar};
 use crate::server::scheduler::spawn_scheduler;
 use crate::server::state::AppState;
@@ -32,6 +33,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let api = Router::new()
         .route("/api/health", get(|| async { Json(json!({ "status": "ok", "app": "weekend-radar" })) }))
+        .route("/api/auth/status", get(|headers: HeaderMap| async move { Json(auth_status(&headers)) }))
         // config & presets
         .route("/api/presets", get(config::get_presets))
         .route("/api/price-tiers", get(config::get_price_tiers))
@@ -44,6 +46,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/push/test", post(push::test_push_channel))
         // events & insights
         .route("/api/events", get(events::list_events))
+        .route("/api/events/import", post(events::import_events))
         .route("/api/events/grouped", get(events::get_grouped_events))
         .route("/api/events/stats", get(events::get_stats))
         .route("/api/weather", get(events::get_weather))
@@ -76,22 +79,33 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors);
 
     let web_dist = abspath("web/dist");
-    let docs_dir = abspath("docs");
-    let static_dir = if web_dist.is_dir() { web_dist } else { docs_dir };
-
-    if static_dir.is_dir() {
-        let index_file = static_dir.join("index.html");
-        let svc = ServeDir::new(static_dir).fallback(ServeFile::new(index_file));
+    if web_dist.is_dir() && web_dist.join("index.html").is_file() {
+        let index_file = web_dist.join("index.html");
+        let svc = ServeDir::new(web_dist).fallback(ServeFile::new(index_file));
         api.fallback_service(svc)
     } else {
-        api
+        let guide = Html(
+            r#"<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>Weekend Radar - 未构建前端</title>
+<style>body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;max-width:620px;margin:80px auto;padding:0 20px;color:#111;line-height:1.7}code,pre{background:#f4f4f5;padding:2px 6px;border-radius:6px;font-family:monospace}pre{padding:12px 16px}</style></head>
+<body><h2>Weekend Radar API 已就绪，但缺少前端构建产物</h2>
+<p>未检测到 <code>web/dist/index.html</code>。请先构建 Web 控制台前端资源：</p>
+<pre>cd web &amp;&amp; npm install &amp;&amp; npm run build</pre>
+<p>构建完成后刷新此页面即可使用控制台；API 健康检查：<a href="/api/health">/api/health</a>。</p></body></html>"#,
+        );
+        api.fallback(get(move || async move { guide.clone() }))
     }
 }
 
 pub async fn do_serve(host: &str, port: u16) -> i32 {
     std::env::set_var("RADAR_SERVE_HOST", host);
+    std::env::set_var("RADAR_SERVE_PORT", port.to_string());
     let display_host = if host == "0.0.0.0" { "127.0.0.1" } else { host };
     let state = AppState::new();
+    let web_dist = abspath("web/dist");
+    if !web_dist.join("index.html").is_file() {
+        state.logger.log("[!] 未找到 web/dist/index.html，请先执行 `cd web && npm run build` 构建前端控制台");
+    }
     state.logger.log(&format!("启动 Web 服务控制台: http://{display_host}:{port}"));
 
     spawn_scheduler(state.clone());

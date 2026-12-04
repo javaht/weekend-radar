@@ -379,7 +379,8 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
         ("city", "北京"),
         ("exclude_keywords", "取消,不含门票,已售罄,停办"),
         ("gone_after_misses", "2"),
-        ("stable_sources", "bili"),
+        ("stable_sources", "bili,cpp,cncc,oschina,csdn,csdncalendar"),
+        ("stable_confirm_runs", "1"),
         ("confirm_runs", "2"),
     ] {
         radar.insert(k.into(), v.into());
@@ -400,12 +401,12 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
 
     let mut llm = BTreeMap::new();
     for (k, v) in [
-        ("provider", "magic"),
-        ("base_url", "http://127.0.0.1:3425"),
+        ("provider", "deepseek"),
+        ("base_url", ""),
         ("mode", "auto"),
-        ("model", "group/deepseek-v4-1-flash"),
+        ("model", ""),
         ("key", ""),
-        ("key_file", "~/.config/magpie/caller-keys.json"),
+        ("key_file", ""),
         ("max_chars", "24000"),
         ("max_tokens", "8192"),
         ("temperature", "0"),
@@ -433,10 +434,12 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
         ("damai_city", "101010100"),
         ("damai_keyword", "漫展"),
         ("bili_area", "110000"),
-        ("bili_ptype", "展览"),
+        ("bili_ptype", "展览,演出,本地生活"),
         ("bili_pagesize", "20"),
+        ("bili_pages", "2"),
         ("cpp_city", "110000"),
         ("cpp_pagesize", "30"),
+        ("cpp_pages", "2"),
         ("expo090_article", ""),
     ] {
         extra.insert(k.into(), v.into());
@@ -468,6 +471,7 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
         ("min_new_changes", "3"),
         ("disabled_genres", ""),
         ("max_chars", "18000"),
+        ("public_url", ""),
     ] {
         push.insert(k.into(), v.into());
     }
@@ -613,24 +617,73 @@ pub fn parse_ini_file(path: &Path) -> Option<Vec<(String, Vec<(String, String)>)
     Some(sections)
 }
 
+pub fn config_dir() -> Option<PathBuf> {
+    std::env::var("RADAR_CONFIG_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| abspath(&s))
+}
+
+pub fn resolve_config_paths(explicit: Option<&Path>) -> (PathBuf, Option<PathBuf>, PathBuf) {
+    if let Some(p) = explicit {
+        let cfg_path = p.to_path_buf();
+        let stem = cfg_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config".to_string());
+        let local_path = cfg_path.with_file_name(format!("{stem}.local.ini"));
+        return (cfg_path, None, local_path);
+    }
+    let base_ini = abspath("config.ini");
+    if let Some(dir) = config_dir() {
+        let ov_ini = dir.join("config.ini");
+        let local_ini = dir.join("config.local.ini");
+        return (base_ini, Some(ov_ini), local_ini);
+    }
+    (base_ini, None, abspath("config.local.ini"))
+}
+
+pub fn writable_config_paths() -> Result<(PathBuf, PathBuf), String> {
+    let base_ini = abspath("config.ini");
+    if let Some(dir) = config_dir() {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        let target_ini = dir.join("config.ini");
+        if !target_ini.exists() {
+            if !base_ini.exists() {
+                return Err("config.ini 不存在".into());
+            }
+            std::fs::copy(&base_ini, &target_ini).map_err(|e| format!("复制 config.ini 失败: {e}"))?;
+        }
+        return Ok((target_ini, dir.join("config.local.ini")));
+    }
+    if !base_ini.exists() {
+        return Err("config.ini 不存在".into());
+    }
+    Ok((base_ini, abspath("config.local.ini")))
+}
+
 pub fn load_config(path: Option<&Path>) -> RadarConfig {
-    let cfg_path = path
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| abspath("config.ini"));
+    let (cfg_path, override_ini, local_path) = resolve_config_paths(path);
     let mut cfg = RadarConfig::default();
-    if !cfg_path.exists() {
+    let has_any = cfg_path.exists()
+        || override_ini.as_ref().is_some_and(|p| p.exists())
+        || local_path.exists();
+    if !has_any {
         apply_env_and_city(&mut cfg, None);
         return cfg;
     }
 
-    let stem = cfg_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config".to_string());
-    let local_path = cfg_path.with_file_name(format!("{stem}.local.ini"));
-
-    let mut files = vec![cfg_path];
-    if local_path.exists() {
+    let mut files = Vec::new();
+    if cfg_path.exists() {
+        files.push(cfg_path);
+    }
+    if let Some(ov) = override_ini {
+        if ov.exists() && !files.contains(&ov) {
+            files.push(ov);
+        }
+    }
+    if local_path.exists() && !files.contains(&local_path) {
         files.push(local_path);
     }
 
@@ -775,6 +828,7 @@ pub fn apply_env_and_city(cfg: &mut RadarConfig, cli: Option<&CliOverrides>) {
         };
         let datexpo_code = datexpo_city_code(&city).to_string();
 
+        let known_city = is_known_city(&city);
         let mut rendered = OrderedSources::default();
         for (sname, raw_row) in &base {
             let sname_low = sname.trim().to_lowercase();
@@ -790,6 +844,30 @@ pub fn apply_env_and_city(cfg: &mut RadarConfig, cli: Option<&CliOverrides>) {
                 }
                 rendered.insert(sname.clone(), raw_row.clone());
                 continue;
+            }
+
+            if !known_city {
+                let needs_preset_city = matches!(
+                    sname_low.as_str(),
+                    "bendibao" | "douban" | "datexpo" | "lianpu" | "huodong" | "bili" | "cpp" | "damai"
+                );
+                let has_custom_code = match sname_low.as_str() {
+                    "bili" => !matches!(cfg.get("extra", "bili_area"), "" | "110000"),
+                    "cpp" => !matches!(cfg.get("extra", "cpp_city"), "" | "110000"),
+                    "damai" => !matches!(cfg.get("extra", "damai_city"), "" | "101010100"),
+                    _ => false,
+                };
+                if needs_preset_city && !has_custom_code {
+                    if let Some(parsed) = parse_source_row(raw_row) {
+                        if parsed.enabled {
+                            rendered.insert(
+                                sname.clone(),
+                                format!("{}|off|{}", parsed.kind, parsed.url),
+                            );
+                            continue;
+                        }
+                    }
+                }
             }
 
             let mut new_row = raw_row

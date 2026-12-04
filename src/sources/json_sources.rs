@@ -178,8 +178,9 @@ impl DamaiSource {
 pub struct BiliSource {
     pub url: String,
     pub area: String,
-    pub p_type: String,
+    pub p_types: Vec<String>,
     pub pagesize: usize,
+    pub max_pages: usize,
 }
 
 impl BiliSource {
@@ -188,99 +189,146 @@ impl BiliSource {
             .get("bili_pagesize")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(20)
-            .min(20);
+            .clamp(1, 20);
+        let max_pages = cfg
+            .get("bili_pages")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 3);
+        let p_types: Vec<String> = cfg
+            .get("bili_ptype")
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["展览".into(), "演出".into(), "本地生活".into()]);
         Self {
             url: url.to_string(),
             area: cfg.get("bili_area").cloned().unwrap_or_else(|| "110000".into()),
-            p_type: cfg.get("bili_ptype").cloned().unwrap_or_else(|| "展览".into()),
+            p_types,
             pagesize: ps,
+            max_pages,
         }
     }
 
     pub async fn fetch(&self, fetcher: &Fetcher) -> SourceResult {
         let ps_str = self.pagesize.to_string();
-        let params = [
-            ("area", self.area.as_str()),
-            ("p_type", self.p_type.as_str()),
-            ("page", "1"),
-            ("pagesize", ps_str.as_str()),
-            ("version", "134"),
-            ("platform", "web"),
-            ("filter", ""),
-        ];
         let hdrs = [
             ("Referer", "https://show.bilibili.com/"),
             ("Accept", "application/json, text/plain, */*"),
         ];
-        let res = fetcher.get_json(&self.url, Some(&params), Some(&hdrs)).await;
-        if !res.ok {
-            let base_err = if res.err.is_empty() {
-                format!("HTTP {}", res.status)
-            } else {
-                res.err
-            };
+        let mut events = Vec::new();
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut total_bytes = 0usize;
+        let mut ok_calls = 0usize;
+        let mut last_err = String::new();
+
+        for p_type in &self.p_types {
+            for page in 1..=self.max_pages {
+                let page_str = page.to_string();
+                let params = [
+                    ("area", self.area.as_str()),
+                    ("p_type", p_type.as_str()),
+                    ("page", page_str.as_str()),
+                    ("pagesize", ps_str.as_str()),
+                    ("version", "134"),
+                    ("platform", "web"),
+                    ("filter", ""),
+                ];
+                let res = fetcher.get_json(&self.url, Some(&params), Some(&hdrs)).await;
+                if !res.ok {
+                    let base_err = if res.err.is_empty() {
+                        format!("HTTP {}", res.status)
+                    } else {
+                        res.err
+                    };
+                    last_err = format!("{base_err}(路径含被打码的 api 段, 若 404 需在 config 里换真实路径)");
+                    break;
+                }
+                total_bytes += res.text.len();
+                let Ok(obj) = serde_json::from_str::<Value>(&res.text) else {
+                    last_err = "返回非 JSON".into();
+                    break;
+                };
+                let Some(lst) = find_list(&obj, &["project_name", "projectName", "name"], 0) else {
+                    if page == 1 {
+                        last_err = "未找到项目列表".into();
+                    }
+                    break;
+                };
+                ok_calls += 1;
+                let lst_len = lst.len();
+                for item in lst {
+                    let Some(m) = item.as_object() else { continue };
+                    let name = first_str(m, &["project_name", "projectName", "name"]);
+                    let start = first_val(m, &["start_time", "startTime", "start_unix"]);
+                    if name.is_empty() || start.is_none() {
+                        continue;
+                    }
+                    let pid = first_str(m, &["project_id", "projectId", "id"]);
+                    let url = if pid.is_empty() {
+                        String::new()
+                    } else {
+                        format!("https://show.bilibili.com/platform/detail.html?id={pid}")
+                    };
+                    let lo = cents_to_yuan(first_val(m, &["price_low", "priceLow"]));
+                    let hi = cents_to_yuan(first_val(m, &["price_high", "priceHigh"]));
+                    let price = match (lo, hi) {
+                        (Some(l), Some(h)) if (l - h).abs() > 1e-6 => {
+                            format!("¥{}-{}", fmt_yuan(l), fmt_yuan(h))
+                        }
+                        (Some(l), _) => format!("¥{}起", fmt_yuan(l)),
+                        _ => String::new(),
+                    };
+                    let district = first_str(m, &["district_name", "districtName"]);
+                    let note_val = first_str(m, &["project_label", "sub_title", "sale_flag"]);
+                    let end_val = first_val(m, &["end_time", "endTime", "end_unix"])
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let raw = json!({
+                        "name": name,
+                        "start_date": start.unwrap(),
+                        "end_date": end_val,
+                        "venue": first_str(m, &["venue_name", "venueName"]),
+                        "price_text": price,
+                        "url": url,
+                        "note": note_val,
+                        "district": district,
+                        "cover_url": first_str(m, &["cover", "cover_url", "project_cover", "pic"]),
+                    });
+                    if let Some(ev) = coerce_event(&raw, "bili", "A", &self.url) {
+                        let dedup_k = if !pid.is_empty() {
+                            pid
+                        } else {
+                            format!("{}|{}", ev.name_norm(), ev.start_date)
+                        };
+                        if seen_keys.insert(dedup_k) {
+                            events.push(ev);
+                        }
+                    }
+                }
+                if lst_len < self.pagesize {
+                    break;
+                }
+            }
+        }
+        if ok_calls == 0 {
             return SourceResult::err(
                 "bili",
-                format!("{base_err}(路径含被打码的 api 段, 若 404 需在 config 里换真实路径)"),
+                if last_err.is_empty() { "请求失败".into() } else { last_err },
                 false,
-                res.text.len(),
+                total_bytes,
             );
-        }
-        let Ok(obj) = serde_json::from_str::<Value>(&res.text) else {
-            return SourceResult::err("bili", "返回非 JSON", false, res.text.len());
-        };
-        let Some(lst) = find_list(&obj, &["project_name", "projectName", "name"], 0) else {
-            return SourceResult::err("bili", "未找到项目列表", false, res.text.len());
-        };
-        let mut events = Vec::new();
-        for item in lst {
-            let Some(m) = item.as_object() else { continue };
-            let name = first_str(m, &["project_name", "projectName", "name"]);
-            let start = first_val(m, &["start_time", "startTime", "start_unix"]);
-            if name.is_empty() || start.is_none() {
-                continue;
-            }
-            let pid = first_str(m, &["project_id", "projectId", "id"]);
-            let url = if pid.is_empty() {
-                String::new()
-            } else {
-                format!("https://show.bilibili.com/platform/detail.html?id={pid}")
-            };
-            let lo = cents_to_yuan(first_val(m, &["price_low", "priceLow"]));
-            let hi = cents_to_yuan(first_val(m, &["price_high", "priceHigh"]));
-            let price = match (lo, hi) {
-                (Some(l), Some(h)) if (l - h).abs() > 1e-6 => {
-                    format!("¥{}-{}", fmt_yuan(l), fmt_yuan(h))
-                }
-                (Some(l), _) => format!("¥{}起", fmt_yuan(l)),
-                _ => String::new(),
-            };
-            let district = first_str(m, &["district_name", "districtName"]);
-            let note_val = first_str(m, &["project_label", "sub_title", "sale_flag"]);
-            let end_val = first_val(m, &["end_time", "endTime", "end_unix"])
-                .cloned()
-                .unwrap_or(Value::Null);
-            let raw = json!({
-                "name": name,
-                "start_date": start.unwrap(),
-                "end_date": end_val,
-                "venue": first_str(m, &["venue_name", "venueName"]),
-                "price_text": price,
-                "url": url,
-                "note": note_val,
-                "district": district,
-                "cover_url": first_str(m, &["cover", "cover_url", "project_cover", "pic"]),
-            });
-            if let Some(ev) = coerce_event(&raw, "bili", "A", &self.url) {
-                events.push(ev);
-            }
         }
         SourceResult::ok(
             "bili",
             events,
-            format!("p_type={}", self.p_type),
+            format!("p_type={}", self.p_types.join("/")),
             false,
-            res.text.len(),
+            total_bytes,
         )
     }
 }
@@ -290,6 +338,7 @@ pub struct CppSource {
     pub city: String,
     pub city_name: String,
     pub pagesize: usize,
+    pub max_pages: usize,
 }
 
 impl CppSource {
@@ -299,113 +348,143 @@ impl CppSource {
             .get("cpp_pagesize")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(30)
-            .min(50);
+            .clamp(1, 50);
+        let max_pages = cfg
+            .get("cpp_pages")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 3);
         Self {
             url: url.to_string(),
             city: cfg.get("cpp_city").cloned().unwrap_or_else(|| "110000".into()),
             city_name,
             pagesize: ps,
+            max_pages,
         }
     }
 
     pub async fn fetch(&self, fetcher: &Fetcher) -> SourceResult {
         let ps_str = self.pagesize.to_string();
-        let params = [
-            ("city", self.city.as_str()),
-            ("pageNo", "1"),
-            ("pageSize", ps_str.as_str()),
-        ];
         let hdrs = [
             ("Referer", "https://cp.allcpp.cn/"),
             ("Accept", "application/json, text/plain, */*"),
         ];
-        let res = fetcher.get_json(&self.url, Some(&params), Some(&hdrs)).await;
-        if !res.ok {
-            return SourceResult::err(
-                "cpp",
-                if res.err.is_empty() { format!("HTTP {}", res.status) } else { res.err },
-                false,
-                res.text.len(),
-            );
-        }
-        let Ok(obj) = serde_json::from_str::<Value>(&res.text) else {
-            return SourceResult::err("cpp", "返回非 JSON", false, res.text.len());
-        };
-        let lst = obj
-            .get("result")
-            .and_then(|r| r.get("list"))
-            .and_then(|v| v.as_array())
-            .or_else(|| find_list(&obj, &["name", "enterTime", "cityName"], 0))
-            .cloned()
-            .unwrap_or_default();
-
         let mut events = Vec::new();
-        for item in lst {
-            let Some(m) = item.as_object() else { continue };
-            let cname = m.get("cityName").and_then(|v| v.as_str()).unwrap_or("");
-            let addr = m.get("enterAddress").and_then(|v| v.as_str()).unwrap_or("");
-            if !cname.is_empty() && !cname.contains(&self.city_name) && !addr.contains(&self.city_name) {
-                continue;
-            }
-            let name = first_str(m, &["name"]);
-            let Some(start_ms) = m.get("enterTime").and_then(|v| v.as_f64()) else {
-                continue;
-            };
-            if name.is_empty() {
-                continue;
-            }
-            let Some(sd) = Local.timestamp_opt((start_ms / 1000.0) as i64, 0).single() else {
-                continue;
-            };
-            let start_date = sd.date_naive().format("%Y-%m-%d").to_string();
-            let end_date = m
-                .get("endTime")
-                .and_then(|v| v.as_f64())
-                .and_then(|ms| Local.timestamp_opt((ms / 1000.0) as i64, 0).single())
-                .map(|dt| dt.date_naive().format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| start_date.clone());
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut total_bytes = 0usize;
 
-            let eid = first_str(m, &["id", "eventId"]);
-            let url = if eid.is_empty() {
-                String::new()
-            } else {
-                format!("https://www.allcpp.cn/allcpp/event/getEventMain.do?id={eid}")
-            };
-            let area = first_str(m, &["areaName"]);
-            let venue = if !area.is_empty() || !addr.is_empty() {
-                format!("{} {} {}", self.city_name, area, addr).trim().to_string()
-            } else {
-                self.city_name.clone()
-            };
-            let ticket_status = m.get("ticketStatus").and_then(|v| v.as_i64());
-            let price_text = if ticket_status == Some(0) {
-                "未开票"
-            } else {
-                "购票见详情"
-            };
-            let mut raw_cover = first_str(m, &["logoPicUrl", "appLogoPicUrl", "cover", "pic", "banner"]);
-            if raw_cover.starts_with('/') {
-                raw_cover = format!("https://imagecdn3.allcpp.cn{raw_cover}");
+        for page in 1..=self.max_pages {
+            let page_str = page.to_string();
+            let params = [
+                ("city", self.city.as_str()),
+                ("pageNo", page_str.as_str()),
+                ("pageSize", ps_str.as_str()),
+            ];
+            let res = fetcher.get_json(&self.url, Some(&params), Some(&hdrs)).await;
+            if !res.ok {
+                if page == 1 {
+                    return SourceResult::err(
+                        "cpp",
+                        if res.err.is_empty() { format!("HTTP {}", res.status) } else { res.err },
+                        false,
+                        res.text.len(),
+                    );
+                }
+                break;
             }
-            let raw_type = first_str(m, &["type"]);
-            let note_val = if raw_type.is_empty() || raw_type.eq_ignore_ascii_case("ONLY") {
-                String::new()
-            } else {
-                raw_type
+            total_bytes += res.text.len();
+            let Ok(obj) = serde_json::from_str::<Value>(&res.text) else {
+                if page == 1 {
+                    return SourceResult::err("cpp", "返回非 JSON", false, res.text.len());
+                }
+                break;
             };
-            let raw = json!({
-                "name": name,
-                "start_date": start_date,
-                "end_date": end_date,
-                "venue": venue,
-                "price_text": price_text,
-                "url": url,
-                "note": note_val,
-                "district": area,
-                "cover_url": raw_cover,
-            });
-            if let Some(ev) = coerce_event(&raw, "cpp", "A", &self.url) {
-                events.push(ev);
+            let lst = obj
+                .get("result")
+                .and_then(|r| r.get("list"))
+                .and_then(|v| v.as_array())
+                .or_else(|| find_list(&obj, &["name", "enterTime", "cityName"], 0))
+                .cloned()
+                .unwrap_or_default();
+            let lst_len = lst.len();
+
+            for item in lst {
+                let Some(m) = item.as_object() else { continue };
+                let cname = m.get("cityName").and_then(|v| v.as_str()).unwrap_or("");
+                let addr = m.get("enterAddress").and_then(|v| v.as_str()).unwrap_or("");
+                if !cname.is_empty() && !cname.contains(&self.city_name) && !addr.contains(&self.city_name) {
+                    continue;
+                }
+                let name = first_str(m, &["name"]);
+                let Some(start_ms) = m.get("enterTime").and_then(|v| v.as_f64()) else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let Some(sd) = Local.timestamp_opt((start_ms / 1000.0) as i64, 0).single() else {
+                    continue;
+                };
+                let start_date = sd.date_naive().format("%Y-%m-%d").to_string();
+                let end_date = m
+                    .get("endTime")
+                    .and_then(|v| v.as_f64())
+                    .and_then(|ms| Local.timestamp_opt((ms / 1000.0) as i64, 0).single())
+                    .map(|dt| dt.date_naive().format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|| start_date.clone());
+
+                let eid = first_str(m, &["id", "eventId"]);
+                let url = if eid.is_empty() {
+                    String::new()
+                } else {
+                    format!("https://www.allcpp.cn/allcpp/event/getEventMain.do?id={eid}")
+                };
+                let area = first_str(m, &["areaName"]);
+                let venue = if !area.is_empty() || !addr.is_empty() {
+                    format!("{} {} {}", self.city_name, area, addr).trim().to_string()
+                } else {
+                    self.city_name.clone()
+                };
+                let ticket_status = m.get("ticketStatus").and_then(|v| v.as_i64());
+                let price_text = if ticket_status == Some(0) {
+                    "未开票"
+                } else {
+                    "购票见详情"
+                };
+                let mut raw_cover = first_str(m, &["logoPicUrl", "appLogoPicUrl", "cover", "pic", "banner"]);
+                if raw_cover.starts_with('/') {
+                    raw_cover = format!("https://imagecdn3.allcpp.cn{raw_cover}");
+                }
+                let raw_type = first_str(m, &["type"]);
+                let note_val = if raw_type.is_empty() || raw_type.eq_ignore_ascii_case("ONLY") {
+                    String::new()
+                } else {
+                    raw_type
+                };
+                let raw = json!({
+                    "name": name,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "venue": venue,
+                    "price_text": price_text,
+                    "url": url,
+                    "note": note_val,
+                    "district": area,
+                    "cover_url": raw_cover,
+                });
+                if let Some(ev) = coerce_event(&raw, "cpp", "A", &self.url) {
+                    let dedup_k = if !eid.is_empty() {
+                        eid
+                    } else {
+                        format!("{}|{}", ev.name_norm(), ev.start_date)
+                    };
+                    if seen_keys.insert(dedup_k) {
+                        events.push(ev);
+                    }
+                }
+            }
+            if lst_len < self.pagesize {
+                break;
             }
         }
         SourceResult::ok(
@@ -413,7 +492,7 @@ impl CppSource {
             events,
             format!("city={}", self.city),
             false,
-            res.text.len(),
+            total_bytes,
         )
     }
 }
@@ -713,24 +792,27 @@ impl OschinaSource {
         }
 
         let (gotc, gerr) = self.fetch_gotc(fetcher).await;
-        if !gerr.is_empty() {
-            return SourceResult::err("oschina", gerr, false, raw_bytes);
-        }
         let has_gotc = gotc.is_some();
         if let Some(g) = gotc {
             if !events.iter().any(|e| e.name_norm() == g.name_norm()) {
                 events.push(g);
             }
         }
+        let gotc_note = if !gerr.is_empty() {
+            format!("（GOTC 跳过: {gerr}）")
+        } else if has_gotc {
+            "（含 GOTC）".to_string()
+        } else {
+            String::new()
+        };
         SourceResult::ok(
             "oschina",
             events.clone(),
             format!(
-                "接口 {} 条, {} 线下 {} 条{}",
+                "接口 {} 条, {} 线下 {} 条{gotc_note}",
                 items.len(),
                 self.city_name,
                 events.len(),
-                if has_gotc { "（含 GOTC）" } else { "" }
             ),
             false,
             raw_bytes,

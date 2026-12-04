@@ -1,9 +1,42 @@
 <template>
   <div class="mx-auto max-w-[880px] space-y-5 px-4 pb-20 pt-5 sm:px-6">
+    <!-- 视角切换 -->
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="inline-flex rounded-xl border border-hairline bg-surface-soft p-1 text-[12px]">
+        <button
+          @click="scope = 'city'"
+          class="rounded-lg px-3 py-1 transition-colors"
+          :class="scope === 'city' ? 'bg-ink font-medium text-white' : 'text-muted hover:text-ink'"
+        >
+          当前城市 ({{ city }})
+        </button>
+        <button
+          @click="scope = 'all'"
+          class="rounded-lg px-3 py-1 transition-colors"
+          :class="scope === 'all' ? 'bg-ink font-medium text-white' : 'text-muted hover:text-ink'"
+        >
+          全部城市
+        </button>
+      </div>
+      <button
+        @click="loadAll"
+        :disabled="loading"
+        class="tactile-button inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-white px-3 py-1.5 text-[12px] font-medium text-ink hover:border-ink/30 disabled:opacity-50"
+      >
+        <RefreshCw :class="{ 'animate-spin': loading }" :size="13" />
+        <span>刷新洞察</span>
+      </button>
+    </div>
+
+    <div v-if="loadError" class="panel flex flex-wrap items-center justify-between gap-3 border-accent/30 bg-accent-soft p-4 text-[12px] text-accent">
+      <span>加载运行洞察失败：{{ loadError }}</span>
+      <button @click="loadAll" class="rounded-lg bg-white px-3 py-1 font-medium text-ink shadow-sm">重试</button>
+    </div>
+
     <!-- 顶部指标卡 -->
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
       <div class="panel p-4">
-        <div class="text-[11px] text-muted">活跃活动</div>
+        <div class="text-[11px] text-muted">活跃活动{{ scope === 'city' ? ` · ${city}` : '' }}</div>
         <div class="mt-1 text-[22px] font-semibold tracking-tight text-ink">{{ stats?.active_events ?? '—' }}</div>
       </div>
       <div class="panel p-4">
@@ -30,16 +63,14 @@
         <div>
           <h2 class="text-[16px] font-semibold tracking-tight text-ink">数据源健康看板</h2>
           <p class="mt-0.5 text-[12px] text-muted">
-            基于最近 {{ health?.runs_analyzed || 0 }} 轮采集统计；连续 3 轮 0 产出自动标黄预警
+            基于最近 {{ health?.runs_analyzed || 0 }} 轮采集统计（{{ scope === 'city' ? city : '全库' }}）；连续 3 轮 0 产出自动标黄预警
           </p>
         </div>
         <button
-          @click="loadAll"
-          :disabled="loading"
-          class="tactile-button inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink hover:border-ink/30 disabled:opacity-50"
+          @click="$emit('navigate', 'console')"
+          class="tactile-button rounded-xl border border-hairline bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-accent-blue hover:border-accent-blue/40"
         >
-          <RefreshCw :class="{ 'animate-spin': loading }" :size="13" />
-          <span>刷新</span>
+          去任务中控做 Probe 探测
         </button>
       </div>
 
@@ -50,7 +81,7 @@
         暂无运行记录，执行一次正式任务后将在此生成各源健康指标。
       </div>
       <div v-else class="mt-3 max-h-[380px] overflow-auto pr-1">
-        <table class="w-full text-left text-[12px]">
+        <table class="w-full min-w-[540px] text-left text-[12px]">
           <thead class="sticky top-0 z-10 bg-white">
             <tr class="border-b border-hairline text-[11px] text-muted">
               <th class="py-2 pr-3 font-medium">数据源</th>
@@ -79,9 +110,20 @@
               <td class="py-2.5 px-3 font-mono text-muted">
                 {{ Math.round(s.success_rate * 100) }}%（{{ s.ok_runs }}/{{ s.total_runs }}）
               </td>
-              <td class="max-w-[260px] truncate py-2.5 pl-3 text-muted">
-                <span v-if="s.last_err" class="text-accent">{{ s.last_err }}</span>
-                <span v-else-if="s.warn_zero" class="text-accent-amber">已连续 {{ s.zero_streak }} 轮抓到 0 条，建议用 --probe 检查</span>
+              <td
+                class="max-w-[260px] py-2.5 pl-3 text-muted"
+                :class="expandedErr === s.name ? 'whitespace-normal break-all' : 'truncate'"
+                :title="s.last_err || undefined"
+                @click="expandedErr = expandedErr === s.name ? '' : s.name"
+              >
+                <span v-if="s.last_err" class="cursor-pointer text-accent">{{ s.last_err }}</span>
+                <button
+                  v-else-if="s.warn_zero"
+                  @click.stop="$emit('navigate', 'console')"
+                  class="text-left text-accent-amber hover:underline"
+                >
+                  连续 {{ s.zero_streak }} 轮抓到 0 条，点此去 Probe 排查
+                </button>
                 <span v-else class="text-muted-soft">{{ s.last_run_date }}</span>
               </td>
             </tr>
@@ -102,7 +144,10 @@
         <ul v-else class="mt-2 max-h-[340px] divide-y divide-hairline overflow-y-auto pr-1 text-[12px]">
           <li v-for="r in runs" :key="r.id" class="flex items-center justify-between gap-2 py-2.5">
             <div>
-              <div class="font-medium text-ink">{{ r.run_date }}</div>
+              <div class="flex items-center gap-1.5 font-medium text-ink">
+                <span>{{ r.run_date }}</span>
+                <span v-if="r.city" class="rounded bg-surface-soft px-1.5 py-0.5 text-[10px] text-muted">{{ r.city }}</span>
+              </div>
               <div class="mt-0.5 text-[11px] text-muted">
                 入库 {{ r.total }} · 新增 {{ r.added }} · 变更 {{ r.changed }} · 取消 {{ r.gone }}
               </div>
@@ -181,23 +226,50 @@
       </section>
     </div>
 
-    <!-- 日报全文预览 -->
+    <!-- 日报全文预览（轻量渲染 + 源码切换） -->
     <section v-if="selectedReport" class="panel p-5">
-      <div class="flex items-center justify-between border-b border-hairline pb-3">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-3">
         <h3 class="text-[14px] font-semibold text-ink">日报正文 · {{ selectedReport.date }}.md</h3>
-        <button @click="selectedReport = null" class="text-[12px] text-muted hover:text-ink">关闭</button>
+        <div class="flex items-center gap-3 text-[12px]">
+          <button @click="reportRawMode = !reportRawMode" class="text-muted hover:text-ink">
+            {{ reportRawMode ? '切换阅读视图' : '查看 Markdown 源码' }}
+          </button>
+          <button @click="copyReport" class="text-accent-blue hover:underline">复制全文</button>
+          <button @click="selectedReport = null" class="text-muted hover:text-ink">关闭</button>
+        </div>
       </div>
-      <pre class="mt-3 max-h-[420px] overflow-y-auto whitespace-pre-wrap rounded-xl border border-hairline bg-surface-soft p-4 font-mono text-[12px] leading-relaxed text-ink">{{ selectedReport.content }}</pre>
+      <pre
+        v-if="reportRawMode"
+        class="mt-3 max-h-[460px] overflow-y-auto whitespace-pre-wrap rounded-xl border border-hairline bg-surface-soft p-4 font-mono text-[12px] leading-relaxed text-ink"
+      >{{ selectedReport.content }}</pre>
+      <div
+        v-else
+        class="mt-3 max-h-[520px] space-y-2 overflow-y-auto rounded-xl border border-hairline bg-surface-soft p-4 text-[13px] leading-relaxed text-ink"
+        v-html="renderedReportHtml"
+      ></div>
     </section>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onActivated } from 'vue'
+import { ref, computed, watch, onMounted, onActivated } from 'vue'
 import { RefreshCw, Trash2 } from 'lucide-vue-next'
-import { api, type SourceHealthResponse } from '../api/client'
+import { api, copyTextSafe, type SourceHealthResponse } from '../api/client'
 
+const props = defineProps<{
+  city: string
+  taskStatus?: any
+  dataVersion?: number
+}>()
+
+const emit = defineEmits<{
+  (e: 'navigate', tab: string): void
+  (e: 'toast', msg: string, kind?: 'info' | 'ok' | 'error'): void
+}>()
+
+const scope = ref<'city' | 'all'>('city')
 const loading = ref(false)
+const loadError = ref('')
 const deleting = ref(false)
 const stats = ref<any>(null)
 const health = ref<SourceHealthResponse | null>(null)
@@ -205,6 +277,8 @@ const runs = ref<any[]>([])
 const reports = ref<any[]>([])
 const selectedDates = ref<string[]>([])
 const selectedReport = ref<{ date: string; content: string } | null>(null)
+const reportRawMode = ref(false)
+const expandedErr = ref('')
 
 const allSelected = computed(() =>
   reports.value.length > 0 && selectedDates.value.length === reports.value.length
@@ -218,13 +292,110 @@ function toggleSelectAll() {
   }
 }
 
+function escHtml(s: string) {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function inlineMd(raw: string) {
+  let s = escHtml(raw)
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" class="text-accent-blue underline-offset-2 hover:underline">$1</a>')
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong class="font-semibold text-ink">$1</strong>')
+  return s
+}
+
+const renderedReportHtml = computed(() => {
+  const md = selectedReport.value?.content || ''
+  const lines = md.split(/\r?\n/)
+  const html: string[] = []
+  let inTable = false
+  let inList = false
+
+  const closeTable = () => {
+    if (inTable) {
+      html.push('</tbody></table></div>')
+      inTable = false
+    }
+  }
+  const closeList = () => {
+    if (inList) {
+      html.push('</ul>')
+      inList = false
+    }
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim()
+    if (!line) {
+      closeTable()
+      closeList()
+      continue
+    }
+    if (line.startsWith('|') && line.endsWith('|')) {
+      closeList()
+      const cells = line.slice(1, -1).split('|').map(c => c.trim())
+      if (cells.every(c => /^:?-{2,}:?$/.test(c))) continue
+      if (!inTable) {
+        inTable = true
+        html.push('<div class="overflow-x-auto rounded-lg border border-hairline bg-white my-2"><table class="w-full text-left text-[12px]"><thead><tr class="border-b border-hairline bg-surface-soft">')
+        cells.forEach(c => html.push(`<th class="px-2.5 py-1.5 font-medium text-muted">${inlineMd(c)}</th>`))
+        html.push('</tr></thead><tbody class="divide-y divide-hairline">')
+      } else {
+        html.push('<tr>')
+        cells.forEach(c => html.push(`<td class="px-2.5 py-1.5 text-ink">${inlineMd(c)}</td>`))
+        html.push('</tr>')
+      }
+      continue
+    }
+    closeTable()
+
+    if (line.startsWith('### ')) {
+      closeList()
+      html.push(`<h4 class="mt-3 text-[13px] font-semibold text-ink">${inlineMd(line.slice(4))}</h4>`)
+    } else if (line.startsWith('## ')) {
+      closeList()
+      html.push(`<h3 class="mt-4 border-b border-hairline pb-1 text-[14px] font-semibold text-ink">${inlineMd(line.slice(3))}</h3>`)
+    } else if (line.startsWith('# ')) {
+      closeList()
+      html.push(`<h2 class="text-[16px] font-bold text-ink">${inlineMd(line.slice(2))}</h2>`)
+    } else if (line.startsWith('> ')) {
+      closeList()
+      html.push(`<blockquote class="border-l-2 border-hairline pl-3 text-[12px] text-muted">${inlineMd(line.slice(2))}</blockquote>`)
+    } else if (line.startsWith('- ')) {
+      if (!inList) {
+        inList = true
+        html.push('<ul class="list-disc space-y-1 pl-5 text-[12px]">')
+      }
+      html.push(`<li>${inlineMd(line.slice(2))}</li>`)
+    } else {
+      closeList()
+      html.push(`<p class="text-[12px] text-muted">${inlineMd(line)}</p>`)
+    }
+  }
+  closeTable()
+  closeList()
+  return html.join('\n')
+})
+
+async function copyReport() {
+  if (!selectedReport.value?.content) return
+  if (await copyTextSafe(selectedReport.value.content)) {
+    emit('toast', '日报正文已复制', 'ok')
+  }
+}
+
 async function loadAll() {
   loading.value = true
+  loadError.value = ''
+  const c = scope.value === 'city' ? props.city : undefined
   try {
     const [st, hl, rn, rp] = await Promise.all([
-      api.getStats(),
-      api.getSourceHealth(10),
-      api.getRuns(20, 0),
+      api.getStats(c),
+      api.getSourceHealth(10, c),
+      api.getRuns(20, 0, c),
       api.getReports(),
     ])
     stats.value = st
@@ -233,18 +404,22 @@ async function loadAll() {
     reports.value = rp.reports || []
     const valid = new Set(reports.value.map(r => r.date))
     selectedDates.value = selectedDates.value.filter(d => valid.has(d))
-  } catch (e) {
-    console.error('加载运行洞察失败', e)
+  } catch (e: any) {
+    loadError.value = e.message || '加载失败'
   } finally {
     loading.value = false
   }
 }
 
+watch([scope, () => props.city, () => props.dataVersion], () => {
+  loadAll()
+})
+
 async function openReport(date: string) {
   try {
     selectedReport.value = await api.getReportContent(date)
   } catch (e: any) {
-    alert(e.message || '读取日报失败')
+    emit('toast', e.message || '读取日报失败', 'error')
   }
 }
 
@@ -257,9 +432,10 @@ async function handleDeleteOne(date: string) {
       selectedReport.value = null
     }
     selectedDates.value = selectedDates.value.filter(d => d !== date)
+    emit('toast', '日报已删除', 'ok')
     await loadAll()
   } catch (e: any) {
-    alert(e.message || '删除日报失败')
+    emit('toast', e.message || '删除日报失败', 'error')
   } finally {
     deleting.value = false
   }
@@ -276,9 +452,10 @@ async function handleBatchDelete() {
       selectedReport.value = null
     }
     selectedDates.value = []
+    emit('toast', `已批量删除 ${targets.length} 份日报`, 'ok')
     await loadAll()
   } catch (e: any) {
-    alert(e.message || '批量删除失败')
+    emit('toast', e.message || '批量删除失败', 'error')
   } finally {
     deleting.value = false
   }

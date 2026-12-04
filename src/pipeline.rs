@@ -2,22 +2,27 @@
 
 use chrono::{Datelike, Duration, Local, NaiveDate};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::core::config::{abspath, is_known_city, normalize_city_name, project_root, RadarConfig};
 use crate::core::fetch::{Fetcher, LogFn};
-use crate::core::genre::{genre_of, parse_disabled};
+use crate::core::genre::{genre_of_rich, parse_disabled};
 use crate::core::geo::extract_district;
 use crate::core::llm::LLM;
-use crate::core::models::{configure_city, price_anchor, venue_same, Event};
+use crate::core::models::{
+    configure_city, current_city, price_anchor, venue_same_for_city, Event,
+};
 use crate::core::push::send as push_send;
 use crate::core::render::{
-    render, render_push_markdown, render_text, render_weekend_digest, RenderMeta,
+    render, render_health_alert, render_push_markdown, render_text, render_weekend_digest,
+    RenderMeta,
 };
-use crate::core::store::{DiffReport, SourceStat, Store};
+use crate::core::store::{DiffReport, SourceHealthReport, SourceStat, Store};
 use crate::core::timerange::{event_weekend_dates, is_expired, parse_date, weekend_groups};
 use crate::core::weather::{fetch_city_weather, WeatherDay};
 use crate::sources::registry::{build_sources, ConfiguredSource};
@@ -106,7 +111,7 @@ pub async fn collect(
 }
 
 pub fn venue_conflict(a: &str, b: &str) -> bool {
-    !venue_same(a, b)
+    !venue_same_for_city(a, b, &current_city())
 }
 
 fn url_quality(url: &str) -> u8 {
@@ -166,45 +171,73 @@ fn mark_venue_conflict(ev: &mut Event, other_venue: &str) {
     ev.note.push_str(&format!("场馆信息冲突（待核实）：{pair}"));
 }
 
+fn fuzzy_truncated_same(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let ac = a.chars().count();
+    let bc = b.chars().count();
+    let min_c = ac.min(bc);
+    if min_c < 8 {
+        return false;
+    }
+    if ac < bc {
+        b.starts_with(a)
+    } else {
+        a.starts_with(b)
+    }
+}
+
 pub fn merge_events(events: Vec<Event>, log: &LogFn) -> Vec<Event> {
     let mut merged: Vec<Event> = Vec::new();
     let mut conflicts = 0usize;
+    let def_city = current_city();
 
     for mut ev in events {
-        let ev_norm = ev.name_norm();
+        let ev_city = if ev.extra.city.is_empty() {
+            def_city.as_str()
+        } else {
+            ev.extra.city.as_str()
+        };
+        let ev_norm = ev.name_norm_for_city(ev_city);
         let mut matched_idx: Option<usize> = None;
-        let mut rival_idxs: Vec<usize> = Vec::new();
 
         for (i, cur) in merged.iter().enumerate() {
-            if cur.name_norm() != ev_norm {
-                continue;
-            }
+            let cur_norm = cur.name_norm_for_city(ev_city);
             if !dates_compatible(&cur.start_date, &cur.end_date, &ev.start_date, &ev.end_date) {
                 continue;
             }
-            if venue_same(&cur.venue, &ev.venue) {
+            if cur_norm == ev_norm {
                 matched_idx = Some(i);
                 break;
             }
-            rival_idxs.push(i);
+            if fuzzy_truncated_same(&cur_norm, &ev_norm)
+                && venue_same_for_city(&cur.venue, &ev.venue, ev_city)
+            {
+                matched_idx = Some(i);
+                break;
+            }
         }
 
         let Some(idx) = matched_idx else {
             if ev.extra.sources.is_empty() && !ev.source.is_empty() {
                 ev.extra.sources.push(ev.source.clone());
             }
-            let ev_venue = ev.venue.clone();
-            for r_idx in rival_idxs {
-                conflicts += 1;
-                let other_venue = merged[r_idx].venue.clone();
-                mark_venue_conflict(&mut merged[r_idx], &ev_venue);
-                mark_venue_conflict(&mut ev, &other_venue);
-            }
             merged.push(ev);
             continue;
         };
 
         let cur = &mut merged[idx];
+        if !venue_same_for_city(&cur.venue, &ev.venue, ev_city) {
+            conflicts += 1;
+            let other_venue = ev.venue.clone();
+            mark_venue_conflict(cur, &other_venue);
+        } else if !ev.venue.is_empty() && (cur.venue.is_empty() || ev.venue.len() > cur.venue.len()) {
+            cur.venue = ev.venue.clone();
+        }
+        if ev.name.chars().count() > cur.name.chars().count() && !ev.name.ends_with("...") && !ev.name.ends_with('…') {
+            cur.name = ev.name.clone();
+        }
         if cur.extra.sources.is_empty() && !cur.source.is_empty() {
             cur.extra.sources.push(cur.source.clone());
         }
@@ -216,9 +249,6 @@ pub fn merge_events(events: Vec<Event>, log: &LogFn) -> Vec<Event> {
         }
         if !ev.end_date.is_empty() && !cur.end_date.is_empty() && ev.end_date > cur.end_date {
             cur.end_date = ev.end_date.clone();
-        }
-        if !ev.venue.is_empty() && (cur.venue.is_empty() || ev.venue.len() > cur.venue.len()) {
-            cur.venue = ev.venue.clone();
         }
         if price_quality(&ev.price_text, ev.is_free) > price_quality(&cur.price_text, cur.is_free) {
             cur.price_text = ev.price_text.clone();
@@ -249,7 +279,7 @@ pub fn merge_events(events: Vec<Event>, log: &LogFn) -> Vec<Event> {
     }
 
     if conflicts > 0 {
-        log(&format!("  [警告] 检出 {conflicts} 处跨源场馆冲突, 已标注待核实"));
+        log(&format!("  [警告] 检出 {conflicts} 处跨源场馆冲突, 已合并并标注待核实"));
     }
     merged
 }
@@ -343,7 +373,12 @@ pub fn filter_events(
         if weekend_only && event_weekend_dates(Some(sd), Some(ed), today, days).is_empty() {
             continue;
         }
+        let genre_count_ok = true;
+        let _ = genre_count_ok;
         fill_district(&mut ev, tc.as_deref());
+        if let Some(c) = &tc {
+            ev.extra.city = c.clone();
+        }
         out.push(ev);
     }
     out
@@ -373,26 +408,39 @@ pub fn build_meta(
         },
         llm_calls: llm.calls,
         llm_truncated: llm.truncated,
+        public_url: cfg.get("push", "public_url").trim().to_string(),
     }
+}
+
+fn event_allowed_by_genre(ev: &Event, disabled: &HashSet<String>) -> bool {
+    if disabled.is_empty() {
+        return true;
+    }
+    !disabled.contains(genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category))
 }
 
 fn genre_filtered_diff(diff: &DiffReport, disabled: &HashSet<String>) -> DiffReport {
     if disabled.is_empty() {
         return diff.clone();
     }
-    let keep = |ev: &Event| !disabled.contains(genre_of(&ev.name, &ev.category));
     DiffReport {
-        new: diff.new.iter().filter(|e| keep(e)).cloned().collect(),
+        new: diff.new.iter().filter(|e| event_allowed_by_genre(e, disabled)).cloned().collect(),
         changed: diff
             .changed
             .iter()
-            .filter(|c| keep(&c.event))
+            .filter(|c| event_allowed_by_genre(&c.event, disabled))
+            .cloned()
+            .collect(),
+        pending_urgent: diff
+            .pending_urgent
+            .iter()
+            .filter(|c| event_allowed_by_genre(&c.event, disabled))
             .cloned()
             .collect(),
         gone: diff
             .gone
             .iter()
-            .filter(|r| !disabled.contains(genre_of(&r.name, &r.category)))
+            .filter(|r| !disabled.contains(genre_of_rich(&r.name, &r.venue, &r.note, &r.category)))
             .cloned()
             .collect(),
         unchanged: diff.unchanged,
@@ -412,14 +460,10 @@ pub fn decide_push(
     }
     let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
     let f_diff = genre_filtered_diff(diff, &disabled);
-    let f_events: Vec<&Event> = if disabled.is_empty() {
-        events.iter().collect()
-    } else {
-        events
-            .iter()
-            .filter(|e| !disabled.contains(genre_of(&e.name, &e.category)))
-            .collect()
-    };
+    let f_events: Vec<&Event> = events
+        .iter()
+        .filter(|e| event_allowed_by_genre(e, &disabled))
+        .collect();
 
     let all_ok = stats.iter().all(|s| s.ok);
     let min_new = cfg.as_int("push", "min_new_changes", 3).max(0) as usize;
@@ -430,6 +474,17 @@ pub fn decide_push(
         .iter()
         .filter(|c| c.kind.contains("改地址"))
         .count();
+    let n_resched = f_diff
+        .changed
+        .iter()
+        .filter(|c| c.kind.contains("改期"))
+        .count();
+    let n_drop = f_diff
+        .changed
+        .iter()
+        .filter(|c| c.kind.contains("降价"))
+        .count();
+    let n_pend = f_diff.pending_urgent.len();
 
     let yr = today.year();
     let mut urgent = false;
@@ -437,7 +492,7 @@ pub fn decide_push(
         if !ev.deadline.is_empty() {
             if let Some(d) = parse_date(&ev.deadline, Some(yr)) {
                 let left = (d - today).num_days();
-                if left == 3 || left == 1 {
+                if matches!(left, 0 | 1 | 3) {
                     urgent = true;
                     break;
                 }
@@ -457,6 +512,15 @@ pub fn decide_push(
     if n_addr > 0 {
         return (true, format!("有 {n_addr} 条改地址"));
     }
+    if n_resched > 0 {
+        return (true, format!("有 {n_resched} 条改期"));
+    }
+    if n_drop > 0 {
+        return (true, format!("有 {n_drop} 条降价"));
+    }
+    if n_pend > 0 {
+        return (true, format!("临近开场疑似变更 {n_pend} 条"));
+    }
     if n_new >= min_new {
         return (true, format!("新增 {n_new} 条"));
     }
@@ -475,11 +539,129 @@ pub fn decide_push(
     )
 }
 
-fn write_report(cfg: &RadarConfig, text: &str, today: NaiveDate) -> Result<PathBuf, std::io::Error> {
+fn should_send_health_alert(
+    stats: &[SourceStat],
+    health: Option<&SourceHealthReport>,
+    cooldown_path: &std::path::Path,
+    today: NaiveDate,
+) -> (bool, String) {
+    let failed: Vec<&SourceStat> = stats.iter().filter(|s| !s.ok).collect();
+    if failed.is_empty() {
+        return (false, String::new());
+    }
+    let total = stats.len().max(1);
+    let high_ratio = failed.len() * 2 >= total;
+    let persistent_fails: Vec<String> = failed
+        .iter()
+        .filter(|s| {
+            if high_ratio {
+                return true;
+            }
+            if let Some(h) = health {
+                if let Some(item) = h.sources.iter().find(|x| x.name == s.name) {
+                    return item.total_runs >= 2 && !item.last_ok && item.ok_runs < item.total_runs;
+                }
+            }
+            true
+        })
+        .map(|s| s.name.clone())
+        .collect();
+
+    if persistent_fails.is_empty() {
+        return (false, "单次偶发失败，未达连续告警阈值".into());
+    }
+
+    let now_ts = chrono::Utc::now().timestamp();
+    let mut map: HashMap<String, i64> = std::fs::read_to_string(cooldown_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let need_alert: Vec<String> = persistent_fails
+        .into_iter()
+        .filter(|name| {
+            let last_ts = map.get(name).copied().unwrap_or(0);
+            now_ts - last_ts >= 86400
+        })
+        .collect();
+
+    if need_alert.is_empty() {
+        return (false, format!("健康告警处于 24h 冷却期（{}）", today.format("%Y-%m-%d")));
+    }
+
+    for name in &need_alert {
+        map.insert(name.clone(), now_ts);
+    }
+    if let Some(p) = cooldown_path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if let Ok(txt) = serde_json::to_string(&map) {
+        let _ = std::fs::write(cooldown_path, txt);
+    }
+    (true, format!("健康告警：{} 源异常", need_alert.join("/")))
+}
+
+struct ProcessLockGuard {
+    path: PathBuf,
+}
+
+impl ProcessLockGuard {
+    fn acquire(path: PathBuf) -> Result<Self, String> {
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        if path.exists() {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if let Ok(modified) = meta.modified() {
+                    if modified.elapsed().map(|d| d.as_secs() > 3600).unwrap_or(false) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                Ok(Self { path })
+            }
+            Err(_) => {
+                let pid_info = std::fs::read_to_string(&path).unwrap_or_default();
+                Err(format!("已有另一个 radar 任务正在运行 (lock pid={})", pid_info.trim()))
+            }
+        }
+    }
+}
+
+impl Drop for ProcessLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn sanitize_city_filename(city: &str) -> String {
+    let cleaned: String = city
+        .trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if cleaned.is_empty() {
+        "默认".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn write_report(
+    cfg: &RadarConfig,
+    text: &str,
+    today: NaiveDate,
+    city: &str,
+) -> Result<PathBuf, std::io::Error> {
     let raw_dir = cfg.get("radar", "out_dir");
     let out_dir = abspath(if raw_dir.is_empty() { "data/reports" } else { raw_dir });
     std::fs::create_dir_all(&out_dir)?;
-    let path = out_dir.join(format!("{}.md", today.format("%Y-%m-%d")));
+    let c_slug = sanitize_city_filename(city);
+    let path = out_dir.join(format!("{}_{c_slug}.md", today.format("%Y-%m-%d")));
     let tmp = path.with_extension("md.tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)?;
@@ -550,6 +732,13 @@ pub async fn do_run(
     log: &LogFn,
     stop_flag: Option<&AtomicBool>,
 ) -> i32 {
+    let _proc_lock = match ProcessLockGuard::acquire(abspath("data/radar.pid.lock")) {
+        Ok(g) => g,
+        Err(msg) => {
+            log(&format!("[!] {msg}"));
+            return EXIT_FAIL;
+        }
+    };
     let (today, days, window_end) = window_of(cfg);
     let weekend_only = cfg.as_bool("radar", "weekend_only", true);
     let city = cfg.get("radar", "city").to_string();
@@ -589,17 +778,19 @@ pub async fn do_run(
     let db_path = abspath(db_rel);
     let gone_after = cfg.as_int("radar", "gone_after_misses", 2);
     let stable = cfg.csv_list("radar", "stable_sources");
+    let stable_confirm = cfg.as_int("radar", "stable_confirm_runs", 1);
     let confirm = cfg.as_int("radar", "confirm_runs", 2);
+    let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
 
-    let (diff, text, push_content) = {
+    let (diff, text, push_content, health_report) = {
         let mut store = match Store::open(&db_path, log.clone(), gone_after, &stable, confirm, &city) {
-            Ok(s) => s,
+            Ok(s) => s.with_stable_confirm(stable_confirm),
             Err(e) => {
                 log(&format!("[!] 打开数据库失败: {e}"));
                 return EXIT_FAIL;
             }
         };
-        let has_baseline = !store.last_run_date().is_empty();
+        let has_baseline = !store.last_run_date_for_city(Some(&city)).is_empty();
         let all_ok = stats.iter().all(|s| s.ok);
         let diff = match store.apply(&final_evs, &today.format("%Y-%m-%d").to_string(), all_ok, &stats, &city) {
             Ok(d) => d,
@@ -608,6 +799,7 @@ pub async fn do_run(
                 return EXIT_FAIL;
             }
         };
+        let health_report = store.get_source_health_for_city(5, Some(&city));
         log(&format!(
             "差分: NEW {} / 变化 {} / 取消 {}",
             diff.new.len(),
@@ -617,21 +809,50 @@ pub async fn do_run(
         let groups = weekend_groups(today, days);
         let meta = build_meta(cfg, &llm, has_baseline, weather_map);
         let text = render(&final_evs, &groups, today, days, &diff, &stats, &meta);
+
+        let push_evs: Vec<Event> = final_evs
+            .iter()
+            .filter(|e| event_allowed_by_genre(e, &disabled))
+            .cloned()
+            .collect();
+        let push_diff = genre_filtered_diff(&diff, &disabled);
         let push_fmt = cfg.get("push", "format").trim().to_lowercase();
         let push_content = if push_fmt == "text" {
-            render_text(&final_evs, &groups, today, days, &diff, &stats, &meta)
+            render_text(&push_evs, &groups, today, days, &push_diff, &stats, &meta)
         } else {
-            render_push_markdown(&final_evs, &groups, today, days, &diff, &stats, &meta)
+            render_push_markdown(&push_evs, &groups, today, days, &push_diff, &stats, &meta)
         };
-        (diff, text, push_content)
+        (diff, text, push_content, health_report)
     };
 
-    match write_report(cfg, &text, today) {
+    match write_report(cfg, &text, today, &city) {
         Ok(p) => log(&format!("报告已写入: {}", p.display())),
         Err(e) => log(&format!("[警告] 写入报告失败: {e}")),
     }
 
-    let (should, reason) = decide_push(cfg, &stats, &diff, &final_evs, today, force_push);
+    let (mut should, mut reason) = decide_push(cfg, &stats, &diff, &final_evs, today, force_push);
+    let mut final_push_body = push_content;
+    if should && reason.starts_with("健康告警") {
+        let (allow_alert, alert_reason) = should_send_health_alert(
+            &stats,
+            Some(&health_report),
+            &abspath("data/alert_cooldown.json"),
+            today,
+        );
+        if allow_alert {
+            reason = alert_reason;
+            final_push_body = render_health_alert(&city, &stats, Some(&health_report), today);
+        } else {
+            log(&format!("健康告警降噪跳过：{alert_reason}"));
+            let fake_ok: Vec<SourceStat> = stats
+                .iter()
+                .map(|s| SourceStat { ok: true, ..s.clone() })
+                .collect();
+            let (s2, r2) = decide_push(cfg, &fake_ok, &diff, &final_evs, today, force_push);
+            should = s2;
+            reason = r2;
+        }
+    }
     if !should {
         log(&format!("推送跳过：{reason}"));
         return EXIT_OK;
@@ -646,7 +867,7 @@ pub async fn do_run(
     }
 
     let title = format!("{city}周末活动雷达 {} · {reason}", today.format("%m-%d"));
-    let res = push_send(cfg, &title, &push_content, log, 25).await;
+    let res = push_send(cfg, &title, &final_push_body, log, 25).await;
     if res.ok {
         log(&format!("推送成功 ({})", res.channel));
         EXIT_OK
@@ -709,7 +930,7 @@ pub async fn do_weekend_digest(
     }
     let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
     if !disabled.is_empty() {
-        events.retain(|e| !disabled.contains(genre_of(&e.name, &e.category)));
+        events.retain(|e| !disabled.contains(genre_of_rich(&e.name, &e.venue, &e.note, &e.category)));
     }
 
     let groups = weekend_groups(today, days);

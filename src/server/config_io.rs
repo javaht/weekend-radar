@@ -72,18 +72,32 @@ pub fn mask_sections_json(cfg: &RadarConfig) -> Value {
 pub type ChangesMap = BTreeMap<String, BTreeMap<String, String>>;
 
 pub fn split_changes(changes: &ChangesMap, ini_path: &Path) -> (ChangesMap, ChangesMap) {
-    let stem = ini_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config".to_string());
-    let local_path = ini_path.with_file_name(format!("{stem}.local.ini"));
-    let local_existing = local_keys(&local_path);
+    let local_path = ini_path.with_file_name(format!(
+        "{}.local.ini",
+        ini_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config".to_string())
+    ));
+    split_changes_with_clear(changes, &local_path, &HashSet::new())
+}
+
+pub fn split_changes_with_clear(
+    changes: &ChangesMap,
+    local_path: &Path,
+    clear_secrets: &HashSet<String>,
+) -> (ChangesMap, ChangesMap) {
+    let local_existing = local_keys(local_path);
 
     let mut public = ChangesMap::new();
     let mut private = ChangesMap::new();
     for (sec, kv) in changes {
         for (k, v) in kv {
             if v == MASK {
+                continue;
+            }
+            let full_key = format!("{sec}.{k}");
+            if is_sensitive(sec, k) && v.trim().is_empty() && !clear_secrets.contains(&full_key) {
                 continue;
             }
             let to_private = is_sensitive(sec, k) || local_existing.contains_key(&(sec.clone(), k.clone()));

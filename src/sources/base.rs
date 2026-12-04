@@ -186,6 +186,23 @@ fn val_as_str(v: Option<&Value>) -> String {
     }
 }
 
+fn trunc_note_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[（(][^）)]*截断[^）)]*[）)]|(?:\.{3,}|…+)$").unwrap())
+}
+
+fn non_event_noise_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"参观攻略|预约攻略|游玩攻略|打卡攻略|实拍攻略|购票攻略|参观指南|预约指南|签售券|加购券").unwrap()
+    })
+}
+
+fn clean_event_name(raw: &str) -> String {
+    let cleaned = trunc_note_re().replace_all(raw.trim(), "");
+    cleaned.trim().to_string()
+}
+
 pub fn coerce_event(
     raw: &Value,
     source_name: &str,
@@ -193,8 +210,8 @@ pub fn coerce_event(
     fallback_url: &str,
 ) -> Option<Event> {
     let obj = raw.as_object()?;
-    let name = val_as_str(obj.get("name"));
-    if name.is_empty() {
+    let name = clean_event_name(&val_as_str(obj.get("name")));
+    if name.is_empty() || non_event_noise_re().is_match(&name) {
         return None;
     }
     let sd = parse_flexible_value(obj.get("start_date").or_else(|| obj.get("start_time")))?;
@@ -216,6 +233,15 @@ pub fn coerce_event(
     let is_free = infer_is_free(&price_text, tri_val(obj.get("is_free")));
     let cover_raw = val_as_str(obj.get("cover_url"));
 
+    let raw_dl = val_as_str(obj.get("deadline"));
+    let deadline = if raw_dl.is_empty() {
+        String::new()
+    } else if let Some(d) = parse_flexible_str(&raw_dl) {
+        d.format("%Y-%m-%d").to_string()
+    } else {
+        raw_dl
+    };
+
     Some(
         Event {
             name,
@@ -227,7 +253,7 @@ pub fn coerce_event(
             category: cat,
             url,
             source: source_name.to_string(),
-            deadline: val_as_str(obj.get("deadline")),
+            deadline,
             has_goods: tri_val(obj.get("has_goods")),
             note: val_as_str(obj.get("note")),
             district: val_as_str(obj.get("district")),

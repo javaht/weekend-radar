@@ -51,6 +51,7 @@ pub struct CityReq {
 
 #[derive(Deserialize)]
 pub struct ScheduleRequest {
+    pub id: Option<String>,
     #[serde(default = "default_mode")]
     pub mode: String,
     #[serde(default = "default_time")]
@@ -60,6 +61,8 @@ pub struct ScheduleRequest {
     pub city: Option<String>,
     #[serde(default = "default_task_type")]
     pub task_type: String,
+    pub enabled: Option<bool>,
+    pub refresh: Option<bool>,
 }
 
 fn default_mode() -> String { "daily".into() }
@@ -76,7 +79,11 @@ pub async fn get_status(State(st): State<AppState>) -> Response {
 }
 
 fn schedule_out(item: &ScheduleItem) -> Value {
-    let nxt = next_run(item).map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string());
+    let nxt = if item.enabled {
+        next_run(item).map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string())
+    } else {
+        None
+    };
     json!({
         "id": item.id,
         "mode": item.mode,
@@ -85,6 +92,8 @@ fn schedule_out(item: &ScheduleItem) -> Value {
         "city": item.city,
         "effective_city": item.eff_city,
         "task_type": item.task_type,
+        "enabled": item.enabled,
+        "refresh": item.refresh,
         "next_run": nxt,
     })
 }
@@ -156,13 +165,23 @@ pub async fn upsert_schedule(
 
     let mut items = load_schedules(&cfg);
     let formatted_time = format!("{hh:02}:{mm:02}");
+    let enabled = req.enabled.unwrap_or(true);
+    let refresh = req.refresh.unwrap_or(false) && task_type == "digest";
     let mut updated = false;
     for item in &mut items {
-        if item.eff_city == eff_city && item.task_type == task_type {
+        let hit_id = req.id.as_deref().is_some_and(|id| !id.is_empty() && item.id == id);
+        let hit_key = req.id.as_deref().is_none_or(|id| id.is_empty())
+            && item.eff_city == eff_city
+            && item.task_type == task_type;
+        if hit_id || hit_key {
             item.mode = mode.clone();
             item.time = formatted_time.clone();
             item.weekdays = days.clone();
             item.city = city.clone();
+            item.eff_city = eff_city.clone();
+            item.task_type = task_type.clone();
+            item.enabled = enabled;
+            item.refresh = refresh;
             updated = true;
             break;
         }
@@ -176,6 +195,8 @@ pub async fn upsert_schedule(
             city,
             task_type: task_type.clone(),
             eff_city: eff_city.clone(),
+            enabled,
+            refresh,
         });
     }
 

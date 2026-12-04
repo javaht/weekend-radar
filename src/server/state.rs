@@ -93,7 +93,7 @@ impl AppState {
     }
 
     pub fn get_cfg(&self, city_override: Option<&str>) -> RadarConfig {
-        let mut cfg = load_config(Some(&abspath("config.ini")));
+        let mut cfg = load_config(None);
         if let Some(c) = city_override.filter(|s| !s.trim().is_empty()) {
             let ov = CliOverrides {
                 city: Some(c.trim().to_string()),

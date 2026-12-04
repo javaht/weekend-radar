@@ -9,14 +9,17 @@ use std::sync::{Arc, Mutex};
 use crate::core::config::{
     abspath, apply_env_and_city, load_config, CliOverrides, OrderedSources, RadarConfig,
 };
-use crate::core::export::{build_ics, build_rss};
+use crate::core::export::{build_ics, build_ics_with_options, build_rss};
 use crate::core::fetch::LogFn;
+use crate::core::genre::{genre_of_rich, GENRES};
 use crate::core::geo::{amap_search_url, extract_district, is_indoor_event};
 use crate::core::llm::{build_endpoint_url, resolve_provider_config, PostOverrideFn, LLM};
 use crate::core::models::{configure_city, normalize_name, price_anchor, venue_same, Event};
-use crate::core::planner::{build_combo_from_events, suggest_weekend_combo};
+use crate::core::planner::{build_combo_from_events, suggest_weekend_combo, suggest_weekend_combo_for_day};
 use crate::core::push::{send_with_transport, PushTransport};
-use crate::core::render::{render, render_push_markdown, render_text, render_weekend_digest, RenderMeta};
+use crate::core::render::{
+    render, render_health_alert, render_push_markdown, render_text, render_weekend_digest, RenderMeta,
+};
 use crate::core::store::{DiffReport, SourceStat, Store};
 use crate::core::timerange::{
     event_weekend_dates, is_expired, is_weekend, saturday_of, weekend_groups,
@@ -26,9 +29,12 @@ use crate::mcp;
 use crate::pipeline::{
     decide_push, filter_events, merge_events, venue_conflict, EXIT_FAIL, EXIT_OK,
 };
+use crate::server::auth::require_write;
+use crate::server::config_io::{split_changes_with_clear, ChangesMap};
 use crate::server::scheduler::normalize_item;
 use crate::sources::base::{coerce_event, parse_flexible_str};
 use crate::sources::fake::FakeSource;
+use crate::sources::html_sources::html_to_text_with_base;
 
 fn drop_sqlite(path: &Path) {
     let _ = std::fs::remove_file(path);
@@ -192,15 +198,13 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     .finalize();
     let c_res = merge_events(vec![ev_c1, ev_c2], log);
     check(
-        "同名同日不同场馆不合并",
-        c_res.len() == 2,
+        "同名同日不同场馆合并为单条防止SQLite唯一键崩溃",
+        c_res.len() == 1,
         &format!("实际 {} 条", c_res.len()),
     );
     check(
-        "同名同日不同场馆两边都标「待核实」",
-        c_res
-            .iter()
-            .all(|e| !e.extra.venue_conflict.is_empty() && e.note.contains("待核实")),
+        "同名同日不同场馆保留「待核实」冲突标注",
+        !c_res[0].extra.venue_conflict.is_empty() && c_res[0].note.contains("待核实"),
         "",
     );
 
@@ -483,8 +487,8 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
         e.deadline = (today + Duration::days(days_left)).format("%Y-%m-%d").to_string();
         decide_push(&dl_cfg, &ok_stats, &empty_diff, &[e], today, false).0
     };
-    check("截止剩 3 天 / 1 天时推送", dl_check(3) && dl_check(1), "");
-    check("截止剩 2 天 / 0 天时不重复推", !dl_check(2) && !dl_check(0), "");
+    check("截止剩 3 天 / 1 天 / 当天时推送", dl_check(3) && dl_check(1) && dl_check(0), "");
+    check("截止剩 2 天 / 4 天时不重复推", !dl_check(2) && !dl_check(4), "");
     check(
         "--force-push 强制触发推送",
         decide_push(&dl_cfg, &ok_stats, &empty_diff, &[], today, true).0,
@@ -609,6 +613,7 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     log("自测: AI Provider 预设与端点拼接");
     let mut ds_cfg = RadarConfig::default();
     ds_cfg.set("llm", "provider", "deepseek");
+    ds_cfg.set("llm", "mode", "");
     let (prov, b_url, mode, model_name, _) = resolve_provider_config(&ds_cfg);
     check(
         "DeepSeek 预设自动填充 base_url 与 model",
@@ -1005,8 +1010,11 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     );
     let rss_txt = build_rss(&[indoor_ev], "深圳", "http://127.0.0.1:8000");
     check(
-        "RSS 2.0 XML 良构且包含活动节点",
-        rss_txt.contains("<rss version=\"2.0\">") && rss_txt.contains("<title>当代艺术馆特展</title>"),
+        "RSS 2.0 XML 良构且包含活动节点与 CDATA",
+        rss_txt.contains("<rss version=\"2.0\"")
+            && rss_txt.contains("xmlns:atom=")
+            && rss_txt.contains("<![CDATA[")
+            && rss_txt.contains("<title>当代艺术馆特展</title>"),
         "",
     );
 
@@ -1102,6 +1110,121 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     let _unused: BTreeMap<String, String> = BTreeMap::new();
     let _unused2: HashMap<String, String> = HashMap::new();
     let _ = load_config(None);
+
+    log("自测: P0/P1 新增能力回归校验");
+    let raw_html = r#"<html><body><nav><a href="/home">首页</a></nav><div><a href="/ev/42"><img src="/img/p.jpg"/>国博秋日特展</a><img src="/logo.png"/></div></body></html>"#;
+    let extracted_txt = html_to_text_with_base(raw_html, "https://example.com/list");
+    check(
+        "HTML 保留绝对活动详情链接与封面图并过滤噪音图",
+        extracted_txt.contains("[国博秋日特展](https://example.com/ev/42)")
+            && extracted_txt.contains("[img:https://example.com/img/p.jpg]")
+            && !extracted_txt.contains("logo.png"),
+        &extracted_txt,
+    );
+
+    check(
+        "品类规则修正（音乐剧归theater / AI加词边界 / 不再兜底museum）",
+        genre_of_rich("经典音乐剧《猫》", "", "", "A") == "theater"
+            && genre_of_rich("Shanghai Cocktail Fair", "", "", "A") == "other"
+            && genre_of_rich("周末美食嘉年华", "", "", "A") == "market"
+            && genre_of_rich("少儿亲子绘本展", "", "", "A") == "family"
+            && genre_of_rich("当代新展", "上海当代美术馆", "", "A") == "museum",
+        "",
+    );
+    check("品类目录包含 family", GENRES.iter().any(|(k, _)| *k == "family"), "");
+    check(
+        "票价锚点排除天数与满减数字",
+        price_anchor("2日通票168元") == "168.00"
+            && price_anchor("满100减20 门票88元") == "88.00",
+        "",
+    );
+    let fp_shunyi = Event { name: "某大会".into(), start_date: "2026-12-05".into(), venue: "中国国际展览中心顺义馆".into(), ..Default::default() }.finalize();
+    let fp_chaoyang = Event { name: "某大会".into(), start_date: "2026-12-05".into(), venue: "中国国际展览中心朝阳馆".into(), ..Default::default() }.finalize();
+    check("分馆变更指纹不同", fp_shunyi.fingerprint() != fp_chaoyang.fingerprint(), "");
+
+    let p9 = PathBuf::from(format!("{}.9.sqlite", tmp_base.display()));
+    drop_sqlite(&p9);
+    let mut s9 = Store::open(&p9, log.clone(), 2, &["bili".into()], 2, "北京")
+        .unwrap()
+        .with_stable_confirm(1);
+    let mix_stats_ok = vec![
+        SourceStat { name: "bili".into(), ok: true, count: 1, err: String::new(), note: String::new(), used_llm: false },
+        SourceStat { name: "onezh".into(), ok: false, count: 0, err: "timeout".into(), note: String::new(), used_llm: false },
+    ];
+    let fut_day = (real_today + Duration::days(2)).format("%Y-%m-%d").to_string();
+    let ev_bili = Event { name: "未来B站展".into(), start_date: fut_day.clone(), venue: "某馆".into(), source: "bili".into(), ..Default::default() }.finalize();
+    s9.apply(&[ev_bili.clone()], &real_today.format("%Y-%m-%d").to_string(), false, &mix_stats_ok, "北京").unwrap();
+    s9.apply(&[], &real_today.format("%Y-%m-%d").to_string(), false, &mix_stats_ok, "北京").unwrap();
+    let g_indep = s9.apply(&[], &real_today.format("%Y-%m-%d").to_string(), false, &mix_stats_ok, "北京").unwrap();
+    check("单源独立取消：onezh 失败不影响 bili 正常判取消", g_indep.gone.len() == 1, "");
+
+    let past_ev = Event { name: "已过期老活动".into(), start_date: "2024-01-01".into(), end_date: "2024-01-02".into(), source: "bili".into(), ..Default::default() }.finalize();
+    s9.insert_manual_event(&past_ev, "2024-01-01", "北京").unwrap();
+    check(
+        "读路径默认过滤已过期活动",
+        s9.get_active_events_as_objects(Some("北京")).iter().all(|e| e.name != "已过期老活动"),
+        "",
+    );
+    drop(s9);
+    drop_sqlite(&p9);
+
+    let alert_md = render_health_alert("北京", &mix_stats_ok, None, today);
+    check(
+        "健康告警独立模板置顶展示失败源与错误原因",
+        alert_md.contains("健康告警") && alert_md.contains("onezh") && alert_md.contains("timeout"),
+        "",
+    );
+
+    let ics_opt = build_ics_with_options(&[ev_ns1.clone()], &[ev_bili.clone()], "深圳", None, true, 1);
+    check(
+        "ICS 含 VTIMEZONE / REFRESH-INTERVAL / VALARM / STATUS:CANCELLED",
+        ics_opt.contains("BEGIN:VTIMEZONE")
+            && ics_opt.contains("REFRESH-INTERVAL")
+            && ics_opt.contains("BEGIN:VALARM")
+            && ics_opt.contains("STATUS:CANCELLED"),
+        "",
+    );
+
+    let sat_only = Event { name: "仅周六市集".into(), start_date: "2026-10-31".into(), venue: "南山区A".into(), district: "南山区".into(), ..Default::default() }.finalize();
+    let sun_only = Event { name: "仅周日演出".into(), start_date: "2026-11-01".into(), venue: "南山区B".into(), district: "南山区".into(), ..Default::default() }.finalize();
+    let sat_plan = suggest_weekend_combo_for_day(&[sat_only.clone(), sun_only.clone()], "深圳", None, None, 3, 0, Some(today), Some("sat"));
+    check("单日排程周六不包含仅周日活动", sat_plan.items.iter().all(|i| i.name != "仅周日演出"), "");
+    let cross_plan = build_combo_from_events(&[sat_only, sun_only], "深圳", "", None);
+    check("跨天手动组合标注 cross_day", cross_plan.cross_day, "");
+
+    let mut chg_map = ChangesMap::new();
+    let mut llm_map = BTreeMap::new();
+    llm_map.insert("key".to_string(), String::new());
+    chg_map.insert("llm".to_string(), llm_map);
+    let (_, priv_skip) = split_changes_with_clear(&chg_map, Path::new("/nonexistent.local.ini"), &std::collections::HashSet::new());
+    check("敏感字段空串不触发覆写清空", !priv_skip.contains_key("llm"), "");
+
+    std::env::set_var("RADAR_SERVE_PORT", "8765");
+    let mut hm = axum::http::HeaderMap::new();
+    hm.insert("origin", "http://127.0.0.1:8765".parse().unwrap());
+    check("动态端口 8765 本机 Origin 放行", require_write(&hm).is_ok(), "");
+    std::env::remove_var("RADAR_SERVE_PORT");
+
+    let mut hm_same = axum::http::HeaderMap::new();
+    hm_same.insert("origin", "https://radar.example.com".parse().unwrap());
+    hm_same.insert("host", "radar.example.com".parse().unwrap());
+    check("同源域名写请求放行", require_write(&hm_same).is_ok(), "");
+
+    let p_mcp = PathBuf::from(format!("{}.mcp.sqlite", tmp_base.display()));
+    drop_sqlite(&p_mcp);
+    let s_mcp = Store::open(&p_mcp, log.clone(), 2, &["bili".into()], 2, "北京").unwrap();
+    drop(s_mcp);
+    let search_r = mcp::handle_request(
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "search_events", "arguments": {"city": "北京"}}}),
+        Some(&p_mcp),
+    )
+    .await;
+    drop_sqlite(&p_mcp);
+    check(
+        "MCP search_events 返回 meta 新鲜度字段",
+        search_r.is_some_and(|v| v["result"]["content"][0]["text"].as_str().unwrap_or("").contains("available_cities")),
+        "",
+    );
 
     println!();
     if fails.is_empty() {

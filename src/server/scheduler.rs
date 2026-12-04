@@ -1,6 +1,6 @@
 //! 进程内定时任务：按 data/schedules.json 触发日常采集(run)与周末精选(digest)。
 
-use chrono::{Datelike, Duration, Local, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, Duration, Local, NaiveDateTime, NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -13,6 +13,10 @@ use crate::server::state::AppState;
 
 const TICK_SECONDS: u64 = 20;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScheduleItem {
     pub id: String,
@@ -23,6 +27,10 @@ pub struct ScheduleItem {
     pub task_type: String,
     #[serde(default)]
     pub eff_city: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 fn parse_hhmm(text: &str) -> (u32, u32) {
@@ -123,6 +131,9 @@ pub fn normalize_item(raw: &Value, cfg: Option<&RadarConfig>) -> ScheduleItem {
         city.clone()
     };
 
+    let enabled = raw.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let refresh = raw.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
+
     ScheduleItem {
         id,
         mode,
@@ -131,6 +142,8 @@ pub fn normalize_item(raw: &Value, cfg: Option<&RadarConfig>) -> ScheduleItem {
         city,
         task_type,
         eff_city,
+        enabled,
+        refresh,
     }
 }
 
@@ -191,6 +204,8 @@ pub fn save_schedules(items: &[ScheduleItem], cfg: &RadarConfig) -> Result<Vec<S
             "weekdays": norm.weekdays,
             "city": norm.city,
             "task_type": norm.task_type,
+            "enabled": norm.enabled,
+            "refresh": norm.refresh,
         }));
         cleaned.push(norm);
     }
@@ -228,9 +243,25 @@ fn matches_now(item: &ScheduleItem, now: NaiveDateTime) -> bool {
     true
 }
 
-use chrono::Timelike;
+struct ScheduledJob {
+    city: String,
+    task_type: String,
+    refresh: bool,
+}
 
 pub fn spawn_scheduler(state: AppState) {
+    let (job_tx, mut job_rx) = tokio::sync::mpsc::channel::<ScheduledJob>(32);
+    let worker_state = state.clone();
+    tokio::spawn(async move {
+        while let Some(job) = job_rx.recv().await {
+            if job.task_type == "digest" {
+                execute_digest_async(worker_state.clone(), Some(job.city), false, job.refresh).await;
+            } else {
+                execute_run_async(worker_state.clone(), Some(job.city), false, false, None).await;
+            }
+        }
+    });
+
     tokio::spawn(async move {
         let mut last: HashMap<String, String> = std::fs::read_to_string(state_file())
             .ok()
@@ -244,29 +275,10 @@ pub fn spawn_scheduler(state: AppState) {
             let stamp = now.format("%Y-%m-%d %H:%M").to_string();
 
             for item in items {
-                if !matches_now(&item, now) {
+                if !item.enabled || !matches_now(&item, now) {
                     continue;
                 }
                 if last.get(&item.id).map(|s| s.as_str()) == Some(stamp.as_str()) {
-                    continue;
-                }
-                last.insert(item.id.clone(), stamp.clone());
-                if let Ok(v) = serde_json::to_value(&last) {
-                    if let Err(e) = save_json(&state_file(), &v) {
-                        state.logger.log(&format!("[定时] 写入状态失败: {e}"));
-                    }
-                }
-
-                let running = state
-                    .task_status
-                    .read()
-                    .map(|r| r.running)
-                    .unwrap_or(false);
-                if state.task_lock.try_lock().is_err() || running {
-                    state.logger.log(&format!(
-                        "[定时] {stamp} 命中（{}），但已有任务在跑，本轮跳过",
-                        item.eff_city
-                    ));
                     continue;
                 }
 
@@ -283,26 +295,34 @@ pub fn spawn_scheduler(state: AppState) {
                     "每天".to_string()
                 };
                 let type_desc = if item.task_type == "digest" {
-                    "周末精选"
+                    if item.refresh { "周末精选·先刷新" } else { "周末精选" }
                 } else {
                     "日常采集"
                 };
+
+                let job = ScheduledJob {
+                    city: item.eff_city.clone(),
+                    task_type: item.task_type.clone(),
+                    refresh: item.refresh,
+                };
+                if let Err(e) = job_tx.try_send(job) {
+                    state.logger.log(&format!(
+                        "[定时] {stamp} 触发（{}）入队失败: {e}",
+                        item.eff_city
+                    ));
+                    continue;
+                }
+
+                last.insert(item.id.clone(), stamp.clone());
+                if let Ok(v) = serde_json::to_value(&last) {
+                    if let Err(e) = save_json(&state_file(), &v) {
+                        state.logger.log(&format!("[定时] 写入状态失败: {e}"));
+                    }
+                }
                 state.logger.log(&format!(
-                    "[定时] {stamp} 触发：城市 {}，{freq_desc} {}（{type_desc}）",
+                    "[定时] {stamp} 已入队：城市 {}，{freq_desc} {}（{type_desc}）",
                     item.eff_city, item.time
                 ));
-
-                let st_clone = state.clone();
-                let city = item.eff_city.clone();
-                if item.task_type == "digest" {
-                    tokio::spawn(async move {
-                        execute_digest_async(st_clone, Some(city), false, false).await;
-                    });
-                } else {
-                    tokio::spawn(async move {
-                        execute_run_async(st_clone, Some(city), false, false, None).await;
-                    });
-                }
             }
             tokio::time::sleep(StdDuration::from_secs(TICK_SECONDS)).await;
         }

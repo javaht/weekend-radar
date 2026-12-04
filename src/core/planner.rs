@@ -1,10 +1,10 @@
 //! 周末顺路行程推荐与约伴分享卡片生成器。
 
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, Weekday};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
-use crate::core::genre::{genre_label, genre_of};
+use crate::core::genre::{genre_label, genre_of_rich};
 use crate::core::geo::{amap_search_url, extract_district, is_indoor_event};
 use crate::core::models::{price_anchor, Event};
 use crate::core::timerange::{parse_date, weekend_groups};
@@ -31,10 +31,12 @@ pub struct ComboPlanItem {
 #[derive(Clone, Debug, Serialize)]
 pub struct ComboPlanResponse {
     pub city: String,
+    pub day: String,
     pub date_label: String,
     pub district: String,
     pub districts: Vec<String>,
     pub cross_district: bool,
+    pub cross_day: bool,
     pub district_note: String,
     pub weather_summary: String,
     pub weather_tip: String,
@@ -45,22 +47,22 @@ pub struct ComboPlanResponse {
 
 fn slot_label(index: usize, total: usize, genre: &str) -> &'static str {
     if total <= 1 {
-        return "全天 / 主场";
+        return "主推场次";
     }
     if total == 2 {
         if index == 0 {
-            return "上午 · 10:00";
+            return "上午 / 白天场";
         }
         return if matches!(genre, "concert" | "theater" | "comedy" | "opera" | "dance") {
-            "晚上 · 19:00"
+            "晚间场"
         } else {
-            "下午 · 14:30"
+            "下午场"
         };
     }
     match index {
-        0 => "上午 · 10:00",
-        1 => "下午 · 14:30",
-        _ => "晚间 · 19:00",
+        0 => "上午 / 白天场",
+        1 => "下午场",
+        _ => "晚间场",
     }
 }
 
@@ -96,7 +98,7 @@ fn budget_hint(events: &[Event]) -> String {
 }
 
 fn serialize_item(ev: &Event, city: &str, slot: &str) -> ComboPlanItem {
-    let genre = genre_of(&ev.name, &ev.category);
+    let genre = genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category);
     let dist = if !ev.district.is_empty() {
         ev.district.clone()
     } else {
@@ -135,6 +137,41 @@ fn serialize_item(ev: &Event, city: &str, slot: &str) -> ComboPlanItem {
     }
 }
 
+fn short_md(s: &str) -> &str {
+    if s.len() >= 10 { &s[5..] } else { s }
+}
+
+fn short_date_span(sd: &str, ed: &str) -> String {
+    let fs = short_md(sd);
+    let fe = short_md(ed);
+    if fs.is_empty() {
+        String::new()
+    } else if fe.is_empty() || fe == fs {
+        fs.to_string()
+    } else {
+        format!("{fs}~{fe}")
+    }
+}
+
+fn events_cross_day(events: &[Event]) -> bool {
+    if events.len() <= 1 {
+        return false;
+    }
+    let yr = Local::now().date_naive().year();
+    let mut ranges: Vec<(NaiveDate, NaiveDate)> = Vec::new();
+    for ev in events {
+        let Some(sd) = parse_date(&ev.start_date, Some(yr)) else { continue };
+        let ed = parse_date(&ev.end_date, Some(yr)).unwrap_or(sd).max(sd);
+        ranges.push((sd, ed));
+    }
+    if ranges.len() <= 1 {
+        return false;
+    }
+    let max_start = ranges.iter().map(|r| r.0).max().unwrap();
+    let min_end = ranges.iter().map(|r| r.1).min().unwrap();
+    max_start > min_end
+}
+
 fn build_share_text(
     city: &str,
     date_label: &str,
@@ -142,6 +179,7 @@ fn build_share_text(
     weather_summary: &str,
     items: &[ComboPlanItem],
     budget: &str,
+    cross_day: bool,
 ) -> String {
     let dl = if date_label.is_empty() { "本周末" } else { date_label };
     let mut lines = vec![format!("📅 {city}周末约伴行程 · {dl}")];
@@ -151,9 +189,14 @@ fn build_share_text(
     if !weather_summary.is_empty() {
         lines.push(format!("🌤️ 天气：{weather_summary}"));
     }
+    if cross_day {
+        lines.push("⚠️ 提示：所选活动横跨不同日期，注意确认各自开场时间".into());
+    }
     lines.push(String::new());
     for (idx, it) in items.iter().enumerate() {
-        lines.push(format!("{}. 【{}】{}", idx + 1, it.slot, it.name));
+        let dspan = short_date_span(&it.start_date, &it.end_date);
+        let d_tag = if dspan.is_empty() { String::new() } else { format!(" · {dspan}") };
+        lines.push(format!("{}. 【{}{}】{}", idx + 1, it.slot, d_tag, it.name));
         let meta: Vec<&str> = [it.district.as_str(), it.venue.as_str(), it.price.as_str()]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -163,6 +206,9 @@ fn build_share_text(
         }
         if !it.url.is_empty() {
             lines.push(format!("   详情：{}", it.url));
+        }
+        if !it.map_url.is_empty() {
+            lines.push(format!("   导航：{}", it.map_url));
         }
     }
     lines.push(String::new());
@@ -177,22 +223,37 @@ pub fn build_combo_from_events(
     date_label: &str,
     weather_info: Option<&WeekendWeather>,
 ) -> ComboPlanResponse {
+    build_combo_with_day(events, city, "all", date_label, weather_info)
+}
+
+pub fn build_combo_with_day(
+    events: &[Event],
+    city: &str,
+    day: &str,
+    date_label: &str,
+    weather_info: Option<&WeekendWeather>,
+) -> ComboPlanResponse {
     let mut chosen: Vec<Event> = events.iter().take(4).cloned().collect();
     chosen.sort_by(|a, b| {
-        let ga = genre_of(&a.name, &a.category);
-        let gb = genre_of(&b.name, &b.category);
+        let ga = genre_of_rich(&a.name, &a.venue, &a.note, &a.category);
+        let gb = genre_of_rich(&b.name, &b.venue, &b.note, &b.category);
         let ea = if matches!(ga, "concert" | "theater" | "comedy" | "opera" | "dance") { 1 } else { 0 };
         let eb = if matches!(gb, "concert" | "theater" | "comedy" | "opera" | "dance") { 1 } else { 0 };
-        ea.cmp(&eb)
-            .then_with(|| a.start_date.cmp(&b.start_date))
+        a.start_date
+            .cmp(&b.start_date)
+            .then_with(|| ea.cmp(&eb))
             .then_with(|| a.name.cmp(&b.name))
     });
 
+    let cross_day = events_cross_day(&chosen);
     let total = chosen.len();
     let items: Vec<ComboPlanItem> = chosen
         .iter()
         .enumerate()
-        .map(|(i, ev)| serialize_item(ev, city, slot_label(i, total, genre_of(&ev.name, &ev.category))))
+        .map(|(i, ev)| {
+            let g = genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category);
+            serialize_item(ev, city, slot_label(i, total, g))
+        })
         .collect();
 
     let mut uniq_dists = Vec::new();
@@ -235,10 +296,12 @@ pub fn build_combo_from_events(
         &weather_summary,
         &items,
         &budget,
+        cross_day,
     );
 
     ComboPlanResponse {
         city: city.to_string(),
+        day: day.to_string(),
         date_label: eff_date_label,
         district: if uniq_dists.len() == 1 {
             uniq_dists[0].clone()
@@ -247,6 +310,7 @@ pub fn build_combo_from_events(
         },
         districts: uniq_dists,
         cross_district,
+        cross_day,
         district_note,
         weather_summary,
         weather_tip,
@@ -254,6 +318,11 @@ pub fn build_combo_from_events(
         items,
         share_text,
     }
+}
+
+fn fmt_cn_day(d: NaiveDate) -> String {
+    let wd_cn = ["一", "二", "三", "四", "五", "六", "日"];
+    format!("{}/{}（{}）", d.month(), d.day(), wd_cn[d.weekday().num_days_from_monday() as usize])
 }
 
 pub fn suggest_weekend_combo(
@@ -265,35 +334,101 @@ pub fn suggest_weekend_combo(
     offset: usize,
     today_opt: Option<NaiveDate>,
 ) -> ComboPlanResponse {
+    suggest_weekend_combo_for_day(
+        events,
+        city,
+        weather_info,
+        prefer_district,
+        max_items,
+        offset,
+        today_opt,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn suggest_weekend_combo_for_day(
+    events: &[Event],
+    city: &str,
+    weather_info: Option<&WeekendWeather>,
+    prefer_district: Option<&str>,
+    max_items: usize,
+    offset: usize,
+    today_opt: Option<NaiveDate>,
+    target_day: Option<&str>,
+) -> ComboPlanResponse {
     let today = today_opt.unwrap_or_else(|| Local::now().date_naive());
     let groups = weekend_groups(today, 14);
     let w1_dates = groups
         .first()
         .map(|(_, ds)| ds.clone())
         .unwrap_or_else(|| vec![today]);
-    let w1_start = w1_dates[0];
-    let w1_end = *w1_dates.last().unwrap();
-    let wd_cn = ["一", "二", "三", "四", "五", "六", "日"];
-    let date_label = w1_dates
-        .iter()
-        .map(|d| format!("{}/{}（{}）", d.month(), d.day(), wd_cn[d.weekday().num_days_from_monday() as usize]))
-        .collect::<Vec<_>>()
-        .join(" · ");
-
     let yr = today.year();
-    let mut candidates: Vec<Event> = events
-        .iter()
-        .filter(|ev| {
-            let Some(sd) = parse_date(&ev.start_date, Some(yr)) else {
-                return false;
-            };
-            let ed = parse_date(&ev.end_date, Some(yr)).unwrap_or(sd);
-            sd <= w1_end && ed >= w1_start
-        })
-        .cloned()
-        .collect();
+
+    let events_on_date = |d: NaiveDate| -> Vec<Event> {
+        events
+            .iter()
+            .filter(|ev| {
+                let Some(sd) = parse_date(&ev.start_date, Some(yr)) else {
+                    return false;
+                };
+                let ed = parse_date(&ev.end_date, Some(yr)).unwrap_or(sd).max(sd);
+                sd <= d && ed >= d
+            })
+            .cloned()
+            .collect()
+    };
+
+    let sat_opt = w1_dates.iter().copied().find(|d| d.weekday() == Weekday::Sat);
+    let sun_opt = w1_dates.iter().copied().find(|d| d.weekday() == Weekday::Sun);
+
+    let (chosen_day_code, chosen_date, mut candidates) = match target_day.map(|s| s.trim().to_lowercase()).as_deref() {
+        Some("sat") => {
+            if let Some(d) = sat_opt.or_else(|| w1_dates.first().copied()) {
+                ("sat".to_string(), d, events_on_date(d))
+            } else {
+                ("sat".to_string(), today, Vec::new())
+            }
+        }
+        Some("sun") => {
+            if let Some(d) = sun_opt.or_else(|| w1_dates.last().copied()) {
+                ("sun".to_string(), d, events_on_date(d))
+            } else {
+                ("sun".to_string(), today, Vec::new())
+            }
+        }
+        _ => match (sat_opt, sun_opt) {
+            (Some(sat_d), Some(sun_d)) => {
+                let sat_evs = events_on_date(sat_d);
+                let sun_evs = events_on_date(sun_d);
+                if sun_evs.len() > sat_evs.len() {
+                    ("sun".to_string(), sun_d, sun_evs)
+                } else {
+                    ("sat".to_string(), sat_d, sat_evs)
+                }
+            }
+            (Some(d), None) => ("sat".to_string(), d, events_on_date(d)),
+            (None, Some(d)) => ("sun".to_string(), d, events_on_date(d)),
+            (None, None) => ("sat".to_string(), today, events_on_date(today)),
+        },
+    };
+
+    let date_label = fmt_cn_day(chosen_date);
+    if candidates.is_empty() && target_day.is_none() {
+        let w1_start = w1_dates[0];
+        let w1_end = *w1_dates.last().unwrap();
+        candidates = events
+            .iter()
+            .filter(|ev| {
+                let Some(sd) = parse_date(&ev.start_date, Some(yr)) else { return false };
+                let ed = parse_date(&ev.end_date, Some(yr)).unwrap_or(sd).max(sd);
+                sd <= w1_end && ed >= w1_start
+            })
+            .cloned()
+            .collect();
+    }
     if candidates.is_empty() {
-        candidates = events.to_vec();
+        return build_combo_with_day(&[], city, &chosen_day_code, &date_label, weather_info);
     }
 
     let rainy = weather_info.map(|w| w.rainy).unwrap_or(false);
@@ -313,9 +448,12 @@ pub fn suggest_weekend_combo(
     }
 
     let score_ev = |ev: &Event| -> f64 {
-        let g = genre_of(&ev.name, &ev.category);
+        let g = genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category);
         let ind = is_indoor_event(&ev.name, &ev.venue, g, &ev.category);
         let mut sc = 0.0;
+        if ev.category == "C" {
+            sc -= 1.5;
+        }
         if rainy {
             if ind == Some(true) {
                 sc += 4.0;
@@ -339,6 +477,17 @@ pub fn suggest_weekend_combo(
         sc
     };
 
+    // 先在桶内按得分排序，修复之前未排序直接取前 4 的 Bug
+    for evs in buckets.values_mut() {
+        evs.sort_by(|a, b| {
+            score_ev(b)
+                .partial_cmp(&score_ev(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.start_date.cmp(&b.start_date))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+
     let mut ordered_keys: Vec<String> = buckets.keys().cloned().collect();
     ordered_keys.sort_by(|ka, kb| {
         let pa = if prefer_district == Some(ka.as_str()) { 0 } else { 1 };
@@ -355,24 +504,17 @@ pub fn suggest_weekend_combo(
     });
 
     if ordered_keys.is_empty() {
-        return build_combo_from_events(&[], city, &date_label, weather_info);
+        return build_combo_with_day(&[], city, &chosen_day_code, &date_label, weather_info);
     }
 
     let mut pool: Vec<Vec<Event>> = Vec::new();
     for k in ordered_keys {
-        let mut evs = buckets.remove(&k).unwrap_or_default();
-        evs.sort_by(|a, b| {
-            score_ev(b)
-                .partial_cmp(&score_ev(a))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.start_date.cmp(&b.start_date))
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        let evs = buckets.remove(&k).unwrap_or_default();
 
         let mut picked: Vec<Event> = Vec::new();
         let mut seen_genres: HashSet<&'static str> = HashSet::new();
         for e in &evs {
-            let g = genre_of(&e.name, &e.category);
+            let g = genre_of_rich(&e.name, &e.venue, &e.note, &e.category);
             if seen_genres.contains(g) && evs.len() > max_items {
                 continue;
             }
@@ -408,5 +550,5 @@ pub fn suggest_weekend_combo(
     } else {
         pool[offset % pool.len()].clone()
     };
-    build_combo_from_events(&chosen, city, &date_label, weather_info)
+    build_combo_with_day(&chosen, city, &chosen_day_code, &date_label, weather_info)
 }

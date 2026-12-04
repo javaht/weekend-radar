@@ -11,15 +11,20 @@ use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 
 use crate::core::config::abspath;
-use crate::core::genre::genre_of;
+use crate::core::fetch::Fetcher;
+use crate::core::genre::genre_of_rich;
 use crate::core::geo::{amap_search_url, extract_district, is_indoor_event};
-use crate::core::models::{price_tier, price_tier_label, Event};
+use crate::core::llm::LLM;
+use crate::core::models::{configure_city, price_tier, price_tier_label, Event};
 use crate::core::render::build_layout;
 use crate::core::timerange::{event_weekend_dates, parse_date, weekend_groups};
 use crate::core::weather::{fetch_city_weather, summarize_weekend_weather};
+use crate::pipeline::fill_district;
 use crate::server::auth::require_write;
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
+use crate::sources::base::coerce_event;
+use crate::sources::html_sources::html_to_text_with_base;
 
 const ENDING_SOON_DAYS: i64 = 3;
 const NEW_DAYS: i64 = 3;
@@ -51,7 +56,7 @@ fn derived_tags(ev: &Event, today: NaiveDate) -> Vec<&'static str> {
 }
 
 fn serialize_event(ev: &Event, today: NaiveDate, city: &str, extra: Option<(&str, i64)>) -> Value {
-    let genre = genre_of(&ev.name, &ev.category);
+    let genre = genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category);
     let tier = price_tier(&ev.price_text, ev.is_free);
     let eff_city = if ev.extra.city.is_empty() { city } else { ev.extra.city.as_str() };
     let dist = if !ev.district.trim().is_empty() {
@@ -215,12 +220,12 @@ pub async fn get_grouped_events(State(st): State<AppState>, Query(q): Query<City
     .into_response()
 }
 
-pub async fn get_stats(State(st): State<AppState>) -> Response {
+pub async fn get_stats(State(st): State<AppState>, Query(q): Query<CityQuery>) -> Response {
     let base_city = st.get_cfg(None).get("radar", "city").to_string();
     let Ok(store) = st.open_store(None, &base_city) else {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
     };
-    Json(store.get_stats()).into_response()
+    Json(store.get_stats_for_city(q.city.as_deref())).into_response()
 }
 
 pub async fn get_weather(State(st): State<AppState>, Query(q): Query<CityQuery>) -> Response {
@@ -245,6 +250,7 @@ pub async fn get_weather(State(st): State<AppState>, Query(q): Query<CityQuery>)
 #[derive(Deserialize)]
 pub struct HealthQuery {
     pub limit_runs: Option<usize>,
+    pub city: Option<String>,
 }
 
 pub async fn get_sources_health(State(st): State<AppState>, Query(q): Query<HealthQuery>) -> Response {
@@ -253,13 +259,14 @@ pub async fn get_sources_health(State(st): State<AppState>, Query(q): Query<Heal
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
     };
     let lim = q.limit_runs.unwrap_or(10).clamp(1, 50);
-    Json(store.get_source_health(lim)).into_response()
+    Json(store.get_source_health_for_city(lim, q.city.as_deref())).into_response()
 }
 
 #[derive(Deserialize)]
 pub struct RunsQuery {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    pub city: Option<String>,
 }
 
 pub async fn list_runs(State(st): State<AppState>, Query(q): Query<RunsQuery>) -> Response {
@@ -267,7 +274,12 @@ pub async fn list_runs(State(st): State<AppState>, Query(q): Query<RunsQuery>) -
     let Ok(store) = st.open_store(None, &base_city) else {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
     };
-    Json(store.get_runs(q.limit.unwrap_or(20).clamp(1, 100), q.offset.unwrap_or(0))).into_response()
+    Json(store.get_runs_for_city(
+        q.limit.unwrap_or(20).clamp(1, 100),
+        q.offset.unwrap_or(0),
+        q.city.as_deref(),
+    ))
+    .into_response()
 }
 
 pub async fn list_reports(State(st): State<AppState>) -> Response {
@@ -319,7 +331,7 @@ fn resolve_report_path(out_dir: &FsPath, raw: &str) -> Result<PathBuf, (StatusCo
     }
     let valid_chars = trimmed
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !valid_chars {
         return Err((StatusCode::BAD_REQUEST, "文件名包含非法字符".into()));
     }
@@ -414,6 +426,133 @@ pub async fn batch_delete_reports(
         "ok": true,
         "deleted": deleted,
         "not_found": not_found,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ImportEventRequest {
+    pub url: Option<String>,
+    pub text: Option<String>,
+    pub city: Option<String>,
+}
+
+pub async fn import_events(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportEventRequest>,
+) -> Response {
+    if let Err((code, msg)) = require_write(&headers) {
+        return api_err(code, msg);
+    }
+    let raw_url = req.url.unwrap_or_default().trim().to_string();
+    let raw_text = req.text.unwrap_or_default().trim().to_string();
+    if raw_url.is_empty() && raw_text.is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "请至少输入活动网页 URL 或活动文案");
+    }
+    if !raw_url.is_empty() && !(raw_url.starts_with("http://") || raw_url.starts_with("https://")) {
+        return api_err(StatusCode::BAD_REQUEST, "URL 必须以 http:// 或 https:// 开头");
+    }
+
+    let base_city = st.get_cfg(None).get("radar", "city").to_string();
+    let cfg = st.get_cfg(req.city.as_deref());
+    let city_name = cfg.get("radar", "city").to_string();
+    configure_city(&city_name);
+    let log = st.log_fn();
+    let today = Local::now().date_naive();
+    let days = cfg.as_int("radar", "window_days", 30);
+    let window_end = today + chrono::Duration::days(days);
+
+    let mut combined_parts = Vec::new();
+    if !raw_url.is_empty() {
+        let fetcher = Fetcher::new(
+            0.5,
+            cfg.as_float("fetch", "timeout", 20.0),
+            2,
+            1.5,
+            cfg.csv_list("fetch", "allow_http"),
+            log.clone(),
+        );
+        let res = fetcher.get(&raw_url, None, None, false).await;
+        if res.ok && !res.text.is_empty() {
+            let page_txt = html_to_text_with_base(&res.text, &raw_url);
+            if !page_txt.is_empty() {
+                combined_parts.push(page_txt);
+            }
+        } else if raw_text.is_empty() {
+            let reason = if res.err.is_empty() { format!("HTTP {}", res.status) } else { res.err };
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!("抓取网页失败 ({reason})；建议直接复制活动全文粘贴到下方文本框导入"),
+            );
+        }
+    }
+    if !raw_text.is_empty() {
+        combined_parts.push(raw_text.clone());
+    }
+    let payload_text = combined_parts.join("\n\n");
+    if payload_text.chars().count() < 12 {
+        return api_err(StatusCode::BAD_REQUEST, "有效文本过短，无法提取活动信息");
+    }
+
+    let mut llm = LLM::new(&cfg, log.clone());
+    let lr = llm
+        .extract_events(
+            &payload_text,
+            "manual",
+            &today.format("%Y-%m-%d").to_string(),
+            &window_end.format("%Y-%m-%d").to_string(),
+            "A",
+            &raw_url,
+        )
+        .await;
+    if !lr.ok {
+        return api_err(
+            StatusCode::BAD_GATEWAY,
+            format!("LLM 提取失败: {}（请检查「配置渠道 → LLM」配置）", lr.err),
+        );
+    }
+
+    let fallback_u = if raw_url.is_empty() { "" } else { raw_url.as_str() };
+    let mut parsed_events = Vec::new();
+    for item in &lr.items {
+        if let Some(mut ev) = coerce_event(item, "manual", "A", fallback_u) {
+            ev.extra.city = city_name.clone();
+            fill_district(&mut ev, Some(&city_name));
+            parsed_events.push(ev);
+        }
+    }
+    if parsed_events.is_empty() {
+        return api_err(
+            StatusCode::BAD_REQUEST,
+            "未能从内容中识别出属于当前城市且未过期的有效活动（需含名称与开始日期）",
+        );
+    }
+
+    let today_iso = today.format("%Y-%m-%d").to_string();
+    let mut saved = Vec::new();
+    {
+        let Ok(mut store) = st.open_store(Some(&cfg), &base_city) else {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
+        };
+        for mut ev in parsed_events {
+            match store.insert_manual_event(&ev, &today_iso, &city_name) {
+                Ok(id) => {
+                    ev.extra.db_id = Some(id);
+                    saved.push(serialize_event(&ev, today, &city_name, None));
+                }
+                Err(e) => {
+                    return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("入库失败: {e}"));
+                }
+            }
+        }
+    }
+    log(&format!("手动导入 {city_name} 活动 {} 条", saved.len()));
+    Json(json!({
+        "ok": true,
+        "city": city_name,
+        "count": saved.len(),
+        "items": saved,
     }))
     .into_response()
 }

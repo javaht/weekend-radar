@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Weekend Radar — 周末活动雷达</title>
-  <meta name="description" content="多城市线下活动情报与差分引擎。零重型框架 Python 实现，支持 13 城预设、主流 AI Provider 与 7 大 Webhook 交付渠道。" />
+  <meta name="description" content="多城市线下活动情报与差分引擎。Rust 原生单二进制全栈实现，自带 Web 控制台、顺路约伴、iCalendar/RSS 订阅与 MCP Server，支持 13 城预设、主流 AI Provider 与 7 大 Webhook 交付渠道。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -1034,7 +1034,7 @@
 
       <!-- Quick Copy CLI Pill -->
       <div class="quick-cmd-bar">
-        <code id="hero-cmd-text">$ python3 run.py <span class="hl">--city</span> 北京 <span class="hl">--provider</span> deepseek <span class="hl">--channel</span> feishu <span class="hl">--run</span></code>
+        <code id="hero-cmd-text">$ ./weekend-radar <span class="hl">--city</span> 北京 <span class="hl">--provider</span> deepseek <span class="hl">--channel</span> feishu <span class="hl">--run</span></code>
         <button class="btn-pill-copy" id="hero-copy-btn" data-magnetic>复制命令</button>
       </div>
     </div>
@@ -1047,7 +1047,7 @@
           <h2 class="sec-title">点选即生成，开箱即部署。</h2>
         </div>
         <p class="sec-desc">
-          内置 13 座城市行政区划与子域名预设、9 家主流大模型服务商及 7 种即时通讯轻量 Webhook 模板。
+          Rust 原生单二进制（Axum + SQLite + Vue 3 Web 控制台），内置 13 城预设、顺路约伴行程、.ics 日历 / RSS 订阅、MCP Server 与 7 种即时通讯轻量 Webhook 模板。
         </p>
       </div>
 
@@ -2049,7 +2049,7 @@
       document.getElementById("hud-nodes").textContent = `${c.nodes} Active Signals`;
 
       document.getElementById("hero-cmd-text").innerHTML =
-        `$ python3 run.py <span class="hl">--city</span> ${state.city} <span class="hl">--provider</span> ${state.provider} <span class="hl">--channel</span> ${chStr} <span class="hl">--run</span>`;
+        `$ ./weekend-radar <span class="hl">--city</span> ${state.city} <span class="hl">--provider</span> ${state.provider} <span class="hl">--channel</span> ${chStr} <span class="hl">--run</span>`;
 
       document.getElementById("st-city-meta").textContent = `${state.city} · ${c.adcode}`;
       document.getElementById("st-prov-meta").textContent = p.model;
@@ -2065,25 +2065,27 @@
 `# 1. 构建镜像
 docker build -t weekend-radar .
 
-# 2. 运行容器（${state.city} · ${state.provider} · 推送至 ${chStr}）
-docker run --rm \\
+# 2. 启动常驻 Web 控制台 + 定时任务（推荐）
+docker run -d --name weekend-radar \\
+  -p 8000:8000 \\
   -v $(pwd)/data:/app/data \\
   -e RADAR_CITY=${state.city} \\
   -e RADAR_LLM_PROVIDER=${state.provider} \\
 ${keyLine}  -e RADAR_PUSH_CHANNEL=${chStr} \\
 ${envLines}
-  weekend-radar --run`;
+  weekend-radar --serve --host 0.0.0.0 --port 8000`;
       } else if (state.tab === "cli") {
         const exp = p.env ? `export ${p.env}="sk-your-key"\n` : "";
         out =
-`# 1. 探测数据源健康度与模型协议
-${exp}python3 run.py --city ${state.city} --provider ${state.provider} --probe
+`# 1. 编译 Rust 单二进制
+cargo build --release
 
-# 2. 只读试跑（不写库、不推送）
-python3 run.py --city ${state.city} --provider ${state.provider} --plan
+# 2. 探测数据源健康度与模型协议
+${exp}./target/release/weekend-radar --city ${state.city} --provider ${state.provider} --probe
 
-# 3. 正式运行并按需推送
-python3 run.py --city ${state.city} --provider ${state.provider} --channel ${chStr} --run`;
+# 3. 正式运行并按需推送（或启动 --serve Web 控制台 / --mcp）
+./target/release/weekend-radar --city ${state.city} --provider ${state.provider} --channel ${chStr} --run
+./target/release/weekend-radar --serve`;
       } else {
         out =
 `[radar]
@@ -2160,7 +2162,7 @@ ${iniLines}`;
     }
 
     setupCopy("hero-copy-btn", () =>
-      `python3 run.py --city ${state.city} --provider ${state.provider} --channel ${state.channels.join(",")} --run`
+      `./target/release/weekend-radar --city ${state.city} --provider ${state.provider} --channel ${state.channels.join(",")} --run`
     );
     setupCopy("st-copy-btn", () =>
       document.getElementById("st-code-output").textContent

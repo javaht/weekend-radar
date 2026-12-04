@@ -3,7 +3,8 @@
 use md5::{Digest, Md5};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::{OnceLock, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::core::config::{get_city_preset, normalize_city_name};
 
@@ -20,8 +21,8 @@ pub fn price_tier_label(tier: &str) -> &'static str {
     }
 }
 
-struct CityNormState {
-    city: String,
+pub struct CityNormState {
+    pub city: String,
     city_prefix_re: Regex,
     noise_tags_re: Regex,
     suffix_city_re: Regex,
@@ -64,22 +65,46 @@ fn compile_city_state(city_name: &str, explicit_aliases: Option<&[(String, Strin
     }
 }
 
-fn city_state() -> &'static RwLock<CityNormState> {
-    static STATE: OnceLock<RwLock<CityNormState>> = OnceLock::new();
-    STATE.get_or_init(|| RwLock::new(compile_city_state("北京", None)))
+fn city_norm_cache() -> &'static RwLock<HashMap<String, Arc<CityNormState>>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Arc<CityNormState>>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut m = HashMap::new();
+        m.insert("北京".to_string(), Arc::new(compile_city_state("北京", None)));
+        RwLock::new(m)
+    })
+}
+
+fn default_city_lock() -> &'static RwLock<String> {
+    static DEF: OnceLock<RwLock<String>> = OnceLock::new();
+    DEF.get_or_init(|| RwLock::new("北京".to_string()))
+}
+
+pub fn get_city_norm_state(city_name: &str) -> Arc<CityNormState> {
+    let c = normalize_city_name(city_name);
+    if let Ok(r) = city_norm_cache().read() {
+        if let Some(st) = r.get(&c) {
+            return st.clone();
+        }
+    }
+    let st = Arc::new(compile_city_state(&c, None));
+    if let Ok(mut w) = city_norm_cache().write() {
+        return w.entry(c).or_insert_with(|| st.clone()).clone();
+    }
+    st
 }
 
 pub fn configure_city(city_name: &str) {
-    let st = compile_city_state(city_name, None);
-    if let Ok(mut w) = city_state().write() {
-        *w = st;
+    let c = normalize_city_name(city_name);
+    let _ = get_city_norm_state(&c);
+    if let Ok(mut w) = default_city_lock().write() {
+        *w = c;
     }
 }
 
 pub fn current_city() -> String {
-    city_state()
+    default_city_lock()
         .read()
-        .map(|r| r.city.clone())
+        .map(|r| r.clone())
         .unwrap_or_else(|_| "北京".to_string())
 }
 
@@ -103,6 +128,32 @@ fn venue_punct_re() -> &'static Regex {
 fn price_num_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\d+(?:\.\d+)?").unwrap())
+}
+
+fn price_non_money_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)满\s*\d+(?:\.\d+)?\s*减\s*\d+(?:\.\d+)?|立减\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:日|天|人|场|次|期|届|折|岁|号|月|年|小时|h|份|张)").unwrap()
+    })
+}
+
+fn price_currency_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:[¥￥]|rmb)\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*元").unwrap())
+}
+
+fn district_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:东城|西城|朝阳|海淀|丰台|石景山|顺义|大兴|通州|昌平|怀柔|平谷|密云|延庆|门头沟|房山|黄浦|徐汇|长宁|静安|普陀|虹口|杨浦|闵行|宝山|嘉定|浦东新|松江|青浦|奉贤|金山|崇明|罗湖|福田|南山|龙岗|龙华|坪山|光明|盐田|大鹏新|天河|海珠|越秀|荔湾|白云|番禺|黄埔|花都|南沙|上城|下城|江干|拱墅|西湖|滨江|萧山|余杭|临平|钱塘|富阳|锦江|青羊|金牛|武侯|成华|龙泉驿|双流|郫都|天府新|高新)(?:区|新区)").unwrap()
+    })
+}
+
+fn branch_hall_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(顺义馆|朝阳馆|通州馆|大兴馆|亦庄馆|新馆|老馆|东馆|西馆|南馆|北馆|主馆|分馆)").unwrap()
+    })
 }
 
 fn institution_prefix_re() -> &'static Regex {
@@ -143,13 +194,14 @@ fn strip_leading_zeros(input: &str) -> String {
     out
 }
 
-pub fn normalize_venue(venue: &str) -> String {
+pub fn normalize_venue_for_city(venue: &str, city: &str) -> String {
     let raw = venue.trim();
     if raw.is_empty() {
         return String::new();
     }
-    let st = city_state().read().unwrap();
+    let st = get_city_norm_state(city);
     let s = st.city_prefix_re.replace(raw, "");
+    let s = district_prefix_re().replace(&s, "");
     let s = venue_noise_re().replace_all(&s, "");
     let s = venue_punct_re().replace_all(&s, "").to_lowercase();
     let mut out = s;
@@ -159,20 +211,50 @@ pub fn normalize_venue(venue: &str) -> String {
     out
 }
 
-pub fn venue_same(a: &str, b: &str) -> bool {
-    let na = normalize_venue(a);
-    let nb = normalize_venue(b);
+pub fn normalize_venue(venue: &str) -> String {
+    normalize_venue_for_city(venue, &current_city())
+}
+
+pub fn venue_same_for_city(a: &str, b: &str, city: &str) -> bool {
+    let na = normalize_venue_for_city(a, city);
+    let nb = normalize_venue_for_city(b, city);
     if na.is_empty() || nb.is_empty() {
         return true;
     }
-    na.starts_with(&nb) || nb.starts_with(&na)
+    let ba = branch_hall_re().find(&na).map(|m| m.as_str());
+    let bb = branch_hall_re().find(&nb).map(|m| m.as_str());
+    if let (Some(x), Some(y)) = (ba, bb) {
+        if x != y {
+            return false;
+        }
+    }
+    if na.starts_with(&nb) || nb.starts_with(&na) {
+        return true;
+    }
+    let min_chars = na.chars().count().min(nb.chars().count());
+    min_chars >= 4 && (na.contains(&nb) || nb.contains(&na))
+}
+
+pub fn venue_same(a: &str, b: &str) -> bool {
+    venue_same_for_city(a, b, &current_city())
 }
 
 pub fn price_anchor(price_text: &str) -> String {
-    let mut nums: Vec<f64> = price_num_re()
-        .find_iter(price_text)
-        .filter_map(|m| m.as_str().parse::<f64>().ok())
+    let cleaned = price_non_money_re().replace_all(price_text, " ");
+    let mut nums: Vec<f64> = price_currency_re()
+        .captures_iter(&cleaned)
+        .filter_map(|cap| {
+            cap.get(1)
+                .or_else(|| cap.get(2))
+                .and_then(|m| m.as_str().parse::<f64>().ok())
+        })
         .collect();
+    if nums.is_empty() {
+        nums = price_num_re()
+            .find_iter(&cleaned)
+            .filter_map(|m| m.as_str().parse::<f64>().ok())
+            .collect();
+    }
     if nums.is_empty() {
         return String::new();
     }
@@ -226,18 +308,22 @@ pub fn price_tier(price_text: &str, is_free: Option<bool>) -> &'static str {
     }
 }
 
-pub fn normalize_name(name: &str) -> String {
+pub fn normalize_name_for_city(name: &str, city: &str) -> String {
     let raw = name.trim();
     if raw.is_empty() {
         return String::new();
     }
-    let st = city_state().read().unwrap();
+    let st = get_city_norm_state(city);
     let s = st.noise_tags_re.replace_all(raw, "");
     let s = st.suffix_city_re.replace(&s, "");
     let s = st.city_prefix_re.replace(&s, "");
     let s = institution_prefix_re().replace(&s, "");
     let s = strip_re().replace_all(&s, "").to_lowercase();
     strip_leading_zeros(&s)
+}
+
+pub fn normalize_name(name: &str) -> String {
+    normalize_name_for_city(name, &current_city())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -313,19 +399,49 @@ impl Event {
         self
     }
 
-    pub fn name_norm(&self) -> String {
-        normalize_name(&self.name)
+    pub fn name_norm_for_city(&self, city: &str) -> String {
+        let eff = if !self.extra.city.is_empty() {
+            self.extra.city.as_str()
+        } else {
+            city
+        };
+        normalize_name_for_city(&self.name, eff)
     }
 
-    /// 变更指纹 —— 只放「实质」字段（不含 district/cover_url），保证老库升级不误报。
-    pub fn fingerprint(&self) -> String {
-        let v_norm: String = normalize_venue(&self.venue).chars().take(6).collect();
+    pub fn name_norm(&self) -> String {
+        self.name_norm_for_city(&current_city())
+    }
+
+    fn venue_fp_key(venue: &str, city: &str) -> String {
+        let nv = normalize_venue_for_city(venue, city);
+        if let Some(m) = branch_hall_re().find(&nv) {
+            let branch = m.as_str();
+            let base: String = nv.replace(branch, "").chars().take(8).collect();
+            return format!("{base}{branch}");
+        }
+        nv.chars().take(8).collect()
+    }
+
+    /// 变更指纹 —— 只放「实质」字段（不含 district/cover_url），保留分馆标识防止跨馆改址漏报。
+    pub fn fingerprint_for_city(&self, city: &str) -> String {
+        let eff = if !self.extra.city.is_empty() {
+            self.extra.city.as_str()
+        } else {
+            city
+        };
+        let v_norm = Self::venue_fp_key(&self.venue, eff);
+        let free_tag = match self.is_free {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "",
+        };
         let raw = format!(
-            "{}|{}|{}|{}|{}",
-            self.name_norm(),
+            "{}|{}|{}|{}|{}|{}",
+            self.name_norm_for_city(eff),
             self.start_date,
             self.end_date,
             price_anchor(&self.price_text),
+            free_tag,
             v_norm
         );
         let mut hasher = Md5::new();
@@ -333,6 +449,10 @@ impl Event {
         let res = hasher.finalize();
         let hex: String = res.iter().map(|b| format!("{b:02x}")).collect();
         hex.chars().take(16).collect()
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.fingerprint_for_city(&current_city())
     }
 }
 

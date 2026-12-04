@@ -22,7 +22,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-ENV TZ=Asia/Shanghai
+ENV TZ=Asia/Shanghai \
+    RADAR_CONFIG_DIR=/app/data/config
 
 WORKDIR /app
 
@@ -30,9 +31,13 @@ COPY --from=builder /src/target/release/weekend-radar /app/weekend-radar
 COPY --from=web /web/dist /app/web/dist
 COPY config.ini /app/config.ini
 COPY docs /app/docs
-RUN mkdir -p /app/data/reports
+RUN mkdir -p /app/data/reports /app/data/config
 
 VOLUME ["/app/data"]
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000 && printf "GET /api/health HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && grep -q "\"status\":\"ok\"" <&3'
 
 ENTRYPOINT ["/app/weekend-radar"]
 CMD ["--plan"]

@@ -1,6 +1,6 @@
 //! SQLite 状态库 + 差分引擎 —— 与已有 data/radar.sqlite 100% 表结构兼容。
 
-use chrono::NaiveDate;
+use chrono::{Duration, Local, NaiveDate};
 use rusqlite::{params, Connection, Row};
 use serde::Serialize;
 use serde_json::Value;
@@ -8,9 +8,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
+use crate::core::config::city_presets_list;
 use crate::core::fetch::LogFn;
+use crate::core::genre::genre_of_rich;
 use crate::core::geo::extract_district;
-use crate::core::models::{price_anchor, price_tier, tri_from_db, tri_to_db, venue_same, Event};
+use crate::core::models::{
+    price_anchor, price_tier, tri_from_db, tri_to_db, venue_same_for_city, Event,
+};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS events(
@@ -45,6 +49,7 @@ CREATE INDEX IF NOT EXISTS ix_events_status ON events(status);
 CREATE TABLE IF NOT EXISTS runs(
   id        INTEGER PRIMARY KEY AUTOINCREMENT,
   run_date  TEXT,
+  city      TEXT DEFAULT '',
   total     INTEGER,
   added     INTEGER,
   changed   INTEGER,
@@ -225,6 +230,7 @@ pub struct ChangedItem {
 pub struct DiffReport {
     pub new: Vec<Event>,
     pub changed: Vec<ChangedItem>,
+    pub pending_urgent: Vec<ChangedItem>,
     pub gone: Vec<DbEventRow>,
     pub unchanged: usize,
 }
@@ -255,6 +261,7 @@ pub struct Store {
     pub default_city: String,
     pub gone_after: i64,
     pub stable_sources: HashSet<String>,
+    pub stable_confirm_runs: i64,
     pub confirm_runs: i64,
     pub conn: Connection,
 }
@@ -276,23 +283,65 @@ impl Store {
         let conn = Connection::open(path)?;
         let path_str = path.to_string_lossy().into_owned();
         let def_city = default_city.trim().to_string();
+        let conf = confirm_runs.max(1);
         let st = Self {
             path: path_str,
             log,
             default_city: def_city.clone(),
             gone_after: gone_after.max(1),
             stable_sources: stable_sources.iter().cloned().collect(),
-            confirm_runs: confirm_runs.max(1),
+            stable_confirm_runs: conf,
+            confirm_runs: conf,
             conn,
         };
         st.ensure_schema()?;
         if !def_city.is_empty() {
-            st.conn.execute(
-                "UPDATE events SET city=? WHERE city IS NULL OR city=''",
-                params![def_city],
-            )?;
+            let mut blank_rows: Vec<(i64, String, String)> = Vec::new();
+            if let Ok(mut stmt) = st
+                .conn
+                .prepare("SELECT id, name, venue FROM events WHERE city IS NULL OR city=''")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    ))
+                }) {
+                    for x in rows.flatten() {
+                        blank_rows.push(x);
+                    }
+                }
+            }
+            for (eid, ename, evenue) in blank_rows {
+                let mut guessed = def_city.clone();
+                let mut hits = Vec::new();
+                for p in city_presets_list() {
+                    if p.name == def_city {
+                        continue;
+                    }
+                    if evenue.contains(&p.name)
+                        || ename.contains(&format!("{}·", p.name))
+                        || ename.contains(&format!("{}站", p.name))
+                    {
+                        hits.push(p.name.clone());
+                    }
+                }
+                if hits.len() == 1 {
+                    guessed = hits.remove(0);
+                }
+                let _ = st.conn.execute(
+                    "UPDATE events SET city=? WHERE id=? AND (city IS NULL OR city='')",
+                    params![guessed, eid],
+                );
+            }
         }
         Ok(st)
+    }
+
+    pub fn with_stable_confirm(mut self, n: i64) -> Self {
+        self.stable_confirm_runs = n.max(1);
+        self
     }
 
     fn ensure_schema(&self) -> rusqlite::Result<()> {
@@ -312,6 +361,7 @@ impl Store {
         ] {
             let _ = self.conn.execute(&format!("ALTER TABLE events ADD COLUMN {col}"), []);
         }
+        let _ = self.conn.execute("ALTER TABLE runs ADD COLUMN city TEXT DEFAULT ''", []);
         let _ = self.conn.execute("DROP INDEX IF EXISTS ux_events", []);
         let _ = self.conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_events ON events(name_norm, IFNULL(start_date,''), IFNULL(end_date,''), IFNULL(city,''))",
@@ -321,12 +371,24 @@ impl Store {
             "CREATE INDEX IF NOT EXISTS ix_events_city ON events(city)",
             [],
         );
+        let _ = self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_runs_city ON runs(city)",
+            [],
+        );
         init_set.insert(self.path.clone());
         Ok(())
     }
 
-    fn key_of(ev: &Event) -> (String, String, String) {
-        (ev.name_norm(), ev.start_date.clone(), ev.end_date.clone())
+    fn today_iso() -> String {
+        Local::now().date_naive().format("%Y-%m-%d").to_string()
+    }
+
+    fn key_of(ev: &Event, city: &str) -> (String, String, String) {
+        (
+            ev.name_norm_for_city(city),
+            ev.start_date.clone(),
+            ev.end_date.clone(),
+        )
     }
 
     fn sources_of(ev: &Event) -> String {
@@ -337,7 +399,7 @@ impl Store {
         srcs.join(",")
     }
 
-    fn is_stable(&self, row: &DbEventRow) -> bool {
+    fn stable_srcs_of_row(&self, row: &DbEventRow) -> Vec<String> {
         let mut srcs: HashSet<String> = row
             .sources
             .split(',')
@@ -347,17 +409,31 @@ impl Store {
         if !row.source.is_empty() {
             srcs.insert(row.source.clone());
         }
-        srcs.iter().any(|s| self.stable_sources.contains(s))
+        srcs.into_iter()
+            .filter(|s| self.stable_sources.contains(s))
+            .collect()
     }
 
-    pub fn active_map(&self, city: Option<&str>) -> HashMap<(String, String, String), DbEventRow> {
+    fn is_stable(&self, row: &DbEventRow) -> bool {
+        !self.stable_srcs_of_row(row).is_empty()
+    }
+
+    fn is_event_stable(&self, ev: &Event) -> bool {
+        (!ev.source.is_empty() && self.stable_sources.contains(&ev.source))
+            || ev.extra.sources.iter().any(|s| self.stable_sources.contains(s))
+    }
+
+    pub fn active_map_on(
+        conn: &Connection,
+        city: Option<&str>,
+    ) -> HashMap<(String, String, String), DbEventRow> {
         let mut map = HashMap::new();
         let sql = if city.is_some_and(|c| !c.is_empty()) {
             "SELECT * FROM events WHERE status='active' AND city=?"
         } else {
             "SELECT * FROM events WHERE status='active'"
         };
-        let Ok(mut stmt) = self.conn.prepare(sql) else {
+        let Ok(mut stmt) = conn.prepare(sql) else {
             return map;
         };
         let rows_iter = if let Some(c) = city.filter(|c| !c.is_empty()) {
@@ -373,9 +449,12 @@ impl Store {
         map
     }
 
-    pub fn expire(&self, today_iso: &str) -> usize {
-        let n = self
-            .conn
+    pub fn active_map(&self, city: Option<&str>) -> HashMap<(String, String, String), DbEventRow> {
+        Self::active_map_on(&self.conn, city)
+    }
+
+    pub fn expire_on(&self, conn: &Connection, today_iso: &str) -> usize {
+        let n = conn
             .execute(
                 "UPDATE events SET status='expired' WHERE status='active' AND COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) < ?",
                 params![today_iso],
@@ -387,14 +466,19 @@ impl Store {
         n
     }
 
+    pub fn expire(&self, today_iso: &str) -> usize {
+        self.expire_on(&self.conn, today_iso)
+    }
+
     fn find_moved<'a>(
         ev: &Event,
+        city: &str,
         by_name: &'a HashMap<String, Vec<DbEventRow>>,
         claimed: &HashSet<i64>,
         round_keys: &HashSet<(String, String, String)>,
     ) -> Option<&'a DbEventRow> {
         let sd = NaiveDate::parse_from_str(&ev.start_date, "%Y-%m-%d").ok()?;
-        let cands = by_name.get(&ev.name_norm())?;
+        let cands = by_name.get(&ev.name_norm_for_city(city))?;
         let mut best: Option<(&DbEventRow, i64)> = None;
         for row in cands {
             if claimed.contains(&row.id) || round_keys.contains(&row.key()) {
@@ -411,10 +495,15 @@ impl Store {
         best.map(|(r, _)| r)
     }
 
-    fn insert_ev(&self, ev: &Event, today_iso: &str, city: &str) -> rusqlite::Result<()> {
-        let (nn, sd, ed) = Self::key_of(ev);
-        let dead_id: Option<i64> = self
-            .conn
+    fn insert_ev_on(
+        &self,
+        conn: &Connection,
+        ev: &Event,
+        today_iso: &str,
+        city: &str,
+    ) -> rusqlite::Result<i64> {
+        let (nn, sd, ed) = Self::key_of(ev, city);
+        let dead_id: Option<i64> = conn
             .query_row(
                 "SELECT id FROM events WHERE status!='active' AND name_norm=? AND IFNULL(start_date,'')=? AND IFNULL(end_date,'')=? AND IFNULL(city,'')=?",
                 params![nn, sd, ed, city],
@@ -450,17 +539,16 @@ impl Store {
                 city: city.to_string(),
                 status: String::new(),
             };
-            self.write_ev(&dummy, ev, today_iso, 0, city)?;
-            self.conn
-                .execute("UPDATE events SET first_seen=? WHERE id=?", params![today_iso, did])?;
-            return Ok(());
+            self.write_ev_on(conn, &dummy, ev, today_iso, 0, city)?;
+            conn.execute("UPDATE events SET first_seen=? WHERE id=?", params![today_iso, did])?;
+            return Ok(did);
         }
 
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO events(name,name_norm,start_date,end_date,venue,price_text,is_free,category,url,source,sources,deadline,has_goods,note,district,cover_url,fingerprint,first_seen,last_seen,city,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'active')",
             params![
                 ev.name,
-                ev.name_norm(),
+                nn,
                 ev.start_date,
                 ev.end_date,
                 ev.venue,
@@ -475,25 +563,26 @@ impl Store {
                 ev.note,
                 ev.district,
                 ev.cover_url,
-                ev.fingerprint(),
+                ev.fingerprint_for_city(city),
                 today_iso,
                 today_iso,
                 city,
             ],
         )?;
-        Ok(())
+        Ok(conn.last_insert_rowid())
     }
 
-    fn write_ev(
+    fn write_ev_on(
         &self,
+        conn: &Connection,
         old: &DbEventRow,
         ev: &Event,
         today_iso: &str,
         chg: i64,
         city: &str,
     ) -> rusqlite::Result<()> {
-        let (nn, sd, ed) = Self::key_of(ev);
-        self.conn.execute(
+        let (nn, sd, ed) = Self::key_of(ev, city);
+        conn.execute(
             "DELETE FROM events WHERE status!='active' AND id!=? AND name_norm=? AND IFNULL(start_date,'')=? AND IFNULL(end_date,'')=? AND IFNULL(city,'')=?",
             params![old.id, nn, sd, ed, city],
         )?;
@@ -507,11 +596,11 @@ impl Store {
         } else {
             old.cover_url.as_str()
         };
-        self.conn.execute(
+        conn.execute(
             "UPDATE events SET name=?,name_norm=?,start_date=?,end_date=?,venue=?,price_text=?,is_free=?,category=?,url=?,source=?,sources=?,deadline=?,has_goods=?,note=?,district=?,cover_url=?,fingerprint=?,city=?,last_seen=?,status='active',miss_count=0,key_chg_count=?,pending_fp=NULL WHERE id=?",
             params![
                 ev.name,
-                ev.name_norm(),
+                nn,
                 ev.start_date,
                 ev.end_date,
                 ev.venue,
@@ -526,7 +615,7 @@ impl Store {
                 ev.note,
                 district_val,
                 cover_val,
-                ev.fingerprint(),
+                ev.fingerprint_for_city(city),
                 city,
                 today_iso,
                 chg,
@@ -536,18 +625,55 @@ impl Store {
         Ok(())
     }
 
-    fn classify(old: &DbEventRow, ev: &Event) -> String {
+    fn classify(old: &DbEventRow, ev: &Event, city: &str) -> String {
         let mut kinds = Vec::new();
-        if !venue_same(&old.venue, &ev.venue) {
+        if !venue_same_for_city(&old.venue, &ev.venue, city) {
             kinds.push("改地址");
         }
-        if price_anchor(&old.price_text) != price_anchor(&ev.price_text) {
+        let old_anc = price_anchor(&old.price_text);
+        let new_anc = price_anchor(&ev.price_text);
+        if old_anc != new_anc {
+            if let (Ok(ov), Ok(nv)) = (old_anc.parse::<f64>(), new_anc.parse::<f64>()) {
+                if nv + 1e-6 < ov {
+                    kinds.push("降价");
+                } else {
+                    kinds.push("改价");
+                }
+            } else {
+                kinds.push("改价");
+            }
+        } else if old.is_free != ev.is_free {
             kinds.push("改价");
         }
-        if old.start_date != ev.start_date {
+        if old.start_date != ev.start_date || old.end_date != ev.end_date {
             kinds.push("改期");
         }
         kinds.join("+")
+    }
+
+    pub fn insert_manual_event(
+        &mut self,
+        ev: &Event,
+        today_iso: &str,
+        city: &str,
+    ) -> rusqlite::Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (nn, sd, ed) = Self::key_of(ev, city);
+        let existing: Option<DbEventRow> = tx
+            .query_row(
+                "SELECT * FROM events WHERE status='active' AND name_norm=? AND IFNULL(start_date,'')=? AND IFNULL(end_date,'')=? AND IFNULL(city,'')=?",
+                params![nn, sd, ed, city],
+                DbEventRow::from_row,
+            )
+            .ok();
+        let id = if let Some(old) = existing {
+            self.write_ev_on(&tx, &old, ev, today_iso, 0, city)?;
+            old.id
+        } else {
+            self.insert_ev_on(&tx, ev, today_iso, city)?
+        };
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn apply(
@@ -558,8 +684,9 @@ impl Store {
         source_stats: &[SourceStat],
         city: &str,
     ) -> rusqlite::Result<DiffReport> {
-        self.expire(today_iso);
-        let prev = self.active_map(if city.is_empty() { None } else { Some(city) });
+        let tx = self.conn.unchecked_transaction()?;
+        self.expire_on(&tx, today_iso);
+        let prev = Self::active_map_on(&tx, if city.is_empty() { None } else { Some(city) });
         let mut by_name: HashMap<String, Vec<DbEventRow>> = HashMap::new();
         for row in prev.values() {
             by_name
@@ -568,48 +695,70 @@ impl Store {
                 .push(row.clone());
         }
         let round_keys: HashSet<(String, String, String)> =
-            events.iter().map(Self::key_of).collect();
+            events.iter().map(|e| Self::key_of(e, city)).collect();
         let mut claimed: HashSet<i64> = HashSet::new();
+        let today_dt = NaiveDate::parse_from_str(today_iso, "%Y-%m-%d").ok();
 
         let mut report = DiffReport::default();
 
         for ev in events {
-            let k = Self::key_of(ev);
+            let k = Self::key_of(ev, city);
             let mut old_ref: Option<&DbEventRow> = prev.get(&k).filter(|r| !claimed.contains(&r.id));
             if old_ref.is_none() {
-                old_ref = Self::find_moved(ev, &by_name, &claimed, &round_keys);
+                old_ref = Self::find_moved(ev, city, &by_name, &claimed, &round_keys);
             }
 
             let Some(old) = old_ref else {
-                self.insert_ev(ev, today_iso, city)?;
+                self.insert_ev_on(&tx, ev, today_iso, city)?;
                 report.new.push(ev.clone());
                 continue;
             };
             claimed.insert(old.id);
 
-            let fp = ev.fingerprint();
+            let fp = ev.fingerprint_for_city(city);
             if old.fingerprint == fp {
-                self.write_ev(old, ev, today_iso, 0, city)?;
+                self.write_ev_on(&tx, old, ev, today_iso, 0, city)?;
                 report.unchanged += 1;
                 continue;
             }
+
+            let eff_confirm = if self.is_stable(old) || self.is_event_stable(ev) {
+                self.stable_confirm_runs
+            } else {
+                self.confirm_runs
+            };
 
             let chg = if old.pending_fp == fp {
                 old.key_chg_count + 1
             } else {
                 1
             };
-            if chg < self.confirm_runs {
-                self.conn.execute(
+            if chg < eff_confirm {
+                tx.execute(
                     "UPDATE events SET key_chg_count=?, pending_fp=?, last_seen=?, miss_count=0 WHERE id=?",
                     params![chg, fp, today_iso, old.id],
                 )?;
+                if let (Some(td), Ok(sd)) = (today_dt, NaiveDate::parse_from_str(&ev.start_date, "%Y-%m-%d")) {
+                    let gap = (sd - td).num_days();
+                    if (-1..=3).contains(&gap) {
+                        let raw_kind = Self::classify(old, ev, city);
+                        if !raw_kind.is_empty() {
+                            report.pending_urgent.push(ChangedItem {
+                                event: ev.clone(),
+                                old_venue: old.venue.clone(),
+                                old_price: old.price_text.clone(),
+                                old_start: old.start_date.clone(),
+                                kind: format!("疑似{raw_kind}(待确认)"),
+                            });
+                        }
+                    }
+                }
                 report.unchanged += 1;
                 continue;
             }
 
-            let kind = Self::classify(old, ev);
-            self.write_ev(old, ev, today_iso, 0, city)?;
+            let kind = Self::classify(old, ev, city);
+            self.write_ev_on(&tx, old, ev, today_iso, 0, city)?;
             if !kind.is_empty() {
                 report.changed.push(ChangedItem {
                     event: ev.clone(),
@@ -623,30 +772,49 @@ impl Store {
             }
         }
 
-        if all_sources_ok {
-            for row in prev.values() {
-                if claimed.contains(&row.id) {
-                    continue;
-                }
-                if !self.is_stable(row) {
-                    continue;
-                }
-                let misses = row.miss_count + 1;
-                if misses >= self.gone_after {
-                    self.conn.execute(
-                        "UPDATE events SET status='gone', miss_count=?, last_seen=? WHERE id=?",
-                        params![misses, today_iso, row.id],
-                    )?;
-                    report.gone.push(row.clone());
-                } else {
-                    self.conn.execute(
-                        "UPDATE events SET miss_count=? WHERE id=?",
-                        params![misses, row.id],
-                    )?;
-                }
+        let ok_sources: HashSet<&str> = source_stats
+            .iter()
+            .filter(|s| s.ok)
+            .map(|s| s.name.as_str())
+            .collect();
+        let use_per_source = !source_stats.is_empty();
+        let mut skipped_by_fail = 0usize;
+
+        for row in prev.values() {
+            if claimed.contains(&row.id) {
+                continue;
             }
-        } else if !prev.is_empty() {
-            (self.log)("  [警告] 有源失败, 本轮跳过「取消」判定, 避免误报");
+            let stable_srcs = self.stable_srcs_of_row(row);
+            if stable_srcs.is_empty() {
+                continue;
+            }
+            let can_judge = if all_sources_ok || !use_per_source {
+                true
+            } else {
+                stable_srcs.iter().any(|s| ok_sources.contains(s.as_str()))
+            };
+            if !can_judge {
+                skipped_by_fail += 1;
+                continue;
+            }
+            let misses = row.miss_count + 1;
+            if misses >= self.gone_after {
+                tx.execute(
+                    "UPDATE events SET status='gone', miss_count=?, last_seen=? WHERE id=?",
+                    params![misses, today_iso, row.id],
+                )?;
+                report.gone.push(row.clone());
+            } else {
+                tx.execute(
+                    "UPDATE events SET miss_count=? WHERE id=?",
+                    params![misses, row.id],
+                )?;
+            }
+        }
+        if skipped_by_fail > 0 {
+            (self.log)(&format!(
+                "  [警告] 有稳定源本轮失败, 已跳过 {skipped_by_fail} 条对应活动的「取消」判定, 避免误报"
+            ));
         }
 
         let ok_cnt = source_stats.iter().filter(|s| s.ok).count() as i64;
@@ -666,10 +834,11 @@ impl Store {
         )
         .unwrap_or_else(|_| "[]".to_string());
 
-        self.conn.execute(
-            "INSERT INTO runs(run_date,total,added,changed,gone,sources_ok,sources_fail,detail) VALUES(?,?,?,?,?,?,?,?)",
+        tx.execute(
+            "INSERT INTO runs(run_date,city,total,added,changed,gone,sources_ok,sources_fail,detail) VALUES(?,?,?,?,?,?,?,?,?)",
             params![
                 today_iso,
+                city,
                 events.len() as i64,
                 report.new.len() as i64,
                 report.changed.len() as i64,
@@ -679,11 +848,34 @@ impl Store {
                 detail_json,
             ],
         )?;
+        tx.commit()?;
 
         Ok(report)
     }
 
     pub fn last_run_date(&self) -> String {
+        self.last_run_date_for_city(None)
+    }
+
+    pub fn last_run_date_for_city(&self, city: Option<&str>) -> String {
+        if let Some(c) = city.filter(|s| !s.trim().is_empty()) {
+            let hit = self
+                .conn
+                .query_row(
+                    "SELECT run_date FROM runs WHERE city=? ORDER BY id DESC LIMIT 1",
+                    params![c.trim()],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if !hit.is_empty() {
+                return hit;
+            }
+            if c.trim() != self.default_city && !self.default_city.is_empty() {
+                return String::new();
+            }
+        }
         self.conn
             .query_row("SELECT run_date FROM runs ORDER BY id DESC LIMIT 1", [], |r| {
                 r.get::<_, Option<String>>(0)
@@ -705,23 +897,82 @@ impl Store {
     }
 
     pub fn get_active_events_as_objects(&self, city: Option<&str>) -> Vec<Event> {
-        let sql = if city.is_some_and(|c| !c.is_empty()) {
-            "SELECT * FROM events WHERE status='active' AND city=? ORDER BY start_date ASC"
+        let today = Self::today_iso();
+        let (sql, city_param) = if let Some(c) = city.filter(|c| !c.is_empty()) {
+            (
+                "SELECT * FROM events WHERE status='active' AND city=? AND (COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) = '' OR COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) >= ?) ORDER BY start_date ASC",
+                Some(c),
+            )
         } else {
-            "SELECT * FROM events WHERE status='active' ORDER BY start_date ASC"
+            (
+                "SELECT * FROM events WHERE status='active' AND (COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) = '' OR COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) >= ?) ORDER BY start_date ASC",
+                None,
+            )
         };
         let Ok(mut stmt) = self.conn.prepare(sql) else {
             return vec![];
         };
-        let iter = if let Some(c) = city.filter(|c| !c.is_empty()) {
-            stmt.query_map(params![c], DbEventRow::from_row)
+        let iter = if let Some(c) = city_param {
+            stmt.query_map(params![c, today], DbEventRow::from_row)
         } else {
-            stmt.query_map([], DbEventRow::from_row)
+            stmt.query_map(params![today], DbEventRow::from_row)
         };
         let Ok(rows) = iter else {
             return vec![];
         };
         rows.flatten().map(|r| r.to_event()).collect()
+    }
+
+    pub fn get_recently_gone_events(&self, city: Option<&str>, days: i64) -> Vec<Event> {
+        let cutoff = (Local::now().date_naive() - Duration::days(days.max(1)))
+            .format("%Y-%m-%d")
+            .to_string();
+        let (sql, city_param) = if let Some(c) = city.filter(|c| !c.is_empty()) {
+            (
+                "SELECT * FROM events WHERE status='gone' AND city=? AND last_seen >= ? ORDER BY last_seen DESC",
+                Some(c),
+            )
+        } else {
+            (
+                "SELECT * FROM events WHERE status='gone' AND last_seen >= ? ORDER BY last_seen DESC",
+                None,
+            )
+        };
+        let Ok(mut stmt) = self.conn.prepare(sql) else {
+            return vec![];
+        };
+        let iter = if let Some(c) = city_param {
+            stmt.query_map(params![c, cutoff], DbEventRow::from_row)
+        } else {
+            stmt.query_map(params![cutoff], DbEventRow::from_row)
+        };
+        let Ok(rows) = iter else {
+            return vec![];
+        };
+        rows.flatten().map(|r| r.to_event()).collect()
+    }
+
+    pub fn get_city_active_counts(&self) -> HashMap<String, i64> {
+        let today = Self::today_iso();
+        let mut out = HashMap::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT city, COUNT(*) FROM events WHERE status='active' AND IFNULL(city,'') != '' AND (COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) = '' OR COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) >= ?) GROUP BY city",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![today], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (c, cnt) in rows.flatten() {
+                    out.insert(c, cnt);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn get_available_cities(&self) -> Vec<String> {
+        let mut list: Vec<(String, i64)> = self.get_city_active_counts().into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list.into_iter().map(|(c, _)| c).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -746,6 +997,12 @@ impl Store {
         if let Some(st) = status.filter(|s| !s.is_empty()) {
             clauses.push("status = ?".into());
             params_vec.push(st.to_string().into());
+            if st == "active" {
+                clauses.push(
+                    "(COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) = '' OR COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) >= ?)".into(),
+                );
+                params_vec.push(Self::today_iso().into());
+            }
         }
         if let Some(c) = city.filter(|s| !s.is_empty()) {
             clauses.push("city = ?".into());
@@ -819,6 +1076,7 @@ impl Store {
                         let mut val = r.to_json_value();
                         val["price_tier"] = Value::String(tier.to_string());
                         val["district"] = Value::String(eff_dist);
+                        val["genre"] = Value::String(genre_of_rich(&r.name, &r.venue, &r.note, &r.category).to_string());
                         items.push(val);
                     }
                 }
@@ -850,7 +1108,22 @@ impl Store {
                 DbEventRow::from_row,
             ) {
                 for r in rows.flatten() {
-                    items.push(r.to_json_value());
+                    let eff_city = if !r.city.is_empty() {
+                        r.city.as_str()
+                    } else {
+                        city.unwrap_or(&self.default_city)
+                    };
+                    let eff_dist = if !r.district.trim().is_empty() {
+                        r.district.trim().to_string()
+                    } else {
+                        extract_district(eff_city, &r.venue, &r.note, &r.name, "")
+                    };
+                    let tier = price_tier(&r.price_text, r.is_free);
+                    let mut val = r.to_json_value();
+                    val["price_tier"] = Value::String(tier.to_string());
+                    val["district"] = Value::String(eff_dist);
+                    val["genre"] = Value::String(genre_of_rich(&r.name, &r.venue, &r.note, &r.category).to_string());
+                    items.push(val);
                 }
             }
         }
@@ -858,16 +1131,28 @@ impl Store {
     }
 
     pub fn get_runs(&self, limit: usize, offset: usize) -> Value {
-        let total: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
-            .unwrap_or(0);
+        self.get_runs_for_city(limit, offset, None)
+    }
+
+    pub fn get_runs_for_city(&self, limit: usize, offset: usize, city: Option<&str>) -> Value {
+        let city_filter = city.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let total: i64 = if let Some(c) = city_filter {
+            self.conn
+                .query_row("SELECT COUNT(*) FROM runs WHERE city=?", params![c], |r| r.get(0))
+                .unwrap_or(0)
+        } else {
+            self.conn
+                .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
+                .unwrap_or(0)
+        };
         let mut items = Vec::new();
-        if let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT id, run_date, total, added, changed, gone, sources_ok, sources_fail, detail FROM runs ORDER BY id DESC LIMIT ? OFFSET ?")
-        {
-            let res = stmt.query_map(params![limit.max(1) as i64, offset as i64], |r| {
+        let sql = if city_filter.is_some() {
+            "SELECT id, run_date, total, added, changed, gone, sources_ok, sources_fail, detail, IFNULL(city,'') FROM runs WHERE city=? ORDER BY id DESC LIMIT ? OFFSET ?"
+        } else {
+            "SELECT id, run_date, total, added, changed, gone, sources_ok, sources_fail, detail, IFNULL(city,'') FROM runs ORDER BY id DESC LIMIT ? OFFSET ?"
+        };
+        if let Ok(mut stmt) = self.conn.prepare(sql) {
+            let mapper = |r: &Row| -> rusqlite::Result<Value> {
                 let detail_str: String = r.get::<_, Option<String>>(8)?.unwrap_or_default();
                 let detail: Value = serde_json::from_str(&detail_str).unwrap_or(Value::String(detail_str));
                 Ok(serde_json::json!({
@@ -880,8 +1165,14 @@ impl Store {
                     "sources_ok": r.get::<_, Option<i64>>(6)?.unwrap_or(0),
                     "sources_fail": r.get::<_, Option<i64>>(7)?.unwrap_or(0),
                     "detail": detail,
+                    "city": r.get::<_, Option<String>>(9)?.unwrap_or_default(),
                 }))
-            });
+            };
+            let res = if let Some(c) = city_filter {
+                stmt.query_map(params![c, limit.max(1) as i64, offset as i64], mapper)
+            } else {
+                stmt.query_map(params![limit.max(1) as i64, offset as i64], mapper)
+            };
             if let Ok(rows) = res {
                 for x in rows.flatten() {
                     items.push(x);
@@ -892,30 +1183,55 @@ impl Store {
     }
 
     pub fn get_stats(&self) -> Value {
-        let (total, active, gone, expired): (i64, i64, i64, i64) = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='active' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='gone' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='expired' THEN 1 ELSE 0 END),0) FROM events",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .unwrap_or((0, 0, 0, 0));
-        let total_runs: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
-            .unwrap_or(0);
+        self.get_stats_for_city(None)
+    }
+
+    pub fn get_stats_for_city(&self, city: Option<&str>) -> Value {
+        let today = Self::today_iso();
+        let city_filter = city.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let (total, active, gone, expired): (i64, i64, i64, i64) = if let Some(c) = city_filter {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='active' AND (COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) = '' OR COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) >= ?) THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='gone' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='expired' OR (status='active' AND COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) != '' AND COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) < ?) THEN 1 ELSE 0 END),0) FROM events WHERE city=?",
+                    params![today, today, c],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap_or((0, 0, 0, 0))
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='active' AND (COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) = '' OR COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) >= ?) THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='gone' THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN status='expired' OR (status='active' AND COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) != '' AND COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) < ?) THEN 1 ELSE 0 END),0) FROM events",
+                    params![today, today],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap_or((0, 0, 0, 0))
+        };
+        let total_runs: i64 = if let Some(c) = city_filter {
+            self.conn
+                .query_row("SELECT COUNT(*) FROM runs WHERE city=?", params![c], |r| r.get(0))
+                .unwrap_or(0)
+        } else {
+            self.conn
+                .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
+                .unwrap_or(0)
+        };
         serde_json::json!({
+            "city": city_filter.unwrap_or(""),
             "total_events": total,
             "active_events": active,
             "gone_events": gone,
             "expired_events": expired,
             "total_runs": total_runs,
-            "last_run_date": self.last_run_date(),
+            "last_run_date": self.last_run_date_for_city(city_filter),
         })
     }
 
     pub fn get_source_health(&self, limit_runs: usize) -> SourceHealthReport {
-        let runs_val = self.get_runs(limit_runs.max(1), 0);
+        self.get_source_health_for_city(limit_runs, None)
+    }
+
+    pub fn get_source_health_for_city(&self, limit_runs: usize, city: Option<&str>) -> SourceHealthReport {
+        let runs_val = self.get_runs_for_city(limit_runs.max(1), 0, city);
         let runs_items = runs_val
             .get("items")
             .and_then(|v| v.as_array())

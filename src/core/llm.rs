@@ -181,7 +181,9 @@ pub fn build_models_url(base_url: &str, _mode: &str) -> Vec<String> {
 
 pub fn resolve_provider_config(cfg: &RadarConfig) -> (String, String, String, String, &'static ProviderPreset) {
     let raw_prov = cfg.get("llm", "provider").trim().to_lowercase();
-    let provider = if raw_prov.is_empty() || raw_prov == "local" {
+    let provider = if raw_prov.is_empty() {
+        "deepseek".to_string()
+    } else if raw_prov == "local" {
         "magic".to_string()
     } else {
         raw_prov
@@ -202,7 +204,7 @@ pub fn resolve_provider_config(cfg: &RadarConfig) -> (String, String, String, St
         } else {
             raw_model
         };
-        let mode = if raw_mode.is_empty() || raw_mode == "auto" {
+        let mode = if raw_mode.is_empty() {
             preset.mode.to_string()
         } else {
             raw_mode
@@ -253,7 +255,12 @@ pub fn load_key(cfg: &RadarConfig, log: &LogFn) -> String {
     if !preset.use_key_file && provider != "magic" {
         return String::new();
     }
-    let kf = cfg.get("llm", "key_file").trim();
+    let kf_raw = cfg.get("llm", "key_file").trim();
+    let kf = if kf_raw.is_empty() && provider == "magic" {
+        "~/.config/magpie/caller-keys.json"
+    } else {
+        kf_raw
+    };
     if kf.is_empty() {
         return String::new();
     }
@@ -759,12 +766,12 @@ impl LLM {
              规则:\n\
              1) 只抽取页面中明确出现的信息, 绝不编造。未知或为空的字段直接省略(不要输出 null)。\n\
              2) 日期统一成 YYYY-MM-DD。只保留在时间窗口内(未结束且 start_date<=窗口截止)的活动, 窗口外或已结束直接丢弃。\n\
-             3) category: A=展会/漫展/市集/快闪/博物馆特展/画展艺术展/音乐会/演唱会/舞蹈演出(不收戏剧/话剧); B=AI/开源/开发者/技术沙龙; C=大中型博览会(B2B)。\n\
-             4) is_free: 明确免费填 true; 有明确票价填 false; 不确定省略。\n\
-             5) has_goods: 页面提到周边/集章/赠品/纸质证书/管饭才填 true, 否则省略。\n\
-             6) 每条必须有 name 和 start_date, 缺任一则丢弃该条。\n\
-             7) 只要中国{}的活动, 其他城市丢弃。\n\
-             字段: name,start_date,end_date,venue,price_text,is_free,category,url,deadline,has_goods,note",
+             3) category: A=展会/漫展/市集/快闪/博物馆特展/画展艺术展/音乐会/演唱会/舞蹈/话剧/音乐剧/脱口秀/亲子/户外节庆; B=AI/开源/开发者/技术沙龙; C=大中型博览会(B2B)。\n\
+             4) url 与 cover_url: 若文本中出现 [活动名](具体URL), 务必填该条活动自己的详情/购票 URL, 不要填来源列表首页; 若活动附近有 [img:URL], 提取为 cover_url。\n\
+             5) 严禁抽取参观攻略/预约指南/实拍游记/签售券/加购券等非独立活动; 标题不要附带「被截断」说明或末尾省略号。\n\
+             6) is_free: 明确免费填 true; 有明确票价填 false; 不确定省略。has_goods: 页面明确提到周边/集章/赠品/纸质证书/管饭才填 true。\n\
+             7) 每条必须有 name 和 start_date, 缺任一则丢弃该条; 只要中国{}的活动, 其他城市丢弃。\n\
+             字段: name,start_date,end_date,venue,price_text,is_free,category,url,cover_url,deadline,has_goods,note",
             self.city
         );
         let src_label = if declared_url.is_empty() {

@@ -2,6 +2,7 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use futures::future::join_all;
 use hmac::{Hmac, Mac};
 use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE, USER_AGENT};
@@ -217,6 +218,75 @@ async fn send_pushdeer(
     }
 }
 
+fn md_link_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[([^\]]+)\]\((https?://[^)\s]+)\)").unwrap())
+}
+
+fn md_bold_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\*\*([^*]+)\*\*").unwrap())
+}
+
+fn md_heading_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^#{1,6}\s+(.+)$").unwrap())
+}
+
+fn html_esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn html_attr_esc(s: &str) -> String {
+    html_esc(s).replace('"', "&quot;")
+}
+
+pub fn md_to_telegram_html(title: &str, desp: &str) -> String {
+    let trimmed_body = truncate_chars(desp, 3200);
+    let mut lines = vec![format!("<b>{}</b>", html_esc(title)), String::new()];
+    for raw_line in trimmed_body.lines() {
+        let mut line = html_esc(raw_line);
+        if let Some(rest) = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("# ")) {
+            line = format!("<b>{}</b>", rest.trim());
+        } else if let Some(rest) = line.strip_prefix("&gt; ") {
+            line = format!("<i>{}</i>", rest.trim());
+        }
+        line = md_link_re()
+            .replace_all(&line, |caps: &regex::Captures| {
+                format!(
+                    "<a href=\"{}\">{}</a>",
+                    html_attr_esc(&caps[2]),
+                    &caps[1]
+                )
+            })
+            .into_owned();
+        line = md_bold_re().replace_all(&line, "<b>$1</b>").into_owned();
+        lines.push(line);
+    }
+    let out = lines.join("\n");
+    if out.chars().count() <= 4090 {
+        out
+    } else {
+        out.chars().take(4080).collect::<String>() + "\n…"
+    }
+}
+
+fn feishu_clean_md(desp: &str) -> String {
+    md_heading_re().replace_all(desp, "**$1**").into_owned()
+}
+
+fn feishu_template_for_title(title: &str) -> &'static str {
+    if title.contains("告警") || title.contains("失败") || title.contains("取消") {
+        "red"
+    } else if title.contains("精选") || title.contains("去哪儿") {
+        "purple"
+    } else {
+        "blue"
+    }
+}
+
 async fn send_feishu(
     cfg: &RadarConfig,
     title: &str,
@@ -231,16 +301,29 @@ async fn send_feishu(
         return PushResult::fail(0, String::new(), "未配置 push.feishu_webhook (或 push.webhook)", "feishu");
     }
     let secret = first_nonempty(&[pget(cfg, "feishu_secret"), pget(cfg, "secret")]);
+    let pub_url = pget(cfg, "public_url").trim_end_matches('/');
     let mut data = if push_type == "markdown" {
+        let mut elements = vec![json!({"tag": "markdown", "content": feishu_clean_md(desp)})];
+        if !pub_url.is_empty() {
+            elements.push(json!({
+                "tag": "action",
+                "actions": [{
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "打开 Web 控制台"},
+                    "type": "primary",
+                    "url": pub_url,
+                }]
+            }));
+        }
         json!({
             "msg_type": "interactive",
             "card": {
                 "config": {"wide_screen_mode": true},
                 "header": {
                     "title": {"tag": "plain_text", "content": title},
-                    "template": "blue",
+                    "template": feishu_template_for_title(title),
                 },
-                "elements": [{"tag": "markdown", "content": desp}],
+                "elements": elements,
             },
         })
     } else {
@@ -375,14 +458,16 @@ async fn send_dingtalk(
         dingtalk_signed_url(raw_url, secret)
     };
     let data = if push_type == "markdown" {
+        let md_txt = truncate_utf8_bytes(&format!("# {title}\n\n{desp}"), 18000);
         json!({
             "msgtype": "markdown",
-            "markdown": {"title": title, "text": format!("# {title}\n\n{desp}")},
+            "markdown": {"title": title, "text": md_txt},
         })
     } else {
+        let plain = truncate_utf8_bytes(&format!("{title}\n\n{desp}"), 18000);
         json!({
             "msgtype": "text",
-            "text": {"content": format!("{title}\n\n{desp}")},
+            "text": {"content": plain},
         })
     };
     let raw = serde_json::to_vec(&data).unwrap_or_default();
@@ -439,12 +524,22 @@ async fn send_bark(
         return PushResult::fail(0, String::new(), "未配置 push.bark_url 或 push.bark_key", "bark");
     };
 
+    let level = if title.contains("告警") || title.contains("取消") || title.contains("失败") {
+        "timeSensitive"
+    } else {
+        "active"
+    };
+    let pub_url = pget(cfg, "public_url").trim_end_matches('/');
     let mut data = json!({
         "title": title,
         "body": truncate_chars(desp, 4000),
         "group": "weekend-radar",
+        "level": level,
         "isArchive": 1,
     });
+    if !pub_url.is_empty() {
+        data["url"] = json!(pub_url);
+    }
     if push_type == "markdown" {
         data["markdown"] = json!(truncate_chars(desp, 4000));
     }
@@ -508,10 +603,11 @@ async fn send_telegram(
             "telegram",
         );
     }
-    let text = truncate_chars(&format!("{title}\n\n{desp}"), 4000);
+    let text = md_to_telegram_html(title, desp);
     let data = json!({
         "chat_id": chat_id,
         "text": text,
+        "parse_mode": "HTML",
         "disable_web_page_preview": true,
     });
     let raw = serde_json::to_vec(&data).unwrap_or_default();
@@ -645,29 +741,32 @@ pub async fn send_with_transport(
     let limit = cfg.as_int("push", "max_chars", 18000).max(500) as usize;
     let desp = truncate_chars(body, limit);
 
-    let mut results = Vec::new();
-    for ch in &channels {
-        let res = match ch.as_str() {
-            "pushdeer" => send_pushdeer(cfg, title, &desp, &push_type, timeout, log, transport).await,
-            "feishu" => send_feishu(cfg, title, &desp, &push_type, timeout, log, transport).await,
-            "wecom" => send_wecom(cfg, title, &desp, &push_type, timeout, log, transport).await,
-            "dingtalk" => send_dingtalk(cfg, title, &desp, &push_type, timeout, log, transport).await,
-            "bark" => send_bark(cfg, title, &desp, &push_type, timeout, log, transport).await,
-            "telegram" => send_telegram(cfg, title, &desp, &push_type, timeout, log, transport).await,
-            "serverchan" => send_serverchan(cfg, title, &desp, &push_type, timeout, log, transport).await,
-            _ => PushResult::fail(
-                0,
-                String::new(),
-                format!(
-                    "不支持的推送渠道 {:?}（可选: {}）",
+    let futs = channels.iter().map(|ch| {
+        let desp = desp.clone();
+        let push_type = push_type.clone();
+        async move {
+            match ch.as_str() {
+                "pushdeer" => send_pushdeer(cfg, title, &desp, &push_type, timeout, log, transport).await,
+                "feishu" => send_feishu(cfg, title, &desp, &push_type, timeout, log, transport).await,
+                "wecom" => send_wecom(cfg, title, &desp, &push_type, timeout, log, transport).await,
+                "dingtalk" => send_dingtalk(cfg, title, &desp, &push_type, timeout, log, transport).await,
+                "bark" => send_bark(cfg, title, &desp, &push_type, timeout, log, transport).await,
+                "telegram" => send_telegram(cfg, title, &desp, &push_type, timeout, log, transport).await,
+                "serverchan" => send_serverchan(cfg, title, &desp, &push_type, timeout, log, transport).await,
+                _ => PushResult::fail(
+                    0,
+                    String::new(),
+                    format!(
+                        "不支持的推送渠道 {:?}（可选: {}）",
+                        ch,
+                        SUPPORTED_CHANNELS.join(", ")
+                    ),
                     ch,
-                    SUPPORTED_CHANNELS.join(", ")
                 ),
-                ch,
-            ),
-        };
-        results.push(res);
-    }
+            }
+        }
+    });
+    let results = join_all(futs).await;
 
     if results.len() == 1 {
         return results.into_iter().next().unwrap();

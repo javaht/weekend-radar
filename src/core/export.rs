@@ -3,7 +3,7 @@
 use chrono::{Datelike, Duration, Local, Utc};
 use md5::{Digest, Md5};
 
-use crate::core::genre::{genre_label, genre_of};
+use crate::core::genre::{genre_label, genre_of_rich};
 use crate::core::geo::{amap_search_url, extract_district};
 use crate::core::models::Event;
 use crate::core::timerange::parse_date;
@@ -39,7 +39,12 @@ fn fold_ics_line(line: &str) -> String {
 }
 
 fn event_uid(ev: &Event, city: &str) -> String {
-    let raw = format!("{}|{}|{}|{}", city, ev.name_norm(), ev.start_date, ev.end_date);
+    if let Some(id) = ev.extra.db_id {
+        if id > 0 {
+            return format!("ev-{id}@weekend-radar");
+        }
+    }
+    let raw = format!("{}|{}", city, ev.name_norm_for_city(city));
     let mut h = Md5::new();
     h.update(raw.as_bytes());
     let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -60,6 +65,17 @@ fn price_desc(ev: &Event) -> String {
 }
 
 pub fn build_ics(events: &[Event], city: &str, cal_name: Option<&str>) -> String {
+    build_ics_with_options(events, &[], city, cal_name, false, 1)
+}
+
+pub fn build_ics_with_options(
+    events: &[Event],
+    cancelled: &[Event],
+    city: &str,
+    cal_name: Option<&str>,
+    exclude_longrun: bool,
+    alarm_days: i64,
+) -> String {
     let c = city.trim();
     let title = cal_name
         .map(String::from)
@@ -75,15 +91,29 @@ pub fn build_ics(events: &[Event], city: &str, cal_name: Option<&str>) -> String
         "METHOD:PUBLISH".to_string(),
         format!("X-WR-CALNAME:{}", ics_escape(&title)),
         "X-WR-TIMEZONE:Asia/Shanghai".to_string(),
+        "REFRESH-INTERVAL;VALUE=DURATION:PT12H".to_string(),
+        "X-PUBLISHED-TTL:PT12H".to_string(),
+        "BEGIN:VTIMEZONE".to_string(),
+        "TZID:Asia/Shanghai".to_string(),
+        "BEGIN:STANDARD".to_string(),
+        "DTSTART:19700101T000000".to_string(),
+        "TZOFFSETFROM:+0800".to_string(),
+        "TZOFFSETTO:+0800".to_string(),
+        "TZNAME:CST".to_string(),
+        "END:STANDARD".to_string(),
+        "END:VTIMEZONE".to_string(),
     ];
 
-    for ev in events {
+    let append_ev = |lines: &mut Vec<String>, ev: &Event, is_cancelled: bool| {
         let Some(sd) = parse_date(&ev.start_date, Some(today.year())) else {
-            continue;
+            return;
         };
         let mut ed = parse_date(&ev.end_date, Some(today.year())).unwrap_or(sd);
         if ed < sd {
             ed = sd;
+        }
+        if !is_cancelled && exclude_longrun && (ed - sd).num_days() > 14 {
+            return;
         }
         let dtend = ed + Duration::days(1);
 
@@ -92,7 +122,7 @@ pub fn build_ics(events: &[Event], city: &str, cal_name: Option<&str>) -> String
         } else {
             extract_district(c, &ev.venue, &ev.note, &ev.name, "")
         };
-        let g_label = genre_label(genre_of(&ev.name, &ev.category));
+        let g_label = genre_label(genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category));
         let map_url = amap_search_url(c, &ev.venue, &ev.name);
 
         let mut desc = vec![
@@ -125,14 +155,25 @@ pub fn build_ics(events: &[Event], city: &str, cal_name: Option<&str>) -> String
         } else {
             c
         };
-        let summary = if ev.name.is_empty() { "线下活动" } else { ev.name.as_str() };
+        let base_name = if ev.name.is_empty() { "线下活动" } else { ev.name.as_str() };
+        let summary = if is_cancelled {
+            format!("[已取消] {base_name}")
+        } else {
+            base_name.to_string()
+        };
 
         lines.push("BEGIN:VEVENT".into());
         lines.push(format!("UID:{}", event_uid(ev, c)));
         lines.push(format!("DTSTAMP:{dtstamp}"));
+        lines.push(format!("SEQUENCE:{}", if is_cancelled { 1 } else { 0 }));
+        lines.push(format!(
+            "STATUS:{}",
+            if is_cancelled { "CANCELLED" } else { "CONFIRMED" }
+        ));
         lines.push(format!("DTSTART;VALUE=DATE:{}", sd.format("%Y%m%d")));
         lines.push(format!("DTEND;VALUE=DATE:{}", dtend.format("%Y%m%d")));
-        lines.push(format!("SUMMARY:{}", ics_escape(summary)));
+        lines.push(format!("SUMMARY:{}", ics_escape(&summary)));
+        lines.push(format!("CATEGORIES:{}", ics_escape(g_label)));
         lines.push(format!("DESCRIPTION:{}", ics_escape(&desc.join("\n"))));
         if !loc.is_empty() {
             lines.push(format!("LOCATION:{}", ics_escape(loc)));
@@ -140,7 +181,21 @@ pub fn build_ics(events: &[Event], city: &str, cal_name: Option<&str>) -> String
         if !ev.url.is_empty() {
             lines.push(format!("URL:{}", ev.url));
         }
+        if !is_cancelled && alarm_days > 0 {
+            lines.push("BEGIN:VALARM".into());
+            lines.push("ACTION:DISPLAY".into());
+            lines.push(format!("DESCRIPTION:{}", ics_escape(&format!("即将开始：{base_name}"))));
+            lines.push(format!("TRIGGER:-P{alarm_days}D"));
+            lines.push("END:VALARM".into());
+        }
         lines.push("END:VEVENT".into());
+    };
+
+    for ev in events {
+        append_ev(&mut lines, ev, false);
+    }
+    for ev in cancelled {
+        append_ev(&mut lines, ev, true);
     }
 
     lines.push("END:VCALENDAR".into());
@@ -156,7 +211,33 @@ fn xml_escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn html_esc(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn cdata_safe(html: &str) -> String {
+    html.replace("]]>", "]]&gt;")
+}
+
+fn cover_mime(url: &str) -> &'static str {
+    let low = url.to_lowercase();
+    if low.contains(".png") {
+        "image/png"
+    } else if low.contains(".webp") {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    }
+}
+
 pub fn build_rss(events: &[Event], city: &str, site_url: &str) -> String {
+    build_rss_with_self(events, city, site_url, "")
+}
+
+pub fn build_rss_with_self(events: &[Event], city: &str, site_url: &str, self_url: &str) -> String {
     let c = city.trim();
     let title = if c.is_empty() {
         "周末活动雷达".to_string()
@@ -170,14 +251,23 @@ pub fn build_rss(events: &[Event], city: &str, site_url: &str) -> String {
     };
     let now_rfc = Utc::now().to_rfc2822();
 
+    let mut sorted: Vec<&Event> = events.iter().collect();
+    sorted.sort_by(|a, b| {
+        b.extra
+            .first_seen
+            .cmp(&a.extra.first_seen)
+            .then_with(|| a.start_date.cmp(&b.start_date))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
     let mut items_xml = Vec::new();
-    for ev in events.iter().take(100) {
+    for ev in sorted.into_iter().take(100) {
         let dist = if !ev.district.is_empty() {
             ev.district.clone()
         } else {
             extract_district(c, &ev.venue, &ev.note, &ev.name, "")
         };
-        let g_label = genre_label(genre_of(&ev.name, &ev.category));
+        let g_label = genre_label(genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category));
         let map_url = amap_search_url(c, &ev.venue, &ev.name);
         let guid = event_uid(ev, c);
         let ev_link = if ev.url.is_empty() { link } else { ev.url.as_str() };
@@ -188,22 +278,43 @@ pub fn build_rss(events: &[Event], city: &str, site_url: &str) -> String {
             ev.start_date.clone()
         };
 
-        let mut desc = vec![
-            format!("时间：{}", if span.is_empty() { "待定" } else { span.as_str() }),
-            format!("品类：{g_label}"),
-            format!("费用：{}", price_desc(ev)),
-        ];
-        if !dist.is_empty() {
-            desc.push(format!("区域：{dist}"));
+        let mut html_parts = Vec::new();
+        if !ev.cover_url.is_empty() {
+            html_parts.push(format!(
+                "<p><img src=\"{}\" alt=\"{}\" style=\"max-width:480px;border-radius:8px;\" /></p>",
+                html_esc(&ev.cover_url),
+                html_esc(&ev.name)
+            ));
         }
-        if !ev.venue.is_empty() {
-            desc.push(format!("场馆：{}", ev.venue));
+        html_parts.push(format!(
+            "<p><strong>时间：</strong>{}<br/><strong>品类：</strong>{}<br/><strong>费用：</strong>{}</p>",
+            html_esc(if span.is_empty() { "待定" } else { span.as_str() }),
+            html_esc(g_label),
+            html_esc(&price_desc(ev))
+        ));
+        if !dist.is_empty() || !ev.venue.is_empty() {
+            let loc = [dist.as_str(), ev.venue.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            html_parts.push(format!("<p><strong>地点：</strong>{}</p>", html_esc(&loc)));
+        }
+        if !ev.deadline.is_empty() {
+            html_parts.push(format!("<p><strong>报名截止：</strong>{}</p>", html_esc(&ev.deadline)));
         }
         if !ev.note.is_empty() {
-            desc.push(format!("看点：{}", ev.note));
+            html_parts.push(format!("<p><strong>看点：</strong>{}</p>", html_esc(&ev.note)));
+        }
+        let mut links = Vec::new();
+        if !ev.url.is_empty() {
+            links.push(format!("<a href=\"{}\">查看活动详情 / 购票</a>", html_esc(&ev.url)));
         }
         if !map_url.is_empty() {
-            desc.push(format!("高德地图：{map_url}"));
+            links.push(format!("<a href=\"{}\">高德地图导航</a>", html_esc(&map_url)));
+        }
+        if !links.is_empty() {
+            html_parts.push(format!("<p>{}</p>", links.join(" ｜ ")));
         }
 
         let pub_rfc = if !ev.extra.first_seen.is_empty() {
@@ -216,23 +327,40 @@ pub fn build_rss(events: &[Event], city: &str, site_url: &str) -> String {
             now_rfc.clone()
         };
 
+        let enclosure_xml = if !ev.cover_url.is_empty() {
+            format!(
+                "\n      <enclosure url=\"{}\" type=\"{}\" length=\"0\" />",
+                xml_escape(&ev.cover_url),
+                cover_mime(&ev.cover_url)
+            )
+        } else {
+            String::new()
+        };
+
         let ev_name = if ev.name.is_empty() { "线下活动" } else { ev.name.as_str() };
         items_xml.push(format!(
-            "    <item>\n      <title>{}</title>\n      <link>{}</link>\n      <guid isPermaLink=\"false\">{}</guid>\n      <category>{}</category>\n      <pubDate>{}</pubDate>\n      <description>{}</description>\n    </item>",
+            "    <item>\n      <title>{}</title>\n      <link>{}</link>\n      <guid isPermaLink=\"false\">{}</guid>\n      <category>{}</category>\n      <pubDate>{}</pubDate>{}\n      <description><![CDATA[{}]]></description>\n    </item>",
             xml_escape(ev_name),
             xml_escape(ev_link),
             xml_escape(&guid),
             xml_escape(g_label),
             xml_escape(&pub_rfc),
-            xml_escape(&desc.join("\n")),
+            enclosure_xml,
+            cdata_safe(&html_parts.join("\n")),
         ));
     }
 
+    let atom_self = if self_url.trim().is_empty() {
+        format!("{link}/api/feed.xml")
+    } else {
+        self_url.trim().to_string()
+    };
     let desc_city = if c.is_empty() { "同城" } else { c };
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\">\n  <channel>\n    <title>{}</title>\n    <link>{}</link>\n    <description>{}线下活动情报订阅源</description>\n    <language>zh-cn</language>\n    <lastBuildDate>{}</lastBuildDate>\n{}\n  </channel>\n</rss>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n  <channel>\n    <title>{}</title>\n    <link>{}</link>\n    <atom:link href=\"{}\" rel=\"self\" type=\"application/rss+xml\" />\n    <description>{}线下活动情报订阅源</description>\n    <language>zh-cn</language>\n    <lastBuildDate>{}</lastBuildDate>\n{}\n  </channel>\n</rss>\n",
         xml_escape(&title),
         xml_escape(link),
+        xml_escape(&atom_self),
         xml_escape(desc_city),
         xml_escape(&now_rfc),
         items_xml.join("\n"),

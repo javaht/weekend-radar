@@ -1,0 +1,19 @@
+services:
+  weekend-radar:
+    build: .
+    container_name: weekend-radar
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      TZ: Asia/Shanghai
+      RADAR_CONFIG_DIR: /app/data/config
+      RADAR_CITY: 北京
+      RADAR_LLM_PROVIDER: deepseek
+      # 填入你的 API Key；对外暴露时务必设置强口令 RADAR_WRITE_TOKEN
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      RADAR_WRITE_TOKEN: ${RADAR_WRITE_TOKEN:-change-me-strong-token}
+      # 如需通过反向代理域名访问，可追加 RADAR_CORS_ORIGINS=https://radar.example.com
+    command: ["--serve", "--host", "0.0.0.0", "--port", "8000"]

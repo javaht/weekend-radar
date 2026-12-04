@@ -8,19 +8,24 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
-use crate::core::config::{abspath, city_presets_list, RadarConfig};
+use crate::core::config::{city_presets_list, writable_config_paths, RadarConfig};
 use crate::core::genre::{dump_genres, is_known_genre, parse_disabled, GENRES};
 use crate::core::llm::PROVIDER_PRESETS;
 use crate::core::models::{price_tier_label, PRICE_TIERS};
 use crate::server::auth::require_write;
 use crate::server::config_io::{
-    mask_sections_json, replace_ini_lines, split_changes, validate_url_value, ChangesMap,
-    LOCAL_HEADER,
+    mask_sections_json, replace_ini_lines, split_changes_with_clear, validate_url_value,
+    ChangesMap, LOCAL_HEADER,
 };
 use crate::server::routes::api_err;
 use crate::server::state::AppState;
 
-pub async fn get_presets() -> Response {
+pub async fn get_presets(State(st): State<AppState>) -> Response {
+    let base_city = st.get_cfg(None).get("radar", "city").to_string();
+    let counts = st
+        .open_store(None, &base_city)
+        .map(|s| s.get_city_active_counts())
+        .unwrap_or_default();
     let cities: Vec<Value> = city_presets_list()
         .iter()
         .map(|p| {
@@ -30,6 +35,7 @@ pub async fn get_presets() -> Response {
                 "damai_city": p.damai_city,
                 "bendibao_city": p.bendibao_city,
                 "douban_city": p.douban_city,
+                "active_count": counts.get(&p.name).copied().unwrap_or(0),
             })
         })
         .collect();
@@ -106,7 +112,11 @@ pub async fn update_genres(
     push_map.insert("disabled_genres".to_string(), dump_genres(&set));
     changes.insert("push".to_string(), push_map);
 
-    if let Err(e) = replace_ini_lines(&abspath("config.ini"), &changes, "") {
+    let (ini_path, _) = match writable_config_paths() {
+        Ok(p) => p,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    if let Err(e) = replace_ini_lines(&ini_path, &changes, "") {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("保存失败: {e}"));
     }
     let cfg = st.get_cfg(None);
@@ -173,6 +183,8 @@ pub struct UpdateConfigRequest {
     #[serde(default)]
     pub sections: BTreeMap<String, BTreeMap<String, Value>>,
     pub sources: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    pub clear_secrets: Vec<String>,
 }
 
 fn val_to_string(v: &Value) -> Option<String> {
@@ -193,11 +205,10 @@ pub async fn update_config(
     if let Err((code, msg)) = require_write(&headers) {
         return api_err(code, msg);
     }
-    let ini_path = abspath("config.ini");
-    if !ini_path.exists() {
-        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "config.ini 不存在");
-    }
-    let local_path = ini_path.with_file_name("config.local.ini");
+    let (ini_path, local_path) = match writable_config_paths() {
+        Ok(p) => p,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
 
     let mut changes = ChangesMap::new();
     for (sec_name, kv) in req.sections {
@@ -231,7 +242,8 @@ pub async fn update_config(
         }
     }
 
-    let (public, private) = split_changes(&changes, &ini_path);
+    let clear_set: HashSet<String> = req.clear_secrets.into_iter().collect();
+    let (public, private) = split_changes_with_clear(&changes, &local_path, &clear_set);
     if let Err(e) = replace_ini_lines(&ini_path, &public, "") {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, format!("写入配置失败: {e}"));
     }

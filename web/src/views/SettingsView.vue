@@ -4,26 +4,38 @@
     <section class="panel p-5">
       <div>
         <h2 class="text-[16px] font-semibold tracking-tight text-ink">Webhook 推送通道调试台</h2>
-        <p class="mt-1 text-[12px] text-muted">「触发单次测试」只发一条测试消息、不写配置；「保存渠道配置」写入 config.local.ini（不进 git），下次打开自动回填</p>
+        <p class="mt-1 text-[12px] text-muted">「触发单次测试」只发一条测试消息、不写配置；「保存渠道配置」写入 config.local.ini（不进 git），支持设默认渠道</p>
       </div>
 
       <div class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
         <div>
           <label class="field-label">推送渠道 (Channel)</label>
           <select v-model="testChannel" class="field">
-            <option v-for="ch in supportedChannels" :key="ch" :value="ch">{{ ch }}</option>
+            <option v-for="ch in supportedChannels" :key="ch" :value="ch">
+              {{ channelPresets[ch]?.name || ch }} ({{ ch }})
+            </option>
           </select>
           <p class="mt-1.5 truncate text-[11px] text-muted-soft">{{ currentChannelMeta.desc }}</p>
         </div>
 
         <div>
           <label class="field-label">{{ currentChannelMeta.urlLabel }}</label>
-          <input
-            v-model="testWebhook"
-            type="text"
-            :placeholder="currentChannelMeta.urlPlaceholder"
-            class="field"
-          />
+          <div class="relative">
+            <input
+              v-model="testWebhook"
+              :type="showChannelCreds ? 'text' : 'password'"
+              autocomplete="off"
+              :placeholder="currentChannelMeta.urlPlaceholder"
+              class="field pr-14"
+            />
+            <button
+              type="button"
+              @click="showChannelCreds = !showChannelCreds"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded px-1.5 py-0.5 text-[10px] text-muted hover:bg-surface-soft hover:text-ink"
+            >
+              {{ showChannelCreds ? '隐藏' : '显示' }}
+            </button>
+          </div>
           <p class="mt-1.5 truncate text-[11px] text-muted-soft">{{ currentChannelMeta.urlHint }}</p>
         </div>
 
@@ -31,7 +43,8 @@
           <label class="field-label">{{ currentChannelMeta.secretLabel }}</label>
           <input
             v-model="testSecret"
-            type="text"
+            :type="showChannelCreds ? 'text' : 'password'"
+            autocomplete="off"
             :placeholder="currentChannelMeta.secretPlaceholder"
             class="field"
           />
@@ -39,7 +52,7 @@
         </div>
       </div>
 
-      <div class="mt-4 flex items-center justify-between gap-4 border-t border-hairline pt-4">
+      <div class="mt-4 flex flex-wrap items-center justify-between gap-4 border-t border-hairline pt-4">
         <div class="min-w-0 text-[12px]">
           <span v-if="loadingChannel" class="text-muted-soft">正在读取已保存配置…</span>
           <span
@@ -49,9 +62,16 @@
             {{ testResult.ok ? '测试推送发送成功' : `推送失败: ${testResult.err || testResult.body}` }}
           </span>
           <span v-else class="text-muted-soft">尚未测试</span>
-          <p v-if="defaultChannelHint" class="mt-1 truncate text-[11px] text-muted-soft">
-            {{ defaultChannelHint }}
-          </p>
+          <div v-if="defaultChannelHint" class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-soft">
+            <span>{{ defaultChannelHint }}</span>
+            <button
+              type="button"
+              @click="setAsDefaultChannel(testChannel)"
+              class="font-medium text-accent-blue hover:underline"
+            >
+              设为默认渠道
+            </button>
+          </div>
         </div>
 
         <div class="flex flex-shrink-0 items-center gap-2">
@@ -76,9 +96,15 @@
       <div class="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-4">
         <div>
           <h2 class="text-[16px] font-semibold tracking-tight text-ink">集中化参数配置 (config.ini)</h2>
-          <p class="mt-1 text-[12px] text-muted">修改后自动保存，热载入生效</p>
+          <p class="mt-1 text-[12px] text-muted">下拉/开关立即保存，文本框失焦后自动保存，热载入生效</p>
         </div>
-        <span class="text-[11px] text-muted-soft">全部改动即时生效</span>
+        <button
+          v-if="loadError"
+          @click="loadConfigData"
+          class="tactile-button rounded-xl border border-accent/30 bg-accent-soft px-3 py-1.5 text-[11px] font-medium text-accent"
+        >
+          重试加载
+        </button>
       </div>
 
       <!-- CATEGORY_PUSH_PREFS_SECTION -->
@@ -90,6 +116,10 @@
         正在读取配置...
       </div>
 
+      <div v-else-if="loadError" class="py-10 text-center text-[12px] text-accent">
+        配置加载失败：{{ loadError }}
+      </div>
+
       <div v-else class="space-y-6 pt-4">
         <!-- 1. [radar] 核心规则 -->
         <div>
@@ -99,15 +129,31 @@
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
               <label class="field-label">默认城市 (city)</label>
-              <input v-model="configSections.radar.city" type="text" placeholder="例: 北京、上海、广州" class="field" />
+              <select
+                v-model="configSections.radar.city"
+                @change="onDefaultCityChange"
+                class="field"
+              >
+                <option v-for="c in cityPresets" :key="c" :value="c">{{ c }}</option>
+              </select>
             </div>
             <div>
               <label class="field-label">时间窗口天数 (window_days)</label>
-              <input v-model="configSections.radar.window_days" type="number" placeholder="例: 30" class="field" />
+              <input
+                v-model="configSections.radar.window_days"
+                @blur="savePatch({ radar: { window_days: String(configSections.radar.window_days || 30) } })"
+                type="number"
+                placeholder="例: 30"
+                class="field"
+              />
             </div>
             <div>
               <label class="field-label">仅保留周末 (weekend_only)</label>
-              <select v-model="configSections.radar.weekend_only" class="field">
+              <select
+                v-model="configSections.radar.weekend_only"
+                @change="savePatch({ radar: { weekend_only: configSections.radar.weekend_only } })"
+                class="field"
+              >
                 <option value="true">true (仅看周末及多日跨周末)</option>
                 <option value="false">false (包含工作日活动)</option>
               </select>
@@ -129,20 +175,38 @@
             </div>
             <div>
               <label class="field-label">接口地址 (base_url)</label>
-              <input v-model="configSections.llm.base_url" type="text" placeholder="例: http://127.0.0.1:3425 或 https://api.deepseek.com/v1" class="field" />
+              <input
+                v-model="configSections.llm.base_url"
+                @blur="savePatch({ llm: { base_url: configSections.llm.base_url } })"
+                type="text"
+                placeholder="留空自动取 Provider 默认地址"
+                class="field"
+              />
             </div>
             <div>
               <label class="field-label">模型名称 (model)</label>
               <div class="flex gap-2">
-                <select v-if="modelOptions.length && !modelManual" v-model="configSections.llm.model" class="field min-w-0">
+                <select
+                  v-if="modelOptions.length && !modelManual"
+                  v-model="configSections.llm.model"
+                  @change="savePatch({ llm: { model: configSections.llm.model } })"
+                  class="field min-w-0"
+                >
                   <option v-for="m in modelOptions" :key="m" :value="m">{{ m }}</option>
                 </select>
-                <input v-else v-model="configSections.llm.model" type="text" class="field min-w-0" placeholder="例: group/deepseek-v4-1-flash" />
+                <input
+                  v-else
+                  v-model="configSections.llm.model"
+                  @blur="savePatch({ llm: { model: configSections.llm.model } })"
+                  type="text"
+                  class="field min-w-0"
+                  placeholder="例: deepseek-chat"
+                />
                 <button
                   type="button"
                   @click="handleFetchModels"
                   :disabled="fetchingModels"
-                  :title="'从网关 /models 接口自动拉取可用模型'"
+                  title="从网关 /models 接口自动拉取可用模型"
                   class="tactile-button flex h-[34px] flex-shrink-0 items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-2.5 text-[11px] font-medium text-muted transition-colors hover:border-ink/30 hover:text-ink disabled:opacity-50"
                 >
                   <span v-if="fetchingModels" class="h-3 w-3 animate-spin rounded-full border-2 border-muted border-t-transparent"></span>
@@ -171,28 +235,43 @@
           <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div class="sm:col-span-2">
               <label class="field-label">API 密钥 (key)</label>
-              <div class="relative">
-                <input
-                  v-model="configSections.llm.key"
-                  :type="showKey ? 'text' : 'password'"
-                  autocomplete="off"
-                  placeholder="留空则读环境变量 / key_file；留空保存不会覆盖已有密钥"
-                  class="field pr-16"
-                />
+              <div class="flex items-center gap-2">
+                <div class="relative flex-1">
+                  <input
+                    v-model="configSections.llm.key"
+                    @blur="onKeyBlur"
+                    :type="showKey ? 'text' : 'password'"
+                    autocomplete="off"
+                    placeholder="输入新密钥后移开焦点自动保存；留空读取环境变量"
+                    class="field pr-16"
+                  />
+                  <button
+                    type="button"
+                    @click="toggleShowKey"
+                    :disabled="revealingKey"
+                    class="absolute right-2 top-1/2 -translate-y-1/2 rounded-md px-2 py-1 text-[11px] text-muted hover:bg-surface-soft hover:text-ink disabled:opacity-50"
+                  >{{ revealingKey ? '…' : (showKey ? '隐藏' : '显示') }}</button>
+                </div>
                 <button
+                  v-if="keyConfigured"
                   type="button"
-                  @click="toggleShowKey"
-                  :disabled="revealingKey"
-                  class="absolute right-2 top-1/2 -translate-y-1/2 rounded-md px-2 py-1 text-[11px] text-muted hover:bg-surface-soft hover:text-ink disabled:opacity-50"
-                >{{ revealingKey ? '…' : (showKey ? '隐藏' : '显示') }}</button>
+                  @click="clearLlmKey"
+                  class="tactile-button h-[36px] flex-shrink-0 rounded-xl border border-hairline bg-white px-2.5 text-[11px] text-muted hover:border-accent/40 hover:text-accent"
+                >
+                  清除密钥
+                </button>
               </div>
               <p class="mt-1 text-[11px] text-muted-soft">
-                已设置的密钥以 ••• 显示，保持不变即可；点「显示」可查看真实值。密钥与 base_url 属私有值，保存时只写入 git 忽略的 config.local.ini。
+                {{ keyConfigured ? '已设置密钥（安全掩码展示，空输入不会误覆盖）；点击「清除密钥」可删除。' : '尚未设置密钥（将尝试读取环境变量）。' }}仅写入 git 忽略的 config.local.ini。
               </p>
             </div>
             <div>
               <label class="field-label">协议 (mode)</label>
-              <select v-model="configSections.llm.mode" class="field">
+              <select
+                v-model="configSections.llm.mode"
+                @change="savePatch({ llm: { mode: configSections.llm.mode } })"
+                class="field"
+              >
                 <option value="auto">auto（自动探测）</option>
                 <option value="openai">openai</option>
                 <option value="anthropic">anthropic</option>
@@ -206,37 +285,78 @@
           <h3 class="mb-3 font-mono text-[11px] font-semibold uppercase tracking-wider text-muted">
             [push] 推送策略与防扰门槛
           </h3>
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-4">
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
               <label class="field-label">启用推送 (enabled)</label>
-              <select v-model="configSections.push.enabled" class="field">
+              <select
+                v-model="configSections.push.enabled"
+                @change="savePatch({ push: { enabled: configSections.push.enabled } })"
+                class="field"
+              >
                 <option value="true">true</option>
                 <option value="false">false</option>
               </select>
-            </div>
-            <div>
-              <label class="field-label">默认渠道 (channel)</label>
-              <input v-model="configSections.push.channel" type="text" placeholder="如 feishu 或 pushdeer,bark" class="field" />
             </div>
             <div>
               <label class="field-label">新增触发门槛 (min_new_changes)</label>
-              <input v-model="configSections.push.min_new_changes" type="number" placeholder="例: 3" class="field" />
+              <input
+                v-model="configSections.push.min_new_changes"
+                @blur="savePatch({ push: { min_new_changes: String(configSections.push.min_new_changes ?? 3) } })"
+                type="number"
+                placeholder="例: 3"
+                class="field"
+              />
             </div>
             <div>
               <label class="field-label">源失败推告警</label>
-              <select v-model="configSections.push.notify_on_source_failure" class="field">
-                <option value="true">true</option>
+              <select
+                v-model="configSections.push.notify_on_source_failure"
+                @change="savePatch({ push: { notify_on_source_failure: configSections.push.notify_on_source_failure } })"
+                class="field"
+              >
+                <option value="true">true（连续失败 ≥2 轮告警）</option>
                 <option value="false">false</option>
               </select>
+            </div>
+          </div>
+
+          <div class="mt-3">
+            <label class="field-label">默认推送渠道（可多选，绿点表示已配置凭据）</label>
+            <div class="mt-1 flex flex-wrap gap-2">
+              <button
+                v-for="ch in supportedChannels"
+                :key="ch"
+                type="button"
+                @click="togglePushChannel(ch)"
+                class="tactile-button inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] transition-colors"
+                :class="activeChannels.includes(ch)
+                  ? 'border-ink bg-ink font-medium text-white'
+                  : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
+              >
+                <span
+                  class="h-1.5 w-1.5 rounded-full"
+                  :class="isChannelConfigured(ch) ? 'bg-accent-green' : 'bg-hairline'"
+                ></span>
+                <span>{{ channelPresets[ch]?.name || ch }}</span>
+              </button>
             </div>
           </div>
         </div>
 
         <!-- 4. [sources] 数据源开关列表 -->
         <div class="border-t border-hairline pt-4">
-          <h3 class="mb-3 font-mono text-[11px] font-semibold uppercase tracking-wider text-muted">
-            [sources] 数据源列表与状态 (共 {{ Object.keys(configSources).length }} 个)
-          </h3>
+          <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h3 class="font-mono text-[11px] font-semibold uppercase tracking-wider text-muted">
+              [sources] 数据源列表与健康状态 (共 {{ Object.keys(configSources).length }} 个)
+            </h3>
+            <button
+              type="button"
+              @click="$emit('navigate', 'console')"
+              class="text-[11px] font-medium text-accent-blue hover:underline"
+            >
+              前往任务中控做 Probe 连通性探测 →
+            </button>
+          </div>
           <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div
               v-for="(val, key) in configSources"
@@ -244,8 +364,18 @@
               class="flex items-center justify-between gap-3 rounded-xl border border-hairline bg-surface-soft px-3 py-2.5"
             >
               <div class="min-w-0 overflow-hidden">
-                <span class="block truncate font-mono text-[12px] font-semibold text-ink">{{ key }}</span>
-                <span class="block truncate text-[10px] text-muted-soft">{{ val }}</span>
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="h-1.5 w-1.5 flex-shrink-0 rounded-full"
+                    :class="sourceDotClass(key)"
+                    :title="sourceHealthTitle(key)"
+                  ></span>
+                  <span class="truncate text-[12px] font-semibold text-ink">{{ sourceMeta(key).label }}</span>
+                  <span class="rounded bg-white px-1 py-0.5 font-mono text-[9px] text-muted">{{ key }}</span>
+                </div>
+                <span class="mt-0.5 block truncate text-[10px] text-muted-soft">
+                  {{ sourceHealthSubtitle(key, val) }}
+                </span>
               </div>
               <button
                 @click="toggleSource(key)"
@@ -262,16 +392,27 @@
       </div>
     </section>
 
-    <!-- 固定定位：滚动到页面任意位置都能看到保存反馈 -->
-    <SaveFlash :state="saveFlash" />
+    <SaveFlash :state="saveFlash" :message="saveMsg" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
-import { api } from '../api/client'
+import { api, type SourceHealthItem } from '../api/client'
 import GenrePrefs from '../components/GenrePrefs.vue'
 import SaveFlash from '../components/SaveFlash.vue'
+
+defineProps<{
+  city?: string
+  taskStatus?: any
+  dataVersion?: number
+}>()
+
+const emit = defineEmits<{
+  (e: 'navigate', tab: string): void
+  (e: 'city-changed', city: string): void
+  (e: 'toast', msg: string, kind?: 'info' | 'ok' | 'error'): void
+}>()
 
 const supportedChannels = [
   'pushdeer', 'feishu', 'wecom', 'dingtalk', 'bark', 'telegram', 'serverchan'
@@ -339,7 +480,7 @@ const channelPresets: Record<string, {
   },
   telegram: {
     name: 'Telegram',
-    desc: 'Telegram Bot 推送，通过 Bot API 发送消息',
+    desc: 'Telegram Bot 推送，HTML 富文本渲染',
     urlLabel: 'Bot Token（或完整 URL）',
     urlPlaceholder: '例: 123456789:ABCdefGhIJKlmNoPQRsTUVwxyz',
     urlHint: '留空读配置；从 @BotFather 创建获取',
@@ -359,7 +500,40 @@ const channelPresets: Record<string, {
   },
 }
 
+const SOURCE_META: Record<string, { label: string; tip: string }> = {
+  bili: { label: 'B站会员购 (JSON)', tip: '稳定源，含封面/区间/票价' },
+  cpp: { label: 'CPP 同人展 (JSON)', tip: '稳定源，漫展与同人活动' },
+  bendibao: { label: '本地宝休闲 (HTML)', tip: '同城周末市集与展览' },
+  douban: { label: '豆瓣同城 (HTML)', tip: '同城演出/展览/讲座' },
+  manzhan: { label: '漫展网 (HTML)', tip: '漫展排期' },
+  expo090: { label: '090漫展 (HTML)', tip: '易频控限流，按需开启' },
+  huodongxing: { label: '活动行 (HTML)', tip: '易 IP 限流，本机可用' },
+  damai: { label: '大麦网 (JSON)', tip: '强反爬拦截，通常停用' },
+  xiudong: { label: '秀动 (HTML)', tip: '易命中验证页，通常停用' },
+  chnmuseum: { label: '国家博物馆 (HTML)', tip: '北京专属场馆' },
+  chncpa: { label: '国家大剧院 (HTML)', tip: '北京专属场馆' },
+  artron: { label: '雅昌艺术展 (HTML)', tip: '美术馆与画展' },
+  lianpu: { label: '联谱同城 (HTML)', tip: '科技与创客活动' },
+  huodong: { label: '活动网 (HTML)', tip: '综合同城活动' },
+  segmentfault: { label: '思否活动 (HTML)', tip: '开发者沙龙' },
+  indienova: { label: 'Indienova (HTML)', tip: '独立游戏沙龙' },
+  csdn: { label: 'CSDN 会议 (JSON)', tip: '稳定源，技术大会' },
+  csdnfeed: { label: 'CSDN 资讯流 (HTML)', tip: '开发者活动文章' },
+  csdncalendar: { label: 'CSDN 活动日历 (JSON)', tip: '稳定源，首页日历' },
+  openatom: { label: '开放原子 (HTML)', tip: '开源社区活动' },
+  oschina: { label: '开源中国 (JSON)', tip: '稳定源，技术沙龙' },
+  zhandaren: { label: '展大人 (HTML)', tip: 'B2B 行业展会' },
+  cncc: { label: '国家会议中心 (JSON)', tip: '北京专属 B2B 展会' },
+  datexpo: { label: '好展会 (HTML)', tip: '易超时/空页，按需开启' },
+  onezh: { label: '一展网 (HTML)', tip: '易超时/空页，按需开启' },
+}
+
+function sourceMeta(key: string) {
+  return SOURCE_META[key] || { label: key, tip: '' }
+}
+
 const testChannel = ref('pushdeer')
+const showChannelCreds = ref(false)
 const currentChannelMeta = computed(() => {
   return channelPresets[testChannel.value] || {
     name: testChannel.value,
@@ -382,8 +556,6 @@ const savingChannel = ref(false)
 const savedChannelOk = ref(false)
 let savedTimer: number | null = null
 
-// 渠道 → [push] 里的真实配置键。必须与 core/push.py 读取的键一致，
-// 否则「测试通过」和「正式推送能跑」会变成两回事。
 const channelConfigKeys: Record<string, { url: string; secret: string }> = {
   pushdeer: { url: 'endpoint', secret: 'pushkey' },
   feishu: { url: 'feishu_webhook', secret: 'feishu_secret' },
@@ -396,20 +568,36 @@ const channelConfigKeys: Record<string, { url: string; secret: string }> = {
 
 const currentChannelKeys = computed(() => channelConfigKeys[testChannel.value] || null)
 
-// 保存只写「本渠道凭据」，不改默认渠道；这里只提示，不替用户改。
+const activeChannels = computed(() =>
+  String(configSections.value?.push?.channel || '')
+    .split(',')
+    .map((s: string) => s.trim().toLowerCase())
+    .filter(Boolean)
+)
+
 const defaultChannelHint = computed(() => {
-  const raw = String(configSections.value?.push?.channel || '').trim()
-  const list = raw.split(',').map((s: string) => s.trim()).filter(Boolean)
+  const list = activeChannels.value
   if (!list.length || list.includes(testChannel.value)) return ''
-  return `正式推送默认渠道为 ${list.join('、')}，本渠道凭据仅保存备用`
+  return `正式推送默认渠道为 ${list.join('、')}`
 })
 
+function isChannelConfigured(ch: string): boolean {
+  const push = configSections.value?.push || {}
+  const keys = channelConfigKeys[ch]
+  if (!keys) return false
+  if (ch === 'pushdeer') return push.pushkey === '***' || Boolean(push.pushkey)
+  if (ch === 'telegram') return Boolean(push.telegram_bot_token) && Boolean(push.telegram_chat_id)
+  return Boolean(push[keys.url]) || Boolean(push[keys.secret])
+}
+
 const loadingConfig = ref(false)
+const loadError = ref('')
 const showKey = ref(false)
 const revealingKey = ref(false)
 const keyConfigured = ref(false)
-const revealedKeyValue = ref('')  // 「显示」时取到的真实值，用于区分查看与真正改密钥
+const revealedKeyValue = ref('')
 const providers = ref<any[]>([])
+const cityPresets = ref<string[]>(['北京', '上海', '广州', '深圳', '杭州', '成都'])
 const configSections = ref<any>({
   radar: {},
   llm: {},
@@ -417,13 +605,153 @@ const configSections = ref<any>({
   fetch: {},
 })
 const configSources = ref<Record<string, string>>({})
+const healthMap = ref<Record<string, SourceHealthItem>>({})
 
-// 模型列表：点击「获取模型」后从网关 /models 拉取，之后 model 字段变成下拉选择
 const modelOptions = ref<string[]>([])
 const modelManual = ref(false)
 const fetchingModels = ref(false)
 const modelNote = ref('')
 const modelFetchOk = ref(false)
+
+const saveFlash = ref<'' | 'ok' | 'error'>('')
+const saveMsg = ref('')
+let flashTimer: number | null = null
+
+function flash(kind: 'ok' | 'error', msg = '') {
+  saveFlash.value = kind
+  saveMsg.value = msg
+  if (flashTimer) clearTimeout(flashTimer)
+  flashTimer = window.setTimeout(() => { saveFlash.value = '' }, kind === 'ok' ? 800 : 4000)
+}
+
+function sourceDotClass(key: string) {
+  const h = healthMap.value[key]
+  if (!h) return 'bg-hairline'
+  if (!h.last_ok) return 'bg-accent'
+  if (h.warn_zero) return 'bg-accent-amber'
+  return 'bg-accent-green'
+}
+
+function sourceHealthTitle(key: string) {
+  const h = healthMap.value[key]
+  if (!h) return '暂无近期运行记录'
+  if (!h.last_ok) return `最近失败: ${h.last_err}`
+  if (h.warn_zero) return `连续 ${h.zero_streak} 轮 0 产出`
+  return `最近抓取 ${h.last_count} 条，成功率 ${Math.round(h.success_rate * 100)}%`
+}
+
+function sourceHealthSubtitle(key: string, val: string) {
+  const meta = sourceMeta(key)
+  const h = healthMap.value[key]
+  const statText = h
+    ? (h.last_ok ? `最近 ${h.last_count} 条 · 成功率 ${Math.round(h.success_rate * 100)}%` : `失败: ${h.last_err}`)
+    : (meta.tip || val)
+  return statText
+}
+
+async function applyServerConfigResponse(res: any, submittedKey?: string) {
+  if (res?.sections) {
+    configSections.value = res.sections
+    keyConfigured.value = res.sections?.llm?.key === '***'
+    if (submittedKey !== undefined) {
+      revealedKeyValue.value = submittedKey
+      if (showKey.value && submittedKey) {
+        configSections.value.llm.key = submittedKey
+      }
+    } else if (showKey.value && revealedKeyValue.value) {
+      configSections.value.llm.key = revealedKeyValue.value
+    }
+  }
+  if (res?.sources) configSources.value = res.sources
+}
+
+async function savePatch(sectionsPatch: Record<string, any>, sourcesPatch?: Record<string, string>, clearSecrets?: string[], submittedKey?: string) {
+  try {
+    const res = await api.updateConfig(sectionsPatch, sourcesPatch, clearSecrets)
+    await applyServerConfigResponse(res, submittedKey)
+    flash('ok', '已保存')
+    return true
+  } catch (e: any) {
+    flash('error', e.message || '保存失败')
+    return false
+  }
+}
+
+async function onDefaultCityChange() {
+  const newCity = configSections.value.radar.city
+  if (await savePatch({ radar: { city: newCity } })) {
+    emit('city-changed', newCity)
+  }
+}
+
+async function onProviderChange() {
+  const prov = configSections.value.llm.provider
+  const p = providers.value.find(x => x.name === prov)
+  if (p) {
+    configSections.value.llm.base_url = p.base_url
+    configSections.value.llm.model = p.model
+  }
+  modelOptions.value = []
+  modelManual.value = false
+  modelNote.value = ''
+  await savePatch({
+    llm: {
+      provider: prov,
+      base_url: configSections.value.llm.base_url || '',
+      model: configSections.value.llm.model || '',
+    },
+  })
+}
+
+async function onKeyBlur() {
+  const val = String(configSections.value.llm.key ?? '')
+  if (val === '***') return
+  if (showKey.value && val === revealedKeyValue.value) return
+  if (val.trim() === '') {
+    if (keyConfigured.value) {
+      configSections.value.llm.key = '***'
+      showKey.value = false
+      flash('error', '留空不会清空已有密钥；如需删除请点「清除密钥」')
+    }
+    return
+  }
+  await savePatch({ llm: { key: val.trim() } }, undefined, undefined, val.trim())
+}
+
+async function clearLlmKey() {
+  if (!window.confirm('确认清除已保存的 LLM API 密钥？清除后将回落到环境变量。')) return
+  const ok = await savePatch({ llm: { key: '' } }, undefined, ['llm.key'], '')
+  if (ok) {
+    keyConfigured.value = false
+    revealedKeyValue.value = ''
+    showKey.value = false
+    configSections.value.llm.key = ''
+  }
+}
+
+async function togglePushChannel(ch: string) {
+  const cur = new Set(activeChannels.value)
+  if (cur.has(ch)) {
+    if (cur.size <= 1) {
+      flash('error', '至少保留一个默认推送渠道')
+      return
+    }
+    cur.delete(ch)
+  } else {
+    cur.add(ch)
+  }
+  const nextVal = supportedChannels.filter(x => cur.has(x)).join(',')
+  configSections.value.push.channel = nextVal
+  await savePatch({ push: { channel: nextVal } })
+}
+
+async function setAsDefaultChannel(ch: string) {
+  const cur = new Set(activeChannels.value)
+  cur.add(ch)
+  const nextVal = supportedChannels.filter(x => cur.has(x)).join(',')
+  configSections.value.push.channel = nextVal
+  await savePatch({ push: { channel: nextVal } })
+}
 
 async function handleFetchModels() {
   fetchingModels.value = true
@@ -440,7 +768,6 @@ async function handleFetchModels() {
     if (res.ok) {
       modelOptions.value = res.models
       modelManual.value = false
-      // 当前配置的模型若在列表里则保持选中，否则提示
       if (res.current && !res.models.includes(res.current)) {
         modelNote.value = `已获取 ${res.count} 个模型；当前「${res.current}」不在列表中，请重新选择`
       } else {
@@ -459,35 +786,30 @@ async function handleFetchModels() {
 
 async function loadConfigData() {
   loadingConfig.value = true
-  suspendBaselineSync = true
+  loadError.value = ''
   try {
-    const [presetsRes, cfgRes] = await Promise.all([
+    const [presetsRes, cfgRes, hlRes] = await Promise.all([
       api.getPresets(),
-      api.getConfig()
+      api.getConfig(),
+      api.getSourceHealth(10).catch(() => null),
     ])
     providers.value = presetsRes.providers
+    if (presetsRes.cities?.length) {
+      cityPresets.value = presetsRes.cities.map(c => c.name)
+    }
     configSections.value = cfgRes.sections
     configSources.value = cfgRes.sources || {}
     keyConfigured.value = cfgRes.sections?.llm?.key === '***'
-  } catch (e) {
-    console.error('加载配置失败', e)
+    if (hlRes?.sources) {
+      const m: Record<string, SourceHealthItem> = {}
+      for (const s of hlRes.sources) m[s.name] = s
+      healthMap.value = m
+    }
+  } catch (e: any) {
+    loadError.value = e.message || '无法加载配置'
   } finally {
-    baseline = snapshot()
     loadingConfig.value = false
-    suspendBaselineSync = false
   }
-}
-
-function onProviderChange() {
-  const p = providers.value.find(x => x.name === configSections.value.llm.provider)
-  if (p) {
-    configSections.value.llm.base_url = p.base_url
-    configSections.value.llm.model = p.model
-  }
-  // 换了网关，之前拉到的模型列表不再适用
-  modelOptions.value = []
-  modelManual.value = false
-  modelNote.value = ''
 }
 
 function isSourceEnabled(rowStr: string) {
@@ -495,14 +817,15 @@ function isSourceEnabled(rowStr: string) {
   return parts.length >= 2 && parts[1].trim().toLowerCase() === 'on'
 }
 
-function toggleSource(name: string) {
+async function toggleSource(name: string) {
   const cur = configSources.value[name] || ''
   const parts = cur.split('|')
   if (parts.length >= 3) {
     const isCurrentlyOn = parts[1].trim().toLowerCase() === 'on'
-    // 保持原写法：off 与原文一致写 'off'，on 保留配置里的 'on ' 对齐风格
     parts[1] = isCurrentlyOn ? 'off' : 'on '
-    configSources.value[name] = parts.join('|')
+    const nextRow = parts.join('|')
+    configSources.value[name] = nextRow
+    await savePatch({}, { [name]: nextRow })
   }
 }
 
@@ -531,8 +854,6 @@ function channelFields(): Record<string, string> {
   }
 }
 
-// 打开页面 / 切渠道时，把已保存的地址与密钥回填到输入框。
-// GET /config 是掩码的，这里按字段走 /config/secret 取真实值。
 async function loadChannelValues() {
   const keys = currentChannelKeys.value
   const ch = testChannel.value
@@ -549,7 +870,6 @@ async function loadChannelValues() {
       api.revealSecret('push', keys.url),
       api.revealSecret('push', keys.secret),
     ])
-    // 快速切渠道时，只接受当前渠道的结果
     if (ch !== testChannel.value) return
     testWebhook.value = urlRes.configured ? urlRes.value : ''
     testSecret.value = secretRes.configured ? secretRes.value : ''
@@ -569,13 +889,15 @@ async function handleSaveChannel() {
   savingChannel.value = true
   savedChannelOk.value = false
   try {
-    // 只提交本渠道的两个键：其余键不传，避免掩码值或无关字段被覆盖
-    await api.updateConfig({ push: channelFields() })
+    const res = await api.updateConfig({ push: channelFields() })
+    await applyServerConfigResponse(res)
     savedChannelOk.value = true
+    flash('ok', '渠道凭据已保存')
     if (savedTimer) clearTimeout(savedTimer)
     savedTimer = window.setTimeout(() => { savedChannelOk.value = false }, 2000)
   } catch (e: any) {
     testResult.value = { ok: false, err: `保存失败: ${e.message}` }
+    flash('error', e.message || '保存失败')
   } finally {
     savingChannel.value = false
   }
@@ -583,75 +905,10 @@ async function handleSaveChannel() {
 
 watch(testChannel, loadChannelValues)
 
-// ---- 自动保存：改动后 debounce 700ms 落盘，成功后闪一下「已保存」 ----
-const saveFlash = ref('')          // '' | 'ok' | 'error'
-let saveTimer: number | null = null
-let flashTimer: number | null = null
-// 基线快照：只有相对基线真的变了才保存。加载、保存回填、切换密钥显示
-// 都会改动响应式对象，用基线比较可以避免这些内部动作触发误保存。
-let baseline = ''
-let suspendBaselineSync = false
-
-function snapshot() {
-  return JSON.stringify([configSections.value, configSources.value])
-}
-
-function flash(kind: 'ok' | 'error') {
-  saveFlash.value = kind
-  if (flashTimer) clearTimeout(flashTimer)
-  // 零点几秒的轻量反馈，不打断操作
-  flashTimer = window.setTimeout(() => { saveFlash.value = '' }, 600)
-}
-
-async function saveConfigNow() {
-  // 掩码值（***）表示「未修改」，不回传，避免把占位符写进文件。
-  // 「显示」态下若密钥仍是查看时的原值，也跳过 —— 看一眼不等于改密钥。
-  const sections: Record<string, any> = {}
-  for (const [sec, kv] of Object.entries(configSections.value || {})) {
-    sections[sec] = {}
-    for (const [k, v] of Object.entries((kv as Record<string, any>) || {})) {
-      if (v === '***') continue
-      if (sec === 'llm' && k === 'key' && showKey.value && v === revealedKeyValue.value) continue
-      sections[sec][k] = v
-    }
-  }
-  try {
-    const res = await api.updateConfig(sections, configSources.value)
-    suspendBaselineSync = true
-    if (res?.sections) configSections.value = res.sections
-    if (res?.sources) configSources.value = res.sources
-    // 回填后若仍处于「显示」态，保持真实值展示，不闪回掩码
-    if (showKey.value && revealedKeyValue.value) {
-      configSections.value.llm.key = revealedKeyValue.value
-    }
-    baseline = snapshot()
-    suspendBaselineSync = false
-    flash('ok')
-  } catch (e: any) {
-    suspendBaselineSync = false
-    saveFlash.value = 'error'
-    if (flashTimer) clearTimeout(flashTimer)
-    flashTimer = window.setTimeout(() => { saveFlash.value = '' }, 2000)
-  }
-}
-
-function scheduleSave() {
-  if (suspendBaselineSync) return
-  if (snapshot() === baseline) return
-  if (saveTimer) clearTimeout(saveTimer)
-  saveTimer = window.setTimeout(saveConfigNow, 700)
-}
-
-watch([configSections, configSources], scheduleSave, { deep: true })
-
 async function toggleShowKey() {
-  // 显示/隐藏只是查看动作，不该触发自动保存，也不该把真实值写回配置
-  suspendBaselineSync = true
   if (showKey.value) {
     showKey.value = false
     if (keyConfigured.value) configSections.value.llm.key = '***'
-    baseline = snapshot()
-    suspendBaselineSync = false
     return
   }
   revealingKey.value = true
@@ -661,14 +918,10 @@ async function toggleShowKey() {
     revealedKeyValue.value = res.value
     if (res.configured) configSections.value.llm.key = res.value
     showKey.value = true
-    baseline = snapshot()
   } catch (e: any) {
-    saveFlash.value = 'error'
-    if (flashTimer) clearTimeout(flashTimer)
-    flashTimer = window.setTimeout(() => { saveFlash.value = '' }, 2000)
+    flash('error', e.message || '读取密钥失败（请先解锁写保护）')
   } finally {
     revealingKey.value = false
-    suspendBaselineSync = false
   }
 }
 
@@ -678,7 +931,6 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  if (saveTimer) clearTimeout(saveTimer)
   if (flashTimer) clearTimeout(flashTimer)
   if (savedTimer) clearTimeout(savedTimer)
 })

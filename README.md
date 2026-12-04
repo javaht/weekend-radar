@@ -39,17 +39,17 @@ cargo build --release
   未配置 token 且对外暴露时写接口一律 403。CORS 只放行本机来源，
   可用 `RADAR_CORS_ORIGINS` 追加白名单。
 - `GET /api/config` 对密钥类字段返回 `***`，不回传明文。
-- 网页保存配置时，真实 Key / 内网网关 / 各渠道密钥写入**被 git 忽略的
-  `config.local.ini`**，绝不写回 `config.ini`；且采用逐行替换，保留配置文件的注释、
+- 网页保存配置时，真实 Key / 网关地址 / 各渠道密钥写入**被 git 忽略的
+  `config.local.ini`**（或通过 `RADAR_CONFIG_DIR` 指定的持久化配置目录），绝不写回模板 `config.ini`；且采用逐行替换，保留配置文件的注释、
   `[sources]` 的对齐空格与城市模板占位符（`GET /config` 返回未渲染模板，原样保存零 diff）。
   `llm.base_url` 是接口地址而非密钥，保持明文可编辑；真正掩码的是各类 key / secret / webhook。
 - `[llm]` 区块的「获取模型」按钮通过后端 `POST /api/llm/models` 拉取网关
   `/v1/models`（兼容 `/models`）列表，之后「模型名称」变为下拉选择，也可切回手动输入。
   页面编辑中未保存的 base_url / key 会作为临时值参与请求；`***` 掩码自动回落磁盘真实配置。
-- 设置页所有配置项（radar / llm / push / sources 开关 / 品类偏好）均为**修改即自动保存**，
-  debounce 后落盘，右下角闪一个约 0.6 秒的「已保存」；提示用 fixed 定位，滚到长页面底部也可见。
-  Webhook 调试台的三个输入框只用于单次测试，不写配置。密钥「显示」走独立的写保护接口
+- 设置页所有配置项（radar / llm / push / sources 开关 / 品类偏好）均支持自动保存（文本输入失焦保存，开关/选择即时保存），
+  右下角闪现「已保存」或具体错误详情。Webhook 调试台支持「触发单次测试」（不写配置）与「保存渠道配置」（写入 `config.local.ini` 并可一键设为默认推送渠道）。密钥「显示」走独立的写保护接口
   `GET /api/config/secret` 取真实值，查看动作本身不触发保存。
+- 如在远程或自定义端口（`--host 0.0.0.0` + `RADAR_WRITE_TOKEN`）下访问 Web 控制台，顶栏右上角提供解锁入口，支持输入并本地记住 `X-Radar-token`。
 
 ## Docker 运行
 
@@ -67,41 +67,37 @@ docker run --rm \
   -e DEEPSEEK_API_KEY=sk-xxx \
   weekend-radar --probe
 
-# 正式运行（挂载 data 目录持久化 SQLite 与日报，推送飞书）
-docker run --rm \
+# 启动常驻 Web 控制台（推荐配合 docker-compose.yml，配置与数据均持久化至 ./data）
+docker compose up -d
+
+# 或手动运行常驻容器（容器内自动设置 RADAR_CONFIG_DIR=/app/data/config）
+docker run -d --name weekend-radar \
+  -p 8000:8000 \
   -v $(pwd)/data:/app/data \
   -e RADAR_CITY=上海 \
   -e RADAR_LLM_PROVIDER=deepseek \
   -e DEEPSEEK_API_KEY=sk-xxx \
-  -e RADAR_PUSH_CHANNEL=feishu \
-  -e RADAR_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxx \
-  weekend-radar --run
+  -e RADAR_WRITE_TOKEN=your-strong-token \
+  weekend-radar --serve --host 0.0.0.0 --port 8000
 ```
 
 ## 部署与定时任务
 
 编译后仅需单个可执行文件 `weekend-radar` + `config.ini` + `web/dist` 即可部署运行，零 Python 运行时依赖。
 
-定时：
+**定时策略分工（二选一，避免并发重复执行）：**
+- **常驻 Web / Docker 模式**：直接在 Web 控制台「任务中控 → 定时任务」添加日常采集与周末精选定时（内置串行队列，自动持久化到 `data/schedules.json`），**无需再装系统 crontab**。
+- **一次性 CLI 模式**：如果不常驻 `--serve`，可使用系统 crontab 定时触发单次运行：
 
 ```cron
-0 9 * * * cd /root/weekend-radar && ./weekend-radar --run >> data/cron.log 2>&1
+0 9 * * * cd /path/to/weekend-radar && ./target/release/weekend-radar --run >> data/cron.log 2>&1
 ```
 
-也可以直接 `./target/release/weekend-radar --install-cron` 让程序自己写 crontab。
+也可以直接 `./target/release/weekend-radar --install-cron` 让程序自动写入当前用户的 crontab。
 
-## LLM：走本机 Magic 网关
+## LLM 配置（支持 9 大主流服务商与本地模型）
 
-服务器上 Magic 常驻监听 `127.0.0.1:3425`，凭证在
-`/root/.config/magpie/caller-keys.json`（`lan: true` 那条的 `secret`）。
-脚本运行时自己读，不把 key 写进代码或配置。
-
-实测两种协议都通，模型解析为 `deepseek-v4.1-flash`：
-
-```
-openai      ✅ model=deepseek-v4.1-flash
-anthropic     ✅ model=deepseek-v4.1-flash
-```
+默认 `provider = deepseek`（通过 `DEEPSEEK_API_KEY` 或 Web 控制台配置 Key），同时内置 `openai`、`anthropic`、`siliconflow`、`openrouter`、`dashscope`、`zhipu`、`ollama`（本机免 Key）及 `custom` 兼容网关。`mode = auto` 会自动探测 OpenAI 与 Anthropic 协议兼容端点。
 
 ## 三件事必须知道
 
@@ -137,17 +133,15 @@ HTML 页面交给 LLM 提取，因为给 18 个站点各写一套选择器，等
 
 全部在 `config.ini`，无需命令行参数。
 
-> **敏感值请放 `config.local.ini`**（已被 `.gitignore` 忽略）。
-> 加载顺序是「内置默认值 → `config.ini` → `config.local.ini`」，后者最后覆盖，
-> 用来放真实 API Key、内网网关地址这类不能进公开仓库的值。
-> 仓库里的 `config.ini` 只留占位与注释。
+> **敏感值与容器持久化请使用 `config.local.ini` 或 `RADAR_CONFIG_DIR`**（已被 `.gitignore` 忽略）。
+> 加载顺序是「内置默认值 → `config.ini` →（`$RADAR_CONFIG_DIR/config.ini`）→ `config.local.ini`」，后者最后覆盖，
+> 用来放真实 API Key、网关地址这类不能进公开仓库的值。
+> 仓库里的 `config.ini` 只留安全默认与注释。
 
 - `[sources]` 一行一个平台：`平台名 = 类|开关|入口URL`
   - `H` HTML（LLM 提取）、`J` JSON 接口、`S` 仅链接发现
   - 加平台 = 加一行 + 跑 `--probe` 校准，**不用改代码**
-- `[llm]` 走本机 Magic 网关（默认 `http://127.0.0.1:3425`）。
-  key 留空则自动读 `~/.config/magpie/caller-keys.json` 里 `lan: true` 那条的 secret。
-  `mode = auto` 会先试 OpenAI 协议、再试 Anthropic 协议。
+- `[llm]` 默认使用 `deepseek`（可通过环境变量 `DEEPSEEK_API_KEY` / `RADAR_LLM_KEY` 或 Web 配置页设置）；也支持 `openai`、`anthropic`、`ollama`、`custom` 等 9 种预设，`mode = auto` 会先试 OpenAI 协议、再试 Anthropic 协议。
 - `[fetch] allow_http` —— **重要**：`090expo` 和 `manzhan` 只有 80 端口，
   https 直接拒绝连接。把它们写进白名单强制走 http，否则永远抓不到，
   而且报错看起来像"站点挂了"（这类假阴性最难查）。

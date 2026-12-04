@@ -99,6 +99,8 @@ export interface ScheduleItem {
   city: string
   effective_city: string
   task_type?: 'run' | 'digest'
+  enabled?: boolean
+  refresh?: boolean
   next_run?: string | null
 }
 
@@ -139,10 +141,12 @@ export interface ComboPlanItem {
 
 export interface ComboPlanResponse {
   city: string
+  day?: string
   date_label: string
   district: string
   districts: string[]
   cross_district: boolean
+  cross_day?: boolean
   district_note: string
   weather_summary: string
   weather_tip: string
@@ -171,9 +175,24 @@ export interface ProbeResponse {
 }
 
 export interface PresetsResponse {
-  cities: Array<{ name: string; adcode: string; damai_city: string; bendibao_city: string; douban_city: string }>
+  cities: Array<{
+    name: string
+    adcode: string
+    damai_city: string
+    bendibao_city: string
+    douban_city: string
+    active_count?: number
+  }>
   providers: Array<{ name: string; base_url: string; mode: string; model: string }>
   genres: Array<{ id: string; label: string }>
+}
+
+export interface AuthStatusResponse {
+  public: boolean
+  token_required: boolean
+  token_configured: boolean
+  unlocked: boolean
+  origin_ok: boolean
 }
 
 export interface GenrePref {
@@ -182,13 +201,74 @@ export interface GenrePref {
   enabled: boolean
 }
 
+const TOKEN_STORAGE_KEY = 'radar_write_token'
+
+export function getWriteToken(): string {
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function setWriteToken(token: string) {
+  try {
+    const trimmed = token.trim()
+    if (trimmed) {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, trimmed)
+    } else {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY)
+    }
+  } catch {}
+}
+
+export async function copyTextSafe(text: string): Promise<boolean> {
+  if (!text) return false
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.top = '-9999px'
+    ta.style.left = '-9999px'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+export class ApiError extends Error {
+  status: number
+  detail: string
+  constructor(status: number, detail: string) {
+    super(detail)
+    this.status = status
+    this.detail = detail
+  }
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const tok = getWriteToken()
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(options?.headers as Record<string, string> | undefined),
+  }
+  if (tok) {
+    headers['X-Radar-token'] = tok
+  }
   const res = await fetch(url, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...options?.headers,
-    },
     ...options,
+    headers,
   })
   if (!res.ok) {
     let errMessage = `HTTP ${res.status}`
@@ -196,12 +276,16 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
       const data = await res.json()
       if (data.detail) errMessage = data.detail
     } catch {}
-    throw new Error(errMessage)
+    if (res.status === 403 && (errMessage.includes('token') || errMessage.includes('写操作') || errMessage.includes('来源'))) {
+      window.dispatchEvent(new CustomEvent('radar:auth-required', { detail: { message: errMessage } }))
+    }
+    throw new ApiError(res.status, errMessage)
   }
   return res.json()
 }
 
 export const api = {
+  getAuthStatus: () => request<AuthStatusResponse>('/api/auth/status'),
   getPresets: () => request<PresetsResponse>('/api/presets'),
   getGenres: () => request<{ genres: GenrePref[] }>('/api/genres'),
   getPriceTiers: () => request<{ tiers: Array<{ id: string; label: string }> }>('/api/price-tiers'),
@@ -211,9 +295,22 @@ export const api = {
       body: JSON.stringify({ disabled }),
     }),
   getGroupedEvents: (city?: string) => request<GroupedEventsResponse>(`/api/events/grouped${city ? `?city=${encodeURIComponent(city)}` : ''}`),
-  getStats: () => request<any>('/api/events/stats'),
-  getSourceHealth: (limitRuns = 10) => request<SourceHealthResponse>(`/api/sources/health?limit_runs=${limitRuns}`),
-  getRuns: (limit = 20, offset = 0) => request<{ total: number; items: any[] }>(`/api/runs?limit=${limit}&offset=${offset}`),
+  importEvents: (payload: { url?: string; text?: string; city?: string }) =>
+    request<{ ok: boolean; city: string; count: number; items: EventItem[] }>('/api/events/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getStats: (city?: string) => request<any>(`/api/events/stats${city ? `?city=${encodeURIComponent(city)}` : ''}`),
+  getSourceHealth: (limitRuns = 10, city?: string) => {
+    const sp = new URLSearchParams({ limit_runs: String(limitRuns) })
+    if (city) sp.set('city', city)
+    return request<SourceHealthResponse>(`/api/sources/health?${sp.toString()}`)
+  },
+  getRuns: (limit = 20, offset = 0, city?: string) => {
+    const sp = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+    if (city) sp.set('city', city)
+    return request<{ total: number; items: any[] }>(`/api/runs?${sp.toString()}`)
+  },
   getReports: () => request<{ reports: any[] }>('/api/reports'),
   getReportContent: (date: string) => request<{ date: string; content: string }>(`/api/reports/${encodeURIComponent(date)}`),
   deleteReport: (date: string) =>
@@ -225,26 +322,52 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ dates }),
     }),
-  planCombo: (payload: { city?: string; event_ids?: number[]; district?: string; offset?: number }) =>
+  planCombo: (payload: { city?: string; event_ids?: number[]; district?: string; offset?: number; day?: string; genre?: string }) =>
     request<ComboPlanResponse>('/api/plan/combo', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  buildCalendarUrl: (params: { city?: string; genre?: string; district?: string; weekend_only?: boolean; event_ids?: number[] }) => {
+  buildCalendarUrl: (params: {
+    city?: string
+    genre?: string
+    district?: string
+    weekend_only?: boolean
+    price_tier?: string
+    free_only?: boolean
+    indoor?: boolean
+    exclude_longrun?: boolean
+    event_ids?: number[]
+  }) => {
     const sp = new URLSearchParams()
     if (params.city) sp.set('city', params.city)
     if (params.genre && params.genre !== 'ALL') sp.set('genre', params.genre)
     if (params.district) sp.set('district', params.district)
     if (params.weekend_only) sp.set('weekend_only', 'true')
+    if (params.price_tier) sp.set('price_tier', params.price_tier)
+    if (params.free_only) sp.set('free_only', 'true')
+    if (typeof params.indoor === 'boolean') sp.set('indoor', String(params.indoor))
+    if (typeof params.exclude_longrun === 'boolean') sp.set('exclude_longrun', String(params.exclude_longrun))
     if (params.event_ids && params.event_ids.length) sp.set('event_ids', params.event_ids.join(','))
     const q = sp.toString()
     return `/api/calendar.ics${q ? `?${q}` : ''}`
   },
-  buildRssUrl: (params: { city?: string; genre?: string; district?: string }) => {
+  buildRssUrl: (params: {
+    city?: string
+    genre?: string
+    district?: string
+    weekend_only?: boolean
+    price_tier?: string
+    free_only?: boolean
+    indoor?: boolean
+  }) => {
     const sp = new URLSearchParams()
     if (params.city) sp.set('city', params.city)
     if (params.genre && params.genre !== 'ALL') sp.set('genre', params.genre)
     if (params.district) sp.set('district', params.district)
+    if (params.weekend_only) sp.set('weekend_only', 'true')
+    if (params.price_tier) sp.set('price_tier', params.price_tier)
+    if (params.free_only) sp.set('free_only', 'true')
+    if (typeof params.indoor === 'boolean') sp.set('indoor', String(params.indoor))
     const q = sp.toString()
     return `/api/feed.xml${q ? `?${q}` : ''}`
   },
@@ -257,10 +380,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateConfig: (sections: Record<string, any>, sources?: Record<string, string>) =>
+  updateConfig: (sections: Record<string, any>, sources?: Record<string, string>, clearSecrets?: string[]) =>
     request<any>('/api/config', {
       method: 'PUT',
-      body: JSON.stringify({ sections, sources }),
+      body: JSON.stringify({ sections, sources, clear_secrets: clearSecrets || [] }),
     }),
   getStatus: () => request<TaskStatus>('/api/radar/status'),
   triggerRun: (payload: { city?: string; dry_run?: boolean; force_push?: boolean; channel?: string }) =>
@@ -278,7 +401,16 @@ export const api = {
       method: 'POST',
     }),
   getSchedules: () => request<{ items: ScheduleItem[] }>('/api/radar/schedules'),
-  saveSchedule: (payload: { mode: string; time: string; weekdays: number[]; city: string; task_type?: string }) =>
+  saveSchedule: (payload: {
+    id?: string
+    mode: string
+    time: string
+    weekdays: number[]
+    city: string
+    task_type?: string
+    enabled?: boolean
+    refresh?: boolean
+  }) =>
     request<{ items: ScheduleItem[] }>('/api/radar/schedules', {
       method: 'PUT',
       body: JSON.stringify(payload),

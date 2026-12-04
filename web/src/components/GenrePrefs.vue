@@ -18,6 +18,8 @@
       <button
         v-for="g in genres"
         :key="g.id"
+        role="checkbox"
+        :aria-checked="g.enabled"
         @click="toggle(g.id)"
         class="flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition"
         :class="g.enabled
@@ -45,7 +47,7 @@
       </span>
     </div>
 
-    <SaveFlash :state="saveFlash" />
+    <SaveFlash :state="saveFlash" :message="saveMsg" />
   </section>
 </template>
 
@@ -56,20 +58,21 @@ import SaveFlash from './SaveFlash.vue'
 
 const genres = ref<GenrePref[]>([])
 const loading = ref(false)
-const saveFlash = ref('')   // '' | 'ok' | 'error'
+const saveFlash = ref<'' | 'ok' | 'error'>('')
+const saveMsg = ref('')
 let saveTimer: number | null = null
 let flashTimer: number | null = null
-// 基线：加载与保存回填不应触发自动保存
 let baseline = ''
 let suspendBaselineSync = false
 
 const enabledCount = computed(() => genres.value.filter(g => g.enabled).length)
 const stateKey = () => genres.value.map(g => g.enabled).join(',')
 
-function flash(kind: 'ok' | 'error') {
+function flash(kind: 'ok' | 'error', msg = '') {
   saveFlash.value = kind
+  saveMsg.value = msg
   if (flashTimer) clearTimeout(flashTimer)
-  flashTimer = window.setTimeout(() => { saveFlash.value = '' }, kind === 'ok' ? 600 : 2000)
+  flashTimer = window.setTimeout(() => { saveFlash.value = '' }, kind === 'ok' ? 600 : 3500)
 }
 
 async function load() {
@@ -79,8 +82,7 @@ async function load() {
     const res = await api.getGenres()
     genres.value = res.genres
   } catch (e: any) {
-    saveFlash.value = 'error'
-    flashTimer = window.setTimeout(() => { saveFlash.value = '' }, 2000)
+    flash('error', e.message || '读取失败')
   } finally {
     baseline = stateKey()
     loading.value = false
@@ -106,11 +108,10 @@ async function savePrefs() {
     genres.value = res.genres
     baseline = stateKey()
     suspendBaselineSync = false
-    flash('ok')
+    flash('ok', '品类偏好已保存')
   } catch (e: any) {
     suspendBaselineSync = false
-    saveFlash.value = 'error'
-    flashTimer = window.setTimeout(() => { saveFlash.value = '' }, 2000)
+    flash('error', e.message || '保存失败')
   }
 }
 

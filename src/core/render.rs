@@ -3,10 +3,11 @@
 use chrono::{Datelike, Duration, NaiveDate};
 use std::collections::{HashMap, HashSet};
 
-use crate::core::genre::{genre_label, genre_of};
-use crate::core::geo::is_indoor_event;
+use crate::core::genre::{genre_label, genre_of_rich};
+use crate::core::geo::{amap_search_url, is_indoor_event};
 use crate::core::models::Event;
-use crate::core::store::{DiffReport, SourceStat};
+use crate::core::planner::suggest_weekend_combo_for_day;
+use crate::core::store::{DiffReport, SourceHealthReport, SourceStat};
 use crate::core::timerange::{event_weekend_dates, parse_date};
 use crate::core::weather::{summarize_weekend_weather, WeatherDay};
 
@@ -33,6 +34,7 @@ pub struct RenderMeta {
     pub llm_desc: String,
     pub llm_calls: usize,
     pub llm_truncated: bool,
+    pub public_url: String,
 }
 
 impl Default for RenderMeta {
@@ -45,6 +47,7 @@ impl Default for RenderMeta {
             llm_desc: "未使用".to_string(),
             llm_calls: 0,
             llm_truncated: false,
+            public_url: String::new(),
         }
     }
 }
@@ -325,6 +328,17 @@ fn diff_lines(diff: &DiffReport, meta: &RenderMeta, md: bool) -> Vec<String> {
         }
         lines.push(String::new());
     }
+    if !diff.pending_urgent.is_empty() {
+        lines.push(if md {
+            format!("**临近开场疑似变更（{}，待二次确认）**", diff.pending_urgent.len())
+        } else {
+            format!("临近开场疑似变更（{}，待二次确认）", diff.pending_urgent.len())
+        });
+        for c in &diff.pending_urgent {
+            lines.push(format!("- [{}] {}", c.kind, c.event.name));
+        }
+        lines.push(String::new());
+    }
     lines
 }
 
@@ -563,6 +577,11 @@ pub fn render_text(
     let mut out = Vec::new();
     out.push(format!("{city}周末活动雷达 · {}", today.format("%Y-%m-%d")));
     out.push(header_line(today, window_days));
+    if let Some(w1_dates) = lay.weekend_dates.first() {
+        if let Some(w) = summarize_weekend_weather(w1_dates, &meta.weather_map) {
+            out.push(format!("本周末天气：{}", w.summary));
+        }
+    }
     out.push("标注：★ 有实物（周边/集章/赠品/纸质证明/管饭）".into());
     out.push(String::new());
 
@@ -678,7 +697,13 @@ pub fn render_text(
     out.join("\n")
 }
 
-fn md_push_event(ev: &Event, show_deadline: bool, show_date: bool, extra_note: Option<&str>) -> String {
+fn md_push_event(
+    ev: &Event,
+    city: &str,
+    show_deadline: bool,
+    show_date: bool,
+    extra_note: Option<&str>,
+) -> String {
     let name = if ev.name.is_empty() { "（未命名）" } else { ev.name.as_str() };
     let title = if ev.url.is_empty() {
         name.to_string()
@@ -694,6 +719,10 @@ fn md_push_event(ev: &Event, show_deadline: bool, show_date: bool, extra_note: O
     }
     if !ev.venue.is_empty() {
         tags.push(format!("📍 {}", ev.venue));
+    }
+    let map_url = amap_search_url(city, &ev.venue, &ev.name);
+    if !map_url.is_empty() {
+        tags.push(format!("[导航]({map_url})"));
     }
     if !ev.price_text.is_empty() || ev.is_free.is_some() {
         tags.push(format!("💰 {}", t_price(ev)));
@@ -715,9 +744,13 @@ fn md_push_event(ev: &Event, show_deadline: bool, show_date: bool, extra_note: O
     line
 }
 
-fn md_push_diff(diff: &DiffReport, meta: &RenderMeta) -> Vec<String> {
+fn md_push_diff(diff: &DiffReport, city: &str, meta: &RenderMeta) -> Vec<String> {
     let mut out = Vec::new();
-    if diff.new.is_empty() && diff.changed.is_empty() && diff.gone.is_empty() {
+    if diff.new.is_empty()
+        && diff.changed.is_empty()
+        && diff.gone.is_empty()
+        && diff.pending_urgent.is_empty()
+    {
         if meta.has_baseline {
             out.push("_与上一轮相比无变化。_".into());
         } else {
@@ -729,8 +762,11 @@ fn md_push_diff(diff: &DiffReport, meta: &RenderMeta) -> Vec<String> {
     if !diff.new.is_empty() {
         out.push(format!("**🔥 NEW 新增（{}）**", diff.new.len()));
         out.push(String::new());
-        for ev in &diff.new {
-            out.push(md_push_event(ev, false, true, None));
+        for ev in diff.new.iter().take(12) {
+            out.push(md_push_event(ev, city, false, true, None));
+        }
+        if diff.new.len() > 12 {
+            out.push(format!("> _其余 {} 条新增见 Web 控制台或本地日报_", diff.new.len() - 12));
         }
         out.push(String::new());
     }
@@ -753,7 +789,7 @@ fn md_push_diff(diff: &DiffReport, meta: &RenderMeta) -> Vec<String> {
                     if c.event.venue.is_empty() { "—" } else { &c.event.venue }
                 ));
             }
-            if c.kind.contains("改价") {
+            if c.kind.contains("改价") || c.kind.contains("降价") {
                 details.push(format!(
                     "💰 价格 {} → {}",
                     if c.old_price.is_empty() { "—" } else { &c.old_price },
@@ -776,6 +812,16 @@ fn md_push_diff(diff: &DiffReport, meta: &RenderMeta) -> Vec<String> {
         out.push(String::new());
     }
 
+    if !diff.pending_urgent.is_empty() {
+        out.push(format!("**⚠️ 临近开场疑似变更（{}，待二次确认）**", diff.pending_urgent.len()));
+        out.push(String::new());
+        for c in &diff.pending_urgent {
+            let name = if c.event.name.is_empty() { "（未命名）" } else { c.event.name.as_str() };
+            out.push(format!("- **[{}] {name}**（{}）", c.kind, t_date(&c.event.start_date)));
+        }
+        out.push(String::new());
+    }
+
     if !diff.gone.is_empty() {
         out.push(format!("**❌ 取消 / 下架（{}）**", diff.gone.len()));
         out.push(String::new());
@@ -789,6 +835,43 @@ fn md_push_diff(diff: &DiffReport, meta: &RenderMeta) -> Vec<String> {
         out.push(String::new());
     }
     out
+}
+
+pub fn render_health_alert(
+    city: &str,
+    stats: &[SourceStat],
+    health: Option<&SourceHealthReport>,
+    today: NaiveDate,
+) -> String {
+    let c = if city.is_empty() { "北京" } else { city };
+    let failed: Vec<&SourceStat> = stats.iter().filter(|s| !s.ok).collect();
+    let ok_n = stats.iter().filter(|s| s.ok).count();
+    let mut out = vec![
+        format!("# 🚨 {c}周末雷达健康告警 · {}", today.format("%m-%d")),
+        String::new(),
+        format!(
+            "> 本轮扫描 {} 个数据源：✅ 成功 {} 个 ｜ ❌ 失败 **{}** 个",
+            stats.len(),
+            ok_n,
+            failed.len()
+        ),
+        String::new(),
+        "### ❌ 异常数据源明细".into(),
+        String::new(),
+    ];
+    for s in &failed {
+        let err = if s.err.is_empty() { "未知错误" } else { s.err.as_str() };
+        let hist = health
+            .and_then(|h| h.sources.iter().find(|x| x.name == s.name))
+            .map(|h| format!(" ｜ 近{}轮成功 {}/{}", h.total_runs, h.ok_runs, h.total_runs))
+            .unwrap_or_default();
+        out.push(format!("- **{}**：{err}{hist}", s.name));
+    }
+    out.push(String::new());
+    out.push("### 🛠 建议排查".into());
+    out.push("- 打开 Web 控制台「任务中控 → 连通性探测 (Probe)」一键复测。".into());
+    out.push("- 若站点已改版或长期限流，可在「配置渠道 → 数据源」中暂时停用，避免反复告警。".into());
+    out.join("\n")
 }
 
 pub fn render_push_markdown(
@@ -806,6 +889,11 @@ pub fn render_push_markdown(
     out.push(format!("# 🎯 {city}周末活动雷达 · {}", today.format("%m-%d")));
     out.push(String::new());
     out.push(format!("> 📅 {}", header_line(today, window_days)));
+    if let Some(w1_dates) = lay.weekend_dates.first() {
+        if let Some(w) = summarize_weekend_weather(w1_dates, &meta.weather_map) {
+            out.push(format!("> 🌤️ 本周末天气：{}", w.summary));
+        }
+    }
     out.push("> 💡 标注：★ 有实物（周边/集章/赠品/纸质证明/管饭）".into());
     out.push(String::new());
 
@@ -820,12 +908,17 @@ pub fn render_push_markdown(
             } else {
                 format!("[{}]({})", ev.name, ev.url)
             };
-            out.push(format!("- **{link}**：剩 **{n}** 天（{} 截止）", t_date(&ev.deadline)));
+            let left_label = if *n == 0 {
+                "**今天截止**".to_string()
+            } else {
+                format!("剩 **{n}** 天")
+            };
+            out.push(format!("- **{link}**：{left_label}（{} 截止）", t_date(&ev.deadline)));
         }
     }
     out.push(String::new());
 
-    let diff_l = md_push_diff(diff, meta);
+    let diff_l = md_push_diff(diff, city, meta);
     if !diff_l.is_empty() {
         out.push("### 🔔 新增与变化".into());
         out.push(String::new());
@@ -841,8 +934,12 @@ pub fn render_push_markdown(
             out.push(String::new());
             continue;
         }
-        for ev in items {
-            out.push(md_push_event(ev, true, true, None));
+        let cap = if idx == 0 { 12 } else { 6 };
+        for ev in items.iter().take(cap) {
+            out.push(md_push_event(ev, city, true, true, None));
+        }
+        if items.len() > cap {
+            out.push(format!("> _本组共 {} 场，其余 {} 场请打开控制台查看_", items.len(), items.len() - cap));
         }
         out.push(String::new());
     }
@@ -850,8 +947,11 @@ pub fn render_push_markdown(
     if !lay.longrun.is_empty() {
         out.push("### 🏛️ 持续展出中（非周末限定）".into());
         out.push(String::new());
-        for ev in &lay.longrun {
-            out.push(md_push_event(ev, false, true, None));
+        for ev in lay.longrun.iter().take(8) {
+            out.push(md_push_event(ev, city, false, true, None));
+        }
+        if lay.longrun.len() > 8 {
+            out.push(format!("> _其余 {} 场持续展出请见控制台_", lay.longrun.len() - 8));
         }
         out.push(String::new());
     }
@@ -859,8 +959,8 @@ pub fn render_push_markdown(
     if !lay.unplaced.is_empty() {
         out.push("### 📌 其他（日期未能归入周末）".into());
         out.push(String::new());
-        for ev in lay.unplaced.iter().take(20) {
-            out.push(md_push_event(ev, false, true, None));
+        for ev in lay.unplaced.iter().take(10) {
+            out.push(md_push_event(ev, city, false, true, None));
         }
         out.push(String::new());
     }
@@ -871,7 +971,7 @@ pub fn render_push_markdown(
         out.push("_本轮未检索到博览会条目。_".into());
         out.push(String::new());
     } else {
-        for ev in &lay.expo {
+        for ev in lay.expo.iter().take(10) {
             let wk = if ev.extra.has_weekend == Some(true) {
                 "★周末场"
             } else {
@@ -882,7 +982,7 @@ pub fn render_push_markdown(
             } else {
                 format!("{wk} ｜ {}", ev.note)
             };
-            out.push(md_push_event(ev, false, true, Some(&note)));
+            out.push(md_push_event(ev, city, false, true, Some(&note)));
         }
         out.push(String::new());
     }
@@ -908,6 +1008,12 @@ pub fn render_push_markdown(
         meta.llm_calls,
         if meta.llm_truncated { "，**有截断**" } else { "" }
     ));
+    if !meta.public_url.trim().is_empty() {
+        out.push(format!(
+            "> 🔗 [打开 Web 控制台查看全部活动]({})",
+            meta.public_url.trim().trim_end_matches('/')
+        ));
+    }
     out.push(String::new());
     out.join("\n")
 }
@@ -933,7 +1039,7 @@ pub fn render_weekend_digest(
     let rainy = w1_weather.as_ref().map(|w| w.rainy).unwrap_or(false);
 
     let indoor_rank = |ev: &Event| -> (u8, String, u8, String) {
-        let ind = is_indoor_event(&ev.name, &ev.venue, genre_of(&ev.name, &ev.category), &ev.category);
+        let ind = is_indoor_event(&ev.name, &ev.venue, genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category), &ev.category);
         let r = if !rainy {
             0
         } else if ind == Some(true) {
@@ -995,8 +1101,8 @@ pub fn render_weekend_digest(
         if w1_sorted.is_empty() {
             out.push("本周末暂无新增或排期活动。".into());
         } else {
-            for ev in &w1_sorted {
-                let ind = is_indoor_event(&ev.name, &ev.venue, genre_of(&ev.name, &ev.category), &ev.category);
+            for ev in w1_sorted.iter().take(12) {
+                let ind = is_indoor_event(&ev.name, &ev.venue, genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category), &ev.category);
                 let tag = if rainy && ind == Some(false) {
                     "户外·注意天气"
                 } else if rainy && ind == Some(true) {
@@ -1013,6 +1119,9 @@ pub fn render_weekend_digest(
                 if !ev.url.is_empty() {
                     out.push(format!("    {}", ev.url));
                 }
+            }
+            if w1_sorted.len() > 12 {
+                out.push(format!("...其余 {} 场请打开控制台查看", w1_sorted.len() - 12));
             }
         }
         if !longrun_this_wknd.is_empty() {
@@ -1033,6 +1142,13 @@ pub fn render_weekend_digest(
         return out.join("\n");
     }
 
+    let combo_opt = if w1_sorted.len() >= 2 {
+        let p = suggest_weekend_combo_for_day(events, city, w1_weather.as_ref(), None, 3, 0, Some(today), None);
+        if p.items.len() >= 2 { Some(p) } else { None }
+    } else {
+        None
+    };
+
     let mut out = vec![format!("# 🎯 {city}本周末去哪儿 · {w1_label}"), String::new()];
     if let Some(w) = &w1_weather {
         out.push(format!("> 🌤️ 天气：{}", w.summary));
@@ -1043,6 +1159,23 @@ pub fn render_weekend_digest(
         out.push(format!("> 📅 基准日：{} · 本周末精选速览", today.format("%Y-%m-%d")));
     }
     out.push(String::new());
+
+    if let Some(cp) = &combo_opt {
+        out.push(format!("### 🧭 顺路一日游推荐（{} · {}）", cp.date_label, cp.budget_hint));
+        if !cp.district_note.is_empty() {
+            out.push(format!("> 📍 {}", cp.district_note));
+        }
+        out.push(String::new());
+        for (i, it) in cp.items.iter().enumerate() {
+            let link = if it.url.is_empty() {
+                it.name.clone()
+            } else {
+                format!("[{}]({})", it.name, it.url)
+            };
+            out.push(format!("{}. **【{}】{link}** ｜ {} ｜ {}", i + 1, it.slot, it.venue, it.price));
+        }
+        out.push(String::new());
+    }
 
     if !lay.urgent.is_empty() {
         out.push("### ⏰ 临近报名截止（3 天内）".into());
@@ -1063,8 +1196,8 @@ pub fn render_weekend_digest(
     if w1_sorted.is_empty() {
         out.push("_本周末暂无匹配活动，可查看下方持续展出。_".into());
     } else {
-        for ev in &w1_sorted {
-            let g = genre_of(&ev.name, &ev.category);
+        for ev in w1_sorted.iter().take(12) {
+            let g = genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category);
             let g_label = genre_label(g);
             let ind = is_indoor_event(&ev.name, &ev.venue, g, &ev.category);
             let mut extra_parts = vec![g_label.to_string()];
@@ -1080,7 +1213,10 @@ pub fn render_weekend_digest(
                 extra_parts.push(ev.note.clone());
             }
             let joined = extra_parts.join(" ｜ ");
-            out.push(md_push_event(ev, true, true, Some(&joined)));
+            out.push(md_push_event(ev, city, true, true, Some(&joined)));
+        }
+        if w1_sorted.len() > 12 {
+            out.push(format!("> _其余 {} 场请打开控制台查看_", w1_sorted.len() - 12));
         }
     }
     out.push(String::new());
@@ -1089,7 +1225,7 @@ pub fn render_weekend_digest(
         out.push("### 🏛️ 持续展出中（本周末可去）".into());
         out.push(String::new());
         for ev in &longrun_this_wknd {
-            out.push(md_push_event(ev, false, true, None));
+            out.push(md_push_event(ev, city, false, true, None));
         }
         out.push(String::new());
     }
@@ -1098,7 +1234,7 @@ pub fn render_weekend_digest(
         out.push("### 🏢 含周末场博览会".into());
         out.push(String::new());
         for ev in &expo_wknd {
-            out.push(md_push_event(ev, false, true, None));
+            out.push(md_push_event(ev, city, false, true, None));
         }
         out.push(String::new());
     }

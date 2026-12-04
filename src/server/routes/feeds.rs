@@ -8,11 +8,11 @@ use chrono::{Datelike, Local};
 use serde::Deserialize;
 use std::collections::HashSet;
 
-use crate::core::export::{build_ics, build_rss};
-use crate::core::genre::genre_of;
-use crate::core::geo::extract_district;
-use crate::core::models::Event;
-use crate::core::planner::{build_combo_from_events, suggest_weekend_combo};
+use crate::core::export::{build_ics_with_options, build_rss_with_self};
+use crate::core::genre::{genre_of_rich, parse_disabled};
+use crate::core::geo::{extract_district, is_indoor_event};
+use crate::core::models::{price_tier, Event};
+use crate::core::planner::{build_combo_from_events, suggest_weekend_combo_for_day};
 use crate::core::timerange::{event_weekend_dates, parse_date, weekend_groups};
 use crate::core::weather::{fetch_city_weather, summarize_weekend_weather};
 use crate::server::routes::api_err;
@@ -25,8 +25,13 @@ pub struct FeedQuery {
     pub district: Option<String>,
     pub weekend_only: Option<bool>,
     pub event_ids: Option<String>,
+    pub price_tier: Option<String>,
+    pub free_only: Option<bool>,
+    pub indoor: Option<bool>,
+    pub exclude_longrun: Option<bool>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn filter_feed_events(
     events: Vec<Event>,
     city_name: &str,
@@ -34,6 +39,9 @@ fn filter_feed_events(
     district: Option<&str>,
     weekend_only: bool,
     event_ids: Option<&str>,
+    price_tier_f: Option<&str>,
+    free_only: bool,
+    indoor_f: Option<bool>,
 ) -> Vec<Event> {
     let today = Local::now().date_naive();
     let yr = today.year();
@@ -51,8 +59,9 @@ fn filter_feed_events(
                 continue;
             }
         }
-        if let Some(g) = genre {
-            if !g.is_empty() && g != "ALL" && genre_of(&ev.name, &ev.category) != g {
+        let g = genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category);
+        if let Some(gf) = genre {
+            if !gf.is_empty() && gf != "ALL" && g != gf {
                 continue;
             }
         }
@@ -66,6 +75,20 @@ fn filter_feed_events(
         }
         if let Some(df) = district {
             if !df.is_empty() && dist != df {
+                continue;
+            }
+        }
+        let tier = price_tier(&ev.price_text, ev.is_free);
+        if free_only && tier != "free" {
+            continue;
+        }
+        if let Some(pt) = price_tier_f {
+            if !pt.is_empty() && tier != pt {
+                continue;
+            }
+        }
+        if let Some(ind) = indoor_f {
+            if is_indoor_event(&ev.name, &ev.venue, g, &ev.category) != Some(ind) {
                 continue;
             }
         }
@@ -86,11 +109,17 @@ pub async fn get_calendar_ics(State(st): State<AppState>, Query(q): Query<FeedQu
     let cfg = st.get_cfg(q.city.as_deref());
     let city_name = cfg.get("radar", "city").to_string();
 
-    let events = {
+    let (events, cancelled) = {
         let Ok(store) = st.open_store(Some(&cfg), &base_city) else {
             return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
         };
-        store.get_active_events_as_objects(Some(&city_name))
+        let act = store.get_active_events_as_objects(Some(&city_name));
+        let gone = if q.event_ids.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            store.get_recently_gone_events(Some(&city_name), 7)
+        } else {
+            Vec::new()
+        };
+        (act, gone)
     };
 
     let picked = filter_feed_events(
@@ -100,8 +129,14 @@ pub async fn get_calendar_ics(State(st): State<AppState>, Query(q): Query<FeedQu
         q.district.as_deref(),
         q.weekend_only.unwrap_or(false),
         q.event_ids.as_deref(),
+        q.price_tier.as_deref(),
+        q.free_only.unwrap_or(false),
+        q.indoor,
     );
-    let ics = build_ics(&picked, &city_name, None);
+    let excl_long = q
+        .exclude_longrun
+        .unwrap_or_else(|| q.event_ids.as_deref().is_none_or(|s| s.trim().is_empty()));
+    let ics = build_ics_with_options(&picked, &cancelled, &city_name, None, excl_long, 1);
     (
         [
             (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
@@ -130,7 +165,7 @@ pub async fn get_single_event_ics(State(st): State<AppState>, Path(event_id): Pa
         ev.extra.city.clone()
     };
     let cal_name = ev.name.clone();
-    let ics = build_ics(&[ev], &city_name, Some(&cal_name));
+    let ics = build_ics_with_options(&[ev], &[], &city_name, Some(&cal_name), false, 1);
     let disp = format!("attachment; filename=\"event-{event_id}.ics\"");
     (
         StatusCode::OK,
@@ -164,15 +199,35 @@ pub async fn get_rss_feed(
         &city_name,
         q.genre.as_deref(),
         q.district.as_deref(),
-        false,
-        None,
+        q.weekend_only.unwrap_or(false),
+        q.event_ids.as_deref(),
+        q.price_tier.as_deref(),
+        q.free_only.unwrap_or(false),
+        q.indoor,
     );
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("127.0.0.1:8000");
-    let site_url = format!("http://{host}");
-    let xml = build_rss(&picked, &city_name, &site_url);
+    let pub_url = cfg.get("push", "public_url").trim().trim_end_matches('/').to_string();
+    let site_url = if !pub_url.is_empty() {
+        pub_url
+    } else {
+        let proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(|s| s.trim())
+            .filter(|s| matches!(*s, "http" | "https"))
+            .unwrap_or("http");
+        let host = headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(header::HOST))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1:8000");
+        format!("{proto}://{host}")
+    };
+    let self_url = format!("{site_url}/api/feed.xml?city={}", urlencoding::encode(&city_name));
+    let xml = build_rss_with_self(&picked, &city_name, &site_url, &self_url);
     ([(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")], xml).into_response()
 }
 
@@ -182,6 +237,8 @@ pub struct ComboPlanRequest {
     pub event_ids: Option<Vec<i64>>,
     pub district: Option<String>,
     pub offset: Option<usize>,
+    pub day: Option<String>,
+    pub genre: Option<String>,
 }
 
 pub async fn plan_weekend_combo(
@@ -221,14 +278,31 @@ pub async fn plan_weekend_combo(
             .into_response();
     }
 
-    let plan = suggest_weekend_combo(
-        &events,
+    let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
+    let genre_filter = req.genre.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty() && *s != "ALL");
+    let filtered_events: Vec<Event> = events
+        .into_iter()
+        .filter(|e| {
+            let g = genre_of_rich(&e.name, &e.venue, &e.note, &e.category);
+            if !disabled.is_empty() && disabled.contains(g) {
+                return false;
+            }
+            if let Some(gf) = genre_filter {
+                return g == gf;
+            }
+            true
+        })
+        .collect();
+
+    let plan = suggest_weekend_combo_for_day(
+        &filtered_events,
         &city_name,
         w1_weather.as_ref(),
         req.district.as_deref(),
         3,
         req.offset.unwrap_or(0),
         Some(today),
+        req.day.as_deref(),
     );
     Json(plan).into_response()
 }

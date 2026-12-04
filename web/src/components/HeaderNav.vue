@@ -1,6 +1,6 @@
 <template>
   <header class="sticky top-0 z-50 w-full border-b border-hairline bg-white/95 backdrop-blur-sm">
-    <div class="mx-auto flex h-16 max-w-[880px] items-center justify-between gap-4 px-4 sm:px-6">
+    <div class="mx-auto flex h-16 max-w-[880px] items-center justify-between gap-2 px-4 sm:gap-4 sm:px-6">
       <!-- 品牌标识：圆形 logo + 文字标 -->
       <div class="flex flex-shrink-0 items-center gap-2.5">
         <div class="flex h-9 w-9 items-center justify-center rounded-full bg-ink">
@@ -15,31 +15,63 @@
           v-for="tab in tabs"
           :key="tab.id"
           @click="$emit('update:activeTab', tab.id)"
-          class="tactile-button inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-2 text-[12px] font-medium transition-colors sm:px-3.5 sm:text-[13px]"
+          class="tactile-button relative inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-2 text-[12px] font-medium transition-colors sm:px-3.5 sm:text-[13px]"
           :class="activeTab === tab.id
             ? 'bg-ink text-white'
             : 'border border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
         >
           <component :is="tab.icon" :size="14" class="hidden sm:block" />
           <span>{{ tab.label }}</span>
+          <span
+            v-if="tab.id === 'console' && taskStatus.running"
+            class="inline-flex h-1.5 w-1.5 rounded-full sm:hidden"
+            :class="taskStatus.stopping ? 'bg-accent-amber' : 'bg-accent-green'"
+          ></span>
         </button>
       </nav>
 
-      <!-- 右侧：城市选择胶囊 + 状态点 -->
-      <div class="flex flex-shrink-0 items-center gap-2">
+      <!-- 右侧：城市选择胶囊 + 写保护锁 + 状态点 -->
+      <div class="flex flex-shrink-0 items-center gap-1.5 sm:gap-2">
         <div class="relative">
           <MapPin class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" :size="13" />
           <select
             :value="currentCity"
             @change="$emit('update:currentCity', ($event.target as HTMLSelectElement).value)"
+            aria-label="选择城市"
             class="tactile-button cursor-pointer appearance-none rounded-xl border border-hairline bg-white py-1.5 pl-7 pr-6 text-[12px] font-medium text-ink outline-none transition-colors hover:border-ink/25 focus:border-ink/30 sm:pr-7"
           >
-            <option v-for="c in cities" :key="c" :value="c">{{ c }}</option>
+            <optgroup v-if="collectedCities.length" label="已有活动数据">
+              <option v-for="c in collectedCities" :key="c.name" :value="c.name">
+                {{ c.name }} ({{ c.count }})
+              </option>
+            </optgroup>
+            <optgroup v-if="uncollectedCities.length" :label="collectedCities.length ? '其他预设城市（待采集）' : '预设城市'">
+              <option v-for="c in uncollectedCities" :key="c.name" :value="c.name">
+                {{ c.name }}
+              </option>
+            </optgroup>
           </select>
           <ChevronDown class="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 text-muted sm:block" :size="12" />
         </div>
 
-        <div class="hidden items-center gap-1.5 rounded-xl border border-hairline bg-white px-2.5 py-1.5 sm:flex">
+        <button
+          v-if="authStatus?.token_required"
+          @click="$emit('open-auth')"
+          :title="authStatus.unlocked ? '写保护已解锁（点击管理 Token）' : '写保护已锁定（点击输入 Token 解锁）'"
+          class="tactile-button inline-flex items-center justify-center rounded-xl border px-2 py-1.5 text-[11px] transition-colors"
+          :class="authStatus.unlocked
+            ? 'border-accent-green/30 bg-accent-green/10 text-accent-green'
+            : 'border-accent-amber/40 bg-accent-amber/10 text-accent-amber'"
+        >
+          <Unlock v-if="authStatus.unlocked" :size="13" />
+          <Lock v-else :size="13" />
+        </button>
+
+        <button
+          @click="$emit('update:activeTab', 'console')"
+          :title="taskStatus.running ? '点击查看运行日志' : '前往任务中控'"
+          class="hidden items-center gap-1.5 rounded-xl border border-hairline bg-white px-2.5 py-1.5 transition-colors hover:border-ink/25 sm:flex"
+        >
           <span class="relative flex h-1.5 w-1.5">
             <span v-if="taskStatus.running" class="absolute inline-flex h-full w-full animate-ping rounded-full opacity-60" :class="taskStatus.stopping ? 'bg-accent-amber' : 'bg-accent-green'"></span>
             <span class="relative inline-flex h-1.5 w-1.5 rounded-full" :class="taskStatus.running ? (taskStatus.stopping ? 'bg-accent-amber' : 'bg-accent-green') : 'bg-hairline'"></span>
@@ -47,19 +79,23 @@
           <span class="whitespace-nowrap text-[11px] font-medium" :class="taskStatus.running ? (taskStatus.stopping ? 'text-accent-amber' : 'text-accent-green') : 'text-muted'">
             {{ taskStatus.running ? (taskStatus.stopping ? '停止中' : `${(taskStatus.task_type || '任务').toUpperCase()} 中`) : '就绪' }}
           </span>
-        </div>
+        </button>
       </div>
     </div>
   </header>
 </template>
 
 <script setup lang="ts">
-import { Radar, Terminal, SlidersHorizontal, Activity, MapPin, ChevronDown } from 'lucide-vue-next'
+import { computed } from 'vue'
+import { Radar, Terminal, SlidersHorizontal, Activity, MapPin, ChevronDown, Lock, Unlock } from 'lucide-vue-next'
+import type { AuthStatusResponse } from '../api/client'
 
-defineProps<{
+const props = defineProps<{
   activeTab: string
   currentCity: string
   cities: string[]
+  cityCounts: Record<string, number>
+  authStatus?: AuthStatusResponse | null
   taskStatus: {
     running: boolean
     task_type: string | null
@@ -72,7 +108,20 @@ defineProps<{
 defineEmits<{
   (e: 'update:activeTab', tab: string): void
   (e: 'update:currentCity', city: string): void
+  (e: 'open-auth'): void
 }>()
+
+const collectedCities = computed(() =>
+  props.cities
+    .map(name => ({ name, count: props.cityCounts[name] || 0 }))
+    .filter(x => x.count > 0)
+)
+
+const uncollectedCities = computed(() =>
+  props.cities
+    .map(name => ({ name, count: props.cityCounts[name] || 0 }))
+    .filter(x => x.count <= 0)
+)
 
 const tabs = [
   { id: 'intel', label: '活动情报', icon: Radar },

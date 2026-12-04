@@ -60,15 +60,159 @@ fn root_url_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^(https?://[^/]+)").unwrap())
 }
 
-pub fn html_to_text(html: &str) -> String {
-    if html.is_empty() {
-        return String::new();
+fn chrome_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<(?:header|nav|footer)\b[^>]*>.*?</(?:header|nav|footer)>").unwrap())
+}
+
+fn img_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<img\b[^>]*>").unwrap())
+}
+
+fn img_attr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?is)\b(?:data-original|data-src|data-lazy-src|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap()
+    })
+}
+
+fn anchor_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?is)<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>(.*?)</a>"#).unwrap()
+    })
+}
+
+fn img_marker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\[img:[^\]]+\]").unwrap())
+}
+
+fn resolve_abs_url(base_url: &str, raw: &str) -> Option<String> {
+    let href = html_escape::decode_html_entities(raw.trim()).into_owned();
+    let h = href.trim();
+    if h.is_empty()
+        || h.starts_with('#')
+        || h.to_lowercase().starts_with("javascript:")
+        || h.to_lowercase().starts_with("mailto:")
+        || h.to_lowercase().starts_with("tel:")
+        || h.to_lowercase().starts_with("data:")
+    {
+        return None;
     }
-    let s = script_re().replace_all(html, " ");
-    let s = style_re().replace_all(&s, " ");
-    let s = noscript_re().replace_all(&s, " ");
-    let s = svg_re().replace_all(&s, " ");
-    let s = br_re().replace_all(&s, "\n");
+    if let Ok(u) = url::Url::parse(h) {
+        if matches!(u.scheme(), "http" | "https") {
+            return Some(u.to_string());
+        }
+        return None;
+    }
+    if !base_url.is_empty() {
+        if let Ok(base) = url::Url::parse(base_url) {
+            if let Ok(joined) = base.join(h) {
+                if matches!(joined.scheme(), "http" | "https") {
+                    return Some(joined.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_noise_img(u: &str) -> bool {
+    let low = u.to_lowercase();
+    low.ends_with(".svg")
+        || [
+            "icon",
+            "logo",
+            "avatar",
+            "spacer",
+            "loading",
+            "placeholder",
+            "qrcode",
+            "erweima",
+            "favicon",
+            "1x1",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
+}
+
+fn is_noise_link_text(t: &str) -> bool {
+    let chars = t.chars().count();
+    if chars < 2 || chars > 120 {
+        return true;
+    }
+    matches!(
+        t,
+        "首页"
+            | "登录"
+            | "注册"
+            | "更多"
+            | "更多>"
+            | "查看更多"
+            | "上一页"
+            | "下一页"
+            | "末页"
+            | "尾页"
+            | "关于我们"
+            | "联系我们"
+            | "隐私政策"
+            | "用户协议"
+            | "返回顶部"
+            | "顶部"
+    )
+}
+
+fn extract_clean_text_with_links(html_slice: &str, base_url: &str) -> String {
+    let with_imgs = img_tag_re().replace_all(html_slice, |caps: &regex::Captures| {
+        let tag = &caps[0];
+        for acap in img_attr_re().captures_iter(tag) {
+            let raw = acap
+                .get(1)
+                .or_else(|| acap.get(2))
+                .or_else(|| acap.get(3))
+                .map(|m| m.as_str())
+                .unwrap_or("");
+            if let Some(abs) = resolve_abs_url(base_url, raw) {
+                if !is_noise_img(&abs) {
+                    return format!(" [img:{abs}] ");
+                }
+            }
+        }
+        " ".to_string()
+    });
+
+    let with_links = anchor_re().replace_all(&with_imgs, |caps: &regex::Captures| {
+        let href = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .or_else(|| caps.get(3))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        let inner_raw = &caps[4];
+        let imgs_inside: Vec<String> = img_marker_re()
+            .find_iter(inner_raw)
+            .map(|m| m.as_str().to_string())
+            .collect();
+        let inner_no_img = img_marker_re().replace_all(inner_raw, " ");
+        let inner_txt = tag_re().replace_all(&inner_no_img, " ");
+        let inner_dec = html_escape::decode_html_entities(&inner_txt);
+        let label = ws_re().replace_all(inner_dec.trim(), " ").into_owned();
+        let img_suffix = if imgs_inside.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", imgs_inside.join(" "))
+        };
+        if !label.is_empty() && !is_noise_link_text(&label) {
+            if let Some(abs) = resolve_abs_url(base_url, href) {
+                return format!(" [{label}]({abs}){img_suffix} ");
+            }
+        }
+        format!(" {label}{img_suffix} ")
+    });
+
+    let s = br_re().replace_all(&with_links, "\n");
     let s = tag_re().replace_all(&s, " ");
     let s = html_escape::decode_html_entities(&s);
     let s = ws_re().replace_all(&s, " ");
@@ -78,6 +222,27 @@ pub fn html_to_text(html: &str) -> String {
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub fn html_to_text_with_base(html: &str, base_url: &str) -> String {
+    if html.is_empty() {
+        return String::new();
+    }
+    let s = script_re().replace_all(html, " ");
+    let s = style_re().replace_all(&s, " ");
+    let s = noscript_re().replace_all(&s, " ");
+    let s = svg_re().replace_all(&s, " ");
+
+    let trimmed = chrome_re().replace_all(&s, " ");
+    let main_out = extract_clean_text_with_links(&trimmed, base_url);
+    if main_out.chars().count() >= 200 {
+        return main_out;
+    }
+    extract_clean_text_with_links(&s, base_url)
+}
+
+pub fn html_to_text(html: &str) -> String {
+    html_to_text_with_base(html, "")
 }
 
 #[derive(Clone, Debug)]
@@ -166,7 +331,7 @@ impl HtmlSource {
                 note: format!("{} | {target}", res.err),
             };
         }
-        let text = html_to_text(&res.text);
+        let text = html_to_text_with_base(&res.text, &target);
         let char_len = text.chars().count();
         let ok = char_len >= 200;
         let note = if ok {
@@ -197,7 +362,7 @@ impl HtmlSource {
                 0,
             );
         }
-        let text = html_to_text(&res.text);
+        let text = html_to_text_with_base(&res.text, &target);
         let char_len = text.chars().count();
         if char_len < 200 {
             return SourceResult::err(
