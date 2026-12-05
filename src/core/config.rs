@@ -452,7 +452,7 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
 
     let mut radar = BTreeMap::new();
     for (k, v) in [
-        ("window_days", "30"),
+        ("window_days", "15"),
         ("out_dir", "data/reports"),
         ("db", "data/radar.sqlite"),
         ("weekend_only", "true"),

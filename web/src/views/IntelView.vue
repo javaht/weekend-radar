@@ -10,9 +10,6 @@
           <h1 class="text-[22px] font-semibold leading-tight tracking-tight text-ink">
             {{ data?.city || city }}
           </h1>
-          <p class="mt-0.5 truncate text-[12px] text-muted">
-            {{ summaryLine }}
-          </p>
         </div>
       </div>
 
@@ -113,6 +110,7 @@
           class="field w-auto py-1.5 pr-7 text-[12px]"
         >
           <option value="default">默认排序</option>
+          <option value="indoor_first">优先看室内</option>
           <option value="price_asc">价格最低优先</option>
           <option value="ending_soon">即将结束优先</option>
         </select>
@@ -218,18 +216,6 @@
           </button>
 
           <button
-            @click="indoorFirst = !indoorFirst"
-            class="tactile-button inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] transition-colors"
-            :class="indoorFirst
-              ? 'border-accent-blue/40 bg-accent-blue/10 font-medium text-accent-blue'
-              : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
-            title="优先把室内场馆/沙龙排到前面"
-          >
-            <CloudRain :size="11" />
-            <span>室内优先</span>
-          </button>
-
-          <button
             @click="onlyWanted = !onlyWanted"
             class="tactile-button inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[12px] transition-colors"
             :class="onlyWanted
@@ -302,14 +288,6 @@
           <X :size="10" />
         </button>
         <button
-          v-if="indoorFirst"
-          @click="indoorFirst = false"
-          class="inline-flex items-center gap-1 rounded-full bg-accent-blue/10 px-2 py-0.5 text-accent-blue"
-        >
-          <span>室内优先</span>
-          <X :size="10" />
-        </button>
-        <button
           v-if="onlyWanted"
           @click="onlyWanted = false"
           class="inline-flex items-center gap-1 rounded-full bg-accent-amber/10 px-2 py-0.5 text-accent-amber"
@@ -330,7 +308,7 @@
           @click="sortMode = 'default'"
           class="inline-flex items-center gap-1 rounded-full bg-surface-subtle px-2 py-0.5 text-ink hover:bg-hairline"
         >
-          <span>{{ sortMode === 'price_asc' ? '价格最低优先' : '即将结束优先' }}</span>
+          <span>{{ sortMode === 'indoor_first' ? '优先看室内' : sortMode === 'price_asc' ? '价格最低优先' : '即将结束优先' }}</span>
           <X :size="10" />
         </button>
         <button
@@ -422,14 +400,6 @@
           >
             {{ group.weather.summary }}
           </span>
-          <button
-            v-if="group.weather?.rainy"
-            @click="indoorFirst = !indoorFirst"
-            class="text-[11px] font-medium text-accent-blue hover:underline"
-            :title="group.weather.tip || '优先将室内场馆排在前面'"
-          >
-            {{ indoorFirst ? '✓ 室内优先中' : '优先看室内' }}
-          </button>
           <span class="ml-auto text-[11px] text-muted-soft">{{ group.items.length }} 场</span>
         </div>
 
@@ -691,7 +661,7 @@
       :district="selectedDistrict"
       :priceTier="selectedPriceTier"
       :weekendOnly="activeSubTab.startsWith('w')"
-      :indoorOnly="indoorFirst"
+      :indoorOnly="sortMode === 'indoor_first'"
       @close="subOpen = false"
     />
 
@@ -708,7 +678,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onActivated, onBeforeUnmount, watch } from 'vue'
 import {
-  CalendarPlus, Check, Clock, CloudRain, EyeOff, MapPin,
+  CalendarPlus, Check, Clock, EyeOff, MapPin,
   MoreHorizontal, Navigation, Plus, RefreshCw, Rss, Search, Share2,
   SlidersHorizontal, Sparkles, Star, X,
 } from 'lucide-vue-next'
@@ -746,9 +716,8 @@ const onlyEndingSoon = ref(false)
 const enriching = ref(false)
 const priceTiers = ref<Array<{ id: string; label: string }>>([])
 const onlyGoods = ref(false)
-const indoorFirst = ref(false)
 const onlyWanted = ref(false)
-const sortMode = ref<'default' | 'price_asc' | 'ending_soon'>('default')
+const sortMode = ref<'default' | 'indoor_first' | 'price_asc' | 'ending_soon'>('default')
 const searchKeyword = ref('')
 const activeSubTab = ref('all')
 const moreFiltersOpen = ref(false)
@@ -850,7 +819,6 @@ const activeMoreFilterCount = computed(() => {
   if (selectedPriceTier.value) n++
   if (onlyEndingSoon.value) n++
   if (onlyGoods.value) n++
-  if (indoorFirst.value) n++
   if (onlyWanted.value) n++
   return n
 })
@@ -871,7 +839,6 @@ function resetAllFilters() {
   selectedVibeTag.value = null
   onlyEndingSoon.value = false
   onlyGoods.value = false
-  indoorFirst.value = false
   onlyWanted.value = false
   sortMode.value = 'default'
   searchKeyword.value = ''
@@ -1184,8 +1151,6 @@ const hiddenCountInCity = computed(() =>
   allEvents.value.filter(e => getUserState(e) === 'hidden').length
 )
 
-const freeCount = computed(() => allEvents.value.filter(e => e.price_tier === 'free').length)
-
 const vibeTagOptions = computed(() => {
   const counts: Record<string, number> = {}
   for (const e of allEvents.value) {
@@ -1308,7 +1273,7 @@ function extractMinPrice(ev: EventItem): number {
 function sortEvents(list: EventItem[]) {
   const arr = [...list]
   arr.sort((a, b) => {
-    if (indoorFirst.value) {
+    if (sortMode.value === 'indoor_first') {
       const ra = a.indoor === true ? 0 : a.indoor === null ? 1 : 2
       const rb = b.indoor === true ? 0 : b.indoor === null ? 1 : 2
       if (ra !== rb) return ra - rb
@@ -1327,16 +1292,6 @@ function sortEvents(list: EventItem[]) {
 }
 
 const filteredEvents = computed(() => sortEvents(currentTabEvents.value.filter(matchesFilters)))
-
-const summaryLine = computed(() => {
-  if (!data.value) return `正在汇总 ${props.city} 的周末活动情报`
-  const parts = [
-    `${data.value.total_active} 场活动`,
-    `未来 ${data.value.window_days} 天`,
-    `${freeCount.value} 场免费`,
-  ]
-  return `${parts.join(' · ')}　基准日 ${data.value.today}`
-})
 
 const displayGroups = computed(() => {
   const current = subTabs.value.find(s => s.id === activeSubTab.value)
@@ -1410,7 +1365,17 @@ function weekdayCn(raw: string) {
 }
 
 function formatTabLabel(label: string) {
-  const first = (label || '').split(' · ')[0] || ''
+  const parts = (label || '').split(' · ').filter(Boolean)
+  if (parts.length >= 2) {
+    const m1 = parts[0].match(/(\d+)\/(\d+)/)
+    const m2 = parts[parts.length - 1].match(/(\d+)\/(\d+)/)
+    if (m1 && m2) {
+      return m1[1] === m2[1]
+        ? `${m1[1]}/${m1[2]}-${m2[2]} 周六日`
+        : `${m1[1]}/${m1[2]}-${m2[1]}/${m2[2]} 周六日`
+    }
+  }
+  const first = parts[0] || ''
   const md = (first.match(/(\d+)\/(\d+)/) || [])[0] || first
   const wd = (first.match(/（(.*?)）/) || [])[1] || ''
   return wd ? `${md} ${weekdayCn(wd).replace('星期', '周')}` : md

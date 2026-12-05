@@ -141,7 +141,7 @@
               <label class="field-label">时间窗口天数 (window_days)</label>
               <input
                 v-model="configSections.radar.window_days"
-                @blur="savePatch({ radar: { window_days: String(configSections.radar.window_days || 30) } })"
+                @blur="savePatch({ radar: { window_days: String(configSections.radar.window_days || 15) } })"
                 type="number"
                 placeholder="例: 30"
                 class="field"

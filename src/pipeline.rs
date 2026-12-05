@@ -38,7 +38,7 @@ pub const EXIT_STOPPED: i32 = 4;
 
 pub fn window_of(cfg: &RadarConfig) -> (NaiveDate, i64, NaiveDate) {
     let today = Local::now().date_naive();
-    let days = cfg.as_int("radar", "window_days", 30);
+    let days = cfg.as_int("radar", "window_days", 15);
     (today, days, today + Duration::days(days))
 }
 

@@ -157,7 +157,7 @@ pub async fn get_grouped_events(State(st): State<AppState>, Query(q): Query<City
     let cfg = st.get_cfg(q.city.as_deref());
     let city_name = cfg.get("radar", "city").to_string();
     let today = Local::now().date_naive();
-    let days = cfg.as_int("radar", "window_days", 30);
+    let days = cfg.as_int("radar", "window_days", 15);
     let groups = weekend_groups(today, days);
 
     let (events, unenriched_count) = {
@@ -459,7 +459,7 @@ pub async fn import_events(
     configure_city(&city_name);
     let log = st.log_fn();
     let today = Local::now().date_naive();
-    let days = cfg.as_int("radar", "window_days", 30);
+    let days = cfg.as_int("radar", "window_days", 15);
     let window_end = today + chrono::Duration::days(days);
 
     let mut combined_parts = Vec::new();

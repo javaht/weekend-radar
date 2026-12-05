@@ -2,11 +2,22 @@
   <div class="mx-auto max-w-[880px] space-y-5 px-4 pb-20 pt-5 sm:px-6">
     <!-- 手动控制与实时诊断 -->
     <section class="panel p-5">
-      <div>
-        <h2 class="text-[16px] font-semibold tracking-tight text-ink">手动运行与源探测</h2>
-        <p class="mt-1 text-[12px] text-muted">
-          连通性探测跟随顶部城市 <strong class="text-ink">{{ city }}</strong>；正式采集支持多选或 All，推送可独立控制
-        </p>
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 class="text-[16px] font-semibold tracking-tight text-ink">手动运行与源探测</h2>
+          <p class="mt-1 text-[12px] text-muted">
+            连通性探测跟随顶部城市 <strong class="text-ink">{{ city }}</strong>；正式采集支持多选或 All，推送可独立控制
+          </p>
+        </div>
+        <span class="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface-soft px-2.5 py-1">
+          <span class="relative flex h-1.5 w-1.5">
+            <span v-if="props.taskStatus.running" class="absolute inline-flex h-full w-full animate-ping rounded-full opacity-60" :class="props.taskStatus.stopping ? 'bg-accent-amber' : 'bg-accent-green'"></span>
+            <span class="relative inline-flex h-1.5 w-1.5 rounded-full" :class="props.taskStatus.running ? (props.taskStatus.stopping ? 'bg-accent-amber' : 'bg-accent-green') : 'bg-hairline'"></span>
+          </span>
+          <span class="whitespace-nowrap text-[11px] font-medium" :class="props.taskStatus.running ? (props.taskStatus.stopping ? 'text-accent-amber' : 'text-accent-green') : 'text-muted'">
+            {{ props.taskStatus.running ? (props.taskStatus.stopping ? '停止中' : `${(props.taskStatus.task_type || '任务').toUpperCase()} 中`) : '就绪' }}
+          </span>
+        </span>
       </div>
 
       <!-- 采集城市与推送范围选择器 -->
@@ -403,7 +414,7 @@ import { api, type ScheduleItem, type ProbeResponse } from '../api/client'
 
 const props = defineProps<{
   city: string
-  taskStatus: { running: boolean; task_type: string | null; last_result?: Record<string, any> }
+  taskStatus: { running: boolean; task_type: string | null; city?: string | null; stopping?: boolean; last_result?: Record<string, any> }
   dataVersion?: number
 }>()
 
