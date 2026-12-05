@@ -79,7 +79,7 @@ function shortDateSpan(sd: string, ed: string): string {
   return b && b !== a ? `${a}~${b}` : a
 }
 
-function loadImageWithTimeout(src: string, timeoutMs = 4500): Promise<HTMLImageElement | null> {
+function loadImageWithTimeout(src: string, timeoutMs = 8000): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const img = new Image()
     let done = false

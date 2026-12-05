@@ -282,62 +282,79 @@ pub async fn get_event_cover(State(st): State<AppState>, Path(event_id): Path<i6
 
     let client = match reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(15))
         .build()
     {
         Ok(c) => c,
         Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
     };
-    let mut req = client
-        .get(parsed.as_str())
-        .header(
-            reqwest::header::USER_AGENT,
-            crate::core::fetch::UA,
-        );
+
+    // B 站会员购原图动辄 4~8MB，优先请求其 CDN @480w.jpg 缩略图，失败再回退原图
+    let mut candidates = Vec::with_capacity(2);
     if parsed
         .host_str()
-        .is_some_and(|h| h.to_ascii_lowercase().contains("doubanio.com"))
+        .is_some_and(|h| h.to_ascii_lowercase().contains("hdslb.com"))
+        && !parsed.path().contains('@')
+        && parsed.query().is_none()
     {
-        req = req.header(reqwest::header::REFERER, "https://www.douban.com/");
+        candidates.push(format!("{}@480w.jpg", parsed.as_str()));
+    }
+    candidates.push(parsed.as_str().to_string());
+
+    for target_url in &candidates {
+        let Some(t_parsed) = is_safe_public_cover_url(target_url) else {
+            continue;
+        };
+        let mut req = client
+            .get(t_parsed.as_str())
+            .header(reqwest::header::USER_AGENT, crate::core::fetch::UA);
+        if t_parsed
+            .host_str()
+            .is_some_and(|h| h.to_ascii_lowercase().contains("doubanio.com"))
+        {
+            req = req.header(reqwest::header::REFERER, "https://www.douban.com/");
+        }
+
+        let Ok(resp) = req.send().await else {
+            continue;
+        };
+        if !resp.status().is_success() || is_safe_public_cover_url(resp.url().as_str()).is_none() {
+            continue;
+        }
+        let ct_hdr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let final_path = resp.url().path().to_string();
+        let Some(mime) = infer_image_mime(&ct_hdr, &final_path) else {
+            continue;
+        };
+
+        let Ok(bytes) = resp.bytes().await else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+            continue;
+        }
+
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+                (
+                    HeaderName::from_static("x-content-type-options"),
+                    "nosniff".to_string(),
+                ),
+            ],
+            bytes,
+        )
+            .into_response();
     }
 
-    let Ok(resp) = req.send().await else {
-        return StatusCode::BAD_GATEWAY.into_response();
-    };
-    if !resp.status().is_success() || is_safe_public_cover_url(resp.url().as_str()).is_none() {
-        return StatusCode::BAD_GATEWAY.into_response();
-    }
-    let ct_hdr = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let final_path = resp.url().path().to_string();
-    let Some(mime) = infer_image_mime(&ct_hdr, &final_path) else {
-        return StatusCode::BAD_GATEWAY.into_response();
-    };
-
-    let Ok(bytes) = resp.bytes().await else {
-        return StatusCode::BAD_GATEWAY.into_response();
-    };
-    if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
-        return StatusCode::BAD_GATEWAY.into_response();
-    }
-
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, mime),
-            (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
-            (
-                HeaderName::from_static("x-content-type-options"),
-                "nosniff".to_string(),
-            ),
-        ],
-        bytes,
-    )
-        .into_response()
+    StatusCode::BAD_GATEWAY.into_response()
 }
 
 pub async fn get_rss_feed(
