@@ -34,6 +34,11 @@ pub const BAN_MARKERS: &[&str] = &[
     "请求过于频繁",
 ];
 
+fn safe_code_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<td[^>]*>\s*(\d{4})\s*</td>").unwrap())
+}
+
 fn handshake_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"WebShieldSessionVerify=([\w-]+)").unwrap())
@@ -65,6 +70,9 @@ pub struct FetchResult {
     pub url: String,
     pub err: String,
     pub elapsed: f64,
+    /// 本次响应的原始 `Set-Cookie` 值。少数源（大麦 mtop）的 token 只通过
+    /// Set-Cookie 下发，必须在握手时读到，否则算不出签名。
+    pub set_cookies: Vec<String>,
 }
 
 impl FetchResult {
@@ -76,7 +84,20 @@ impl FetchResult {
             url: url.into(),
             err: err.into(),
             elapsed,
+            set_cookies: Vec::new(),
         }
+    }
+
+    /// 从 Set-Cookie 里取指定 cookie 的值（不含属性）。
+    pub fn cookie_value(&self, name: &str) -> Option<String> {
+        let want = format!("{name}=");
+        for raw in &self.set_cookies {
+            let first = raw.split(';').next().unwrap_or("").trim();
+            if let Some(rest) = first.strip_prefix(&want) {
+                return Some(rest.to_string());
+            }
+        }
+        None
     }
 }
 
@@ -261,6 +282,13 @@ impl Fetcher {
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.trim().parse::<f64>().ok());
                     let elapsed = t0.elapsed().as_secs_f64();
+                    let set_cookies: Vec<String> = resp
+                        .headers()
+                        .get_all("set-cookie")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .map(|s| s.to_string())
+                        .collect();
                     if status == 404 {
                         return FetchResult::err(404, target, "HTTP 404", elapsed);
                     }
@@ -314,6 +342,39 @@ impl Fetcher {
                     };
                     let mut text = Self::decode_body(&ct, &bytes);
 
+                    // 明文安全码门槛（实测 090expo.com）：服务端返回 <2000 字节的表单页，
+                    // 4 位数字码直接写在 <td>NNNN</td> 里。POST 回同一 URL 后会话即放行。
+                    // 这不是 IP 频控，新会话必然被拦，所以必须在会话内自动过一次。
+                    if text.len() < 2000 && text.contains("safecode") {
+                        if let Some(code) = safe_code_re()
+                            .captures(&text)
+                            .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+                        {
+                            let body = format!(
+                                "safecode={code}&Submit={}",
+                                urlencoding::encode("浏览网页")
+                            );
+                            self.throttle_for_url(&target).await;
+                            if let Ok(r2) = self
+                                .client
+                                .post(&target)
+                                .headers(hdrs.clone())
+                                .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+                                .body(body)
+                                .send()
+                                .await
+                            {
+                                *self.calls.lock().await += 1;
+                                if let Ok(b2) = r2.bytes().await {
+                                    text = Self::decode_body(&ct, &b2);
+                                    (self.log)(&format!(
+                                        "  [i] 安全码门槛已通过 (code={code}) → {target}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
                     // 会话握手页：访问根路径种下 Session Cookie 后重取原页，最多 3 轮
                     for _ in 0..3 {
                         if !(text.len() < 2000 && handshake_re().is_match(&text)) {
@@ -358,6 +419,7 @@ impl Fetcher {
                             url: target,
                             err: "反爬拦截（命中验证页，需 cookie 或换 IP）".into(),
                             elapsed,
+                            set_cookies: set_cookies.clone(),
                         };
                     }
                     if expect_json && serde_json::from_str::<serde_json::Value>(&text).is_err() {
@@ -368,6 +430,7 @@ impl Fetcher {
                             url: target,
                             err: "返回的不是 JSON".into(),
                             elapsed,
+                            set_cookies: set_cookies.clone(),
                         };
                     }
                     return FetchResult {
@@ -377,6 +440,7 @@ impl Fetcher {
                         url: target,
                         err: String::new(),
                         elapsed,
+                        set_cookies: set_cookies.clone(),
                     };
                 }
                 Err(e) => {

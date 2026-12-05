@@ -579,9 +579,11 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
         sh_cfg.get("extra", "bili_area") == "310000" && sh_cfg.get("extra", "cpp_city") == "310000",
         "",
     );
+    // damai_city 现在存的是城市名（或直接写 damaiId 数字），mtop search 用的是 damaiId
+    // 而不是天气 cityCode，写天气码会被当成非法 damaiId 查不到数据。
     check(
-        "大麦自动切换上海城市码 101020100",
-        sh_cfg.get("extra", "damai_city") == "101020100",
+        "大麦自动切换上海城市名",
+        sh_cfg.get("extra", "damai_city") == "上海",
         "",
     );
     check(

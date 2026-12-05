@@ -89,89 +89,414 @@ fn fmt_yuan(v: f64) -> String {
     }
 }
 
+/// 大麦：走 mtop H5 网关（search.damai.cn 的 searchajax 被 x5sec 滑块挡住，走不通）。
+///
+/// 三个必须知道的点（2026-12 实测）：
+/// 1. 握手：先发一次无 sign 请求，服务端下发 `_m_h5_tk=<token>_<过期>`，
+///    取 `_` 前的部分作为 token，再算 sign = md5(token&t&appKey&data)。
+/// 2. `data` 里 **必须** 带 `returnItemOption: 4`。缺了它接口照样回 SUCCESS，
+///    但 total 恒为 0、列表为空 —— 看起来像"接口没数据"，其实只是缺参数。
+/// 3. search 接口有独立风控：过密会回 RGV587 / x5sec 滑块，且惩罚按接口生效、
+///    持续 40 分钟以上。所以这里只翻很少的页，并把 RGV587 明确报成"被风控"。
 pub struct DamaiSource {
     pub url: String,
     pub city: String,
     pub keyword: String,
+    pub pages: usize,
+}
+
+const DAMAI_APPKEY: &str = "12574478";
+const DAMAI_JSV: &str = "2.7.5";
+const DAMAI_HOST: &str = "https://mtop.damai.cn/h5/";
+const DAMAI_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
+/// 大麦 search 接口的封禁按接口生效、可持续 40 分钟以上，
+/// 一旦命中就在进程内冷却 1 小时，避免定时任务每轮都去撞一次把封禁续期。
+static DAMAI_COOLDOWN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn damai_md5(s: &str) -> String {
+    use md5::{Digest, Md5};
+    let mut h = Md5::new();
+    h.update(s.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+fn damai_strip_tags(s: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    re.replace_all(s, "").trim().to_string()
+}
+
+fn damai_schema_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[?&]id=(\d+)").unwrap())
+}
+
+fn damai_parse_cities(obj: &Value) -> BTreeMap<String, i64> {
+    let mut cities = BTreeMap::new();
+    if let Some(areas) = obj.get("data").and_then(|d| d.get("areas")).and_then(|a| a.as_array()) {
+        for area in areas {
+            if let Some(list) = area.get("cities").and_then(|c| c.as_array()) {
+                for c in list {
+                    let Some(cm) = c.as_object() else { continue };
+                    let name = first_str(cm, &["name"]);
+                    let id = cm.get("damaiId").and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    });
+                    if !name.is_empty() {
+                        if let Some(id) = id {
+                            cities.insert(name, id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cities
+}
+
+fn damai_parse_item(item: &Value, default_url: &str) -> Option<Event> {
+    let m = item.as_object()?;
+    let name = damai_strip_tags(&first_str(m, &["name", "nameNoHtml", "title"]));
+    if name.is_empty() {
+        return None;
+    }
+    let (start, end) = damai_parse_show_time(&first_str(m, &["showTime", "show_time"]));
+    let start = start?;
+    let id = first_str(m, &["id", "itemId"]);
+    let schema = first_str(m, &["schema"]);
+    let url = if let Some(c) = damai_schema_id_re().captures(&schema) {
+        format!("https://detail.damai.cn/item.htm?id={}", &c[1])
+    } else if !id.is_empty() {
+        format!("https://detail.damai.cn/item.htm?id={id}")
+    } else {
+        String::new()
+    };
+    let raw = json!({
+        "name": name,
+        "start_date": start,
+        "end_date": end.unwrap_or_default(),
+        "venue": first_str(m, &["venueName", "venue"]),
+        "price_text": first_str(m, &["priceStr", "formattedPriceStr", "priceLow"]),
+        "url": url,
+        "note": first_str(m, &["guideCategoryName", "categoryName"]),
+        "cover_url": first_str(m, &["verticalPic", "pic", "poster"]),
+    });
+    coerce_event(&raw, "damai", "A", default_url)
+}
+
+/// `showTime` 形如 `2026.12.19 周六 10:00`、`2027.01.01-01.03`、`2026.12.26-12.27`。
+/// 返回 (开始, 结束)，统一成 YYYY-MM-DD。
+fn damai_parse_show_time(s: &str) -> (Option<String>, Option<String>) {
+    static RANGE: OnceLock<Regex> = OnceLock::new();
+    static SINGLE: OnceLock<Regex> = OnceLock::new();
+    let range = RANGE.get_or_init(|| {
+        Regex::new(r"^(\d{4})\.(\d{1,2})\.(\d{1,2})\s*-\s*(?:(\d{4})\.)?(\d{1,2})\.(\d{1,2})").unwrap()
+    });
+    let single = SINGLE.get_or_init(|| Regex::new(r"^(\d{4})\.(\d{1,2})\.(\d{1,2})").unwrap());
+    let s = s.trim();
+    if let Some(c) = range.captures(s) {
+        let y1 = &c[1];
+        let y2 = c.get(4).map(|m| m.as_str()).unwrap_or(y1);
+        let start = format!("{y1}-{:02}-{:02}", c[2].parse::<u32>().unwrap_or(1), c[3].parse::<u32>().unwrap_or(1));
+        let end = format!("{y2}-{:02}-{:02}", c[5].parse::<u32>().unwrap_or(1), c[6].parse::<u32>().unwrap_or(1));
+        return (Some(start), Some(end));
+    }
+    if let Some(c) = single.captures(s) {
+        let one = format!("{}-{:02}-{:02}", &c[1], c[2].parse::<u32>().unwrap_or(1), c[3].parse::<u32>().unwrap_or(1));
+        return (Some(one.clone()), Some(one));
+    }
+    (None, None)
 }
 
 impl DamaiSource {
     pub fn new(url: &str, cfg: &BTreeMap<String, String>) -> Self {
         Self {
             url: url.to_string(),
-            city: cfg.get("damai_city").cloned().unwrap_or_else(|| "101010100".into()),
+            city: cfg.get("damai_city").cloned().unwrap_or_else(|| "北京".into()),
             keyword: cfg.get("damai_keyword").cloned().unwrap_or_else(|| "漫展".into()),
+            pages: cfg
+                .get("damai_pages")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 3),
         }
     }
 
-    pub async fn fetch(&self, fetcher: &Fetcher) -> SourceResult {
-        let ts = chrono::Utc::now().timestamp_millis().to_string();
-        let params = [
-            ("city", self.city.as_str()),
-            ("keyword", self.keyword.as_str()),
-            ("ctl", ""),
-            ("order", "1"),
-            ("page", "1"),
-            ("ts", ts.as_str()),
-        ];
-        let hdrs = [
-            ("Referer", "https://search.damai.cn/"),
-            ("Accept", "application/json, text/plain, */*"),
-        ];
-        let res = fetcher.get_json(&self.url, Some(&params), Some(&hdrs)).await;
+    fn mtop_url(api: &str, ver: &str, data: &str, tk: Option<&str>) -> String {
+        let t = chrono::Utc::now().timestamp_millis().to_string();
+        let mut qs = format!(
+            "jsv={DAMAI_JSV}&appKey={DAMAI_APPKEY}&t={t}&api={api}&v={ver}&type=originaljson&dataType=json&timeout=20000&data={}",
+            urlencoding::encode(data)
+        );
+        if let Some(tk) = tk {
+            let sign = damai_md5(&format!("{tk}&{t}&{DAMAI_APPKEY}&{data}"));
+            qs.push_str(&format!("&sign={sign}"));
+        }
+        format!("{DAMAI_HOST}{api}/{ver}/?{qs}")
+    }
+
+    fn hdrs() -> [(&'static str, &'static str); 3] {
+        [
+            ("User-Agent", DAMAI_UA),
+            ("Referer", "https://m.damai.cn/"),
+            ("Accept", "application/json"),
+        ]
+    }
+
+    /// 握手：先发无 sign 请求拿 `_m_h5_tk`，再补发带签名的 `cities.query` 拉取城市映射表。
+    /// （无签名请求只会下发 cookie 并返回 FAIL_SYS_TOKEN_EMPTY，不会返回 data.areas）
+    async fn handshake(&self, fetcher: &Fetcher) -> Result<(String, BTreeMap<String, i64>), String> {
+        let data = r#"{"queryType":1}"#;
+        let url = Self::mtop_url("mtop.damai.wireless.cities.query", "1.0", data, None);
+        let res = fetcher.get_json(&url, None, Some(&Self::hdrs())).await;
         if !res.ok {
-            return SourceResult::err(
-                "damai",
-                if res.err.is_empty() { format!("HTTP {}", res.status) } else { res.err },
-                false,
-                res.text.len(),
-            );
+            return Err(format!("握手请求失败: {}", if res.err.is_empty() { format!("HTTP {}", res.status) } else { res.err }));
+        }
+        let tk = res
+            .cookie_value("_m_h5_tk")
+            .and_then(|v| v.split('_').next().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "握手失败: 未拿到 _m_h5_tk（IP 可能已被整机风控）".to_string())?;
+        let signed_url = Self::mtop_url("mtop.damai.wireless.cities.query", "1.0", data, Some(&tk));
+        let city_res = fetcher.get_json(&signed_url, None, Some(&Self::hdrs())).await;
+        let cities = if city_res.ok {
+            serde_json::from_str::<Value>(&city_res.text)
+                .map(|obj| damai_parse_cities(&obj))
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        Ok((tk, cities))
+    }
+
+    fn resolve_city_id(&self, cities: &BTreeMap<String, i64>) -> i64 {
+        // damai_city 允许直接写 damaiId 数字；写城市名则查表；查不到用全国 0。
+        let raw = self.city.trim();
+        if let Ok(n) = raw.parse::<i64>() {
+            // 老配置里存的是天气 cityCode（1010xxxx），不是 damaiId。
+            // 直接当 damaiId 用会查不到任何项目，所以先翻译回城市名。
+            let legacy = match n {
+                101010100 => Some("北京"),
+                101020100 => Some("上海"),
+                101280100 => Some("广州"),
+                101280600 => Some("深圳"),
+                101210100 => Some("杭州"),
+                101270100 => Some("成都"),
+                101200100 => Some("武汉"),
+                101190100 => Some("南京"),
+                101110100 => Some("西安"),
+                101040100 => Some("重庆"),
+                101190400 => Some("苏州"),
+                101030100 => Some("天津"),
+                101250100 => Some("长沙"),
+                _ => None,
+            };
+            if let Some(name) = legacy {
+                return cities.get(name).copied().unwrap_or(0);
+            }
+            return n;
+        }
+        let name = normalize_city_name(raw);
+        cities.get(&name).copied().unwrap_or(0)
+    }
+
+    /// 降级通道：正在热抢 / 广播位项目。不可按关键词过滤，但字段与 search 一致。
+    async fn fetch_broadcast(&self, fetcher: &Fetcher, tk: &str, city_id: i64) -> (Vec<Event>, usize, String) {
+        let data = json!({ "cityId": if city_id > 0 { city_id } else { 852 } }).to_string();
+        let url = Self::mtop_url("mtop.damai.wireless.search.broadcast.list", "1.0", &data, Some(tk));
+        let res = fetcher.get_json(&url, None, Some(&Self::hdrs())).await;
+        if !res.ok {
+            return (Vec::new(), res.text.len(), format!("降级请求失败: {}", res.err));
         }
         let Ok(obj) = serde_json::from_str::<Value>(&res.text) else {
-            return SourceResult::err("damai", "返回非 JSON", false, res.text.len());
+            return (Vec::new(), res.text.len(), "降级返回非 JSON".into());
         };
-        let Some(lst) = find_list(&obj, &["nameNoHtml", "name", "projectName", "showTime"], 0) else {
-            return SourceResult::err(
-                "damai",
-                "未找到结果列表(接口可能已改版, 用 --probe 复核)",
-                false,
-                res.text.len(),
-            );
-        };
+        let mut items: Vec<Value> = Vec::new();
+        if let Some(mods) = obj.get("data").and_then(|d| d.get("modules")).and_then(|m| m.as_array()) {
+            for m in mods {
+                if let Some(list) = m.get("items").and_then(|i| i.as_array()) {
+                    items.extend(list.iter().cloned());
+                }
+            }
+        }
+        if let Some(top) = obj.get("data").and_then(|d| d.get("top")) {
+            if !top.is_null() {
+                items.insert(0, top.clone());
+            }
+        }
         let mut events = Vec::new();
-        for item in lst {
-            let Some(m) = item.as_object() else { continue };
-            let name = first_str(m, &["nameNoHtml", "name", "projectName", "nameHtml"]);
-            let start = first_val(m, &["showTime", "show_time", "startTime", "start_time"]);
-            if name.is_empty() || start.is_none() {
+        let mut seen = std::collections::HashSet::new();
+        for item in &items {
+            let Some(ev) = damai_parse_item(item, &self.url) else { continue };
+            if !seen.insert(ev.name.clone()) {
                 continue;
             }
-            let pid = first_str(m, &["id", "projectId", "project_id", "itemId"]);
-            let url = if pid.is_empty() {
-                String::new()
-            } else {
-                format!("https://detail.damai.cn/item.htm?id={pid}")
-            };
-            let raw = json!({
-                "name": name,
-                "start_date": start.unwrap(),
-                "venue": first_str(m, &["venueName", "venue_name", "venue"]),
-                "price_text": first_str(m, &["priceStr", "price_str", "price"]),
-                "url": url,
-                "note": first_str(m, &["categoryName", "category_name"]),
-                "cover_url": first_str(m, &["verticalPic", "pic", "poster"]),
-            });
-            if let Some(ev) = coerce_event(&raw, "damai", "A", &self.url) {
-                events.push(ev);
+            events.push(ev);
+        }
+        let note = format!("降级条数={}", events.len());
+        (events, res.text.len(), note)
+    }
+
+    async fn fallback_on_punish(
+        &self,
+        fetcher: &Fetcher,
+        tk: &str,
+        city_id: i64,
+        raw_bytes: usize,
+        existing: Vec<Event>,
+    ) -> SourceResult {
+        DAMAI_COOLDOWN.store(
+            chrono::Utc::now().timestamp() + 3600,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if existing.is_empty() {
+            // 风控只针对 search.search 这一个接口，broadcast.list 仍可用。
+            // 降级拿到的不是关键词过滤结果，但字段结构一致、含日期/城市/票价，
+            // 比"这一轮 damai 空着"有用得多。标注清楚来源即可。
+            let (evs, n, note) = self.fetch_broadcast(fetcher, tk, city_id).await;
+            let total_bytes = raw_bytes + n;
+            if !evs.is_empty() {
+                return SourceResult::ok(
+                    "damai",
+                    evs,
+                    format!("search 被风控(RGV587) → 已降级 broadcast.list (cityId={city_id}); {note}"),
+                    false,
+                    total_bytes,
+                );
             }
+            return SourceResult::ok(
+                "damai",
+                existing,
+                format!("被大麦风控(RGV587/滑块, cityId={city_id}), 已进入 1 小时冷却; 降级通道也无数据"),
+                false,
+                total_bytes,
+            );
         }
         SourceResult::ok(
             "damai",
-            events,
-            format!("关键词={}", self.keyword),
+            existing,
+            format!(
+                "关键词={} cityId={} 后续翻页被风控(RGV587), 已进入 1 小时冷却",
+                self.keyword, city_id
+            ),
             false,
-            res.text.len(),
+            raw_bytes,
         )
+    }
+
+    pub async fn fetch(&self, fetcher: &Fetcher) -> SourceResult {
+        let until = DAMAI_COOLDOWN.load(std::sync::atomic::Ordering::Relaxed);
+        let cooling = until > chrono::Utc::now().timestamp();
+        // 握手：拿 token + 城市表。cookie 由 Fetcher 的 cookie_store 自动带上。
+        // 冷却期内也握手（cities.query 不受 search 风控牵连），这样才能走降级通道。
+        let (tk, cities) = match self.handshake(fetcher).await {
+            Ok(v) => v,
+            Err(e) => {
+                return SourceResult::ok(
+                    "damai",
+                    Vec::new(),
+                    format!("握手失败({e}){}", if cooling { "，且 search 处于风控冷却" } else { "" }),
+                    false,
+                    0,
+                )
+            }
+        };
+        let city_id = self.resolve_city_id(&cities);
+        if cooling {
+            let (evs, n, note) = self.fetch_broadcast(fetcher, &tk, city_id).await;
+            return SourceResult::ok(
+                "damai",
+                evs,
+                format!(
+                    "search 风控冷却中(剩 {} 秒, cityId={city_id}) → broadcast 降级; {note}",
+                    until - chrono::Utc::now().timestamp()
+                ),
+                false,
+                n,
+            );
+        }
+        let mut events = Vec::new();
+        let mut raw_bytes = 0usize;
+        let mut total_reported = 0i64;
+
+        for page in 1..=self.pages {
+            let data = json!({
+                "cityId": city_id,
+                "longitude": 0,
+                "latitude": 0,
+                "pageIndex": page,
+                "pageSize": 30,
+                "keyword": self.keyword,
+                "sourceType": 11,
+                // ★ 缺这一项接口会回 SUCCESS 但 total=0，务必保留
+                "returnItemOption": 4,
+                "option": 434,
+            })
+            .to_string();
+            let url = Self::mtop_url("mtop.damai.wireless.search.search", "1.0", &data, Some(&tk));
+            let res = fetcher.get_json(&url, None, Some(&Self::hdrs())).await;
+            if !res.ok {
+                // 被风控时 body 里是 RGV587 / x5sec 的 punish 页，要报清楚，
+                // 否则会被当成"站点挂了"去反复重试，把封禁越拖越长。
+                if res.text.contains("RGV587") || res.text.contains("x5secdata") {
+                    return self
+                        .fallback_on_punish(fetcher, &tk, city_id, raw_bytes + res.text.len(), events)
+                        .await;
+                }
+                if page == 1 {
+                    return SourceResult::err(
+                        "damai",
+                        if res.err.is_empty() { format!("HTTP {}", res.status) } else { res.err },
+                        false,
+                        res.text.len(),
+                    );
+                }
+                break;
+            }
+            raw_bytes += res.text.len();
+            let Ok(obj) = serde_json::from_str::<Value>(&res.text) else {
+                return SourceResult::err("damai", "返回非 JSON", false, raw_bytes);
+            };
+            let ret = obj
+                .get("ret")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" | "))
+                .unwrap_or_default();
+            if ret.contains("RGV587") || ret.contains("USER_VALIDATE") {
+                return self
+                    .fallback_on_punish(fetcher, &tk, city_id, raw_bytes, events)
+                    .await;
+            }
+            if !ret.starts_with("SUCCESS") {
+                if page == 1 {
+                    return SourceResult::err("damai", format!("mtop 返回: {ret}"), false, raw_bytes);
+                }
+                break;
+            }
+            let d = obj.get("data").cloned().unwrap_or(Value::Null);
+            total_reported = d.get("total").and_then(|v| v.as_i64()).unwrap_or(total_reported);
+            let list = d
+                .get("projectInfo")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if list.is_empty() {
+                break;
+            }
+            for item in &list {
+                if let Some(ev) = damai_parse_item(item, &self.url) {
+                    events.push(ev);
+                }
+            }
+        }
+
+        let note = format!(
+            "关键词={} cityId={} 接口 total={} 翻页={}",
+            self.keyword, city_id, total_reported, self.pages
+        );
+        SourceResult::ok("damai", events, note, false, raw_bytes)
     }
 }
 
@@ -502,25 +827,40 @@ pub struct CnccSource {
 }
 
 impl CnccSource {
+    /// 采集窗口默认 30 天，跨两个月时只查当月+下月会漏掉「下下月」的展会，
+    /// 这里按月展开到今天之后 3 个月，并按标题+开始日期去重。
+    const MONTH_SPAN: u32 = 3;
+
+    fn months_from(today: NaiveDate) -> Vec<String> {
+        let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap();
+        (0..=Self::MONTH_SPAN)
+            .map(|i| {
+                let d = first + Duration::days(31 * i as i64);
+                let d = NaiveDate::from_ymd_opt(d.year(), d.month(), 1).unwrap();
+                d.format("%Y-%m").to_string()
+            })
+            .collect()
+    }
+
     pub async fn fetch(&self, fetcher: &Fetcher) -> SourceResult {
         let today = Local::now().date_naive();
-        let m1 = today.format("%Y-%m").to_string();
-        let m2 = (NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap() + Duration::days(32))
-            .format("%Y-%m")
-            .to_string();
+        let months = Self::months_from(today);
         let hdrs = [
             ("Referer", "https://www.cnccchina.com/activity.html"),
             ("Accept", "application/json, text/javascript, */*"),
         ];
         let mut events = Vec::new();
         let mut total_bytes = 0usize;
-        for m in [&m1, &m2] {
+        let mut ok_months = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for m in &months {
             let res = fetcher
                 .get_json(&self.url, Some(&[("month", m.as_str())]), Some(&hdrs))
                 .await;
             if !res.ok {
                 continue;
             }
+            ok_months += 1;
             total_bytes += res.text.len();
             let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&res.text) else {
                 continue;
@@ -531,6 +871,9 @@ impl CnccSource {
                 let st = first_str(obj, &["start_time"]).replace('.', "-");
                 let et = first_str(obj, &["end_time"]).replace('.', "-");
                 if title.is_empty() || st.is_empty() {
+                    continue;
+                }
+                if !seen.insert(format!("{title}|{st}")) {
                     continue;
                 }
                 let desc = first_str(obj, &["desc"]);
@@ -548,10 +891,23 @@ impl CnccSource {
                 }
             }
         }
+        if ok_months == 0 {
+            return SourceResult::err(
+                "cncc",
+                format!("接口全部失败 months={}", months.join(",")),
+                false,
+                total_bytes,
+            );
+        }
         SourceResult::ok(
             "cncc",
             events,
-            format!("months={m1},{m2}"),
+            format!(
+                "months={} ok={}/{}",
+                months.join(","),
+                ok_months,
+                months.len()
+            ),
             false,
             total_bytes,
         )
@@ -1048,5 +1404,66 @@ impl CsdnCalendarSource {
             false,
             res.text.len(),
         )
+    }
+}
+
+#[cfg(test)]
+mod damai_tests {
+    use super::*;
+
+    #[test]
+    fn parse_cities_supports_int_and_string_damai_id() {
+        let payload = json!({
+            "data": {
+                "areas": [
+                    {
+                        "cities": [
+                            {"name": "北京", "damaiId": 852},
+                            {"name": "上海", "damaiId": "872"},
+                            {"name": "广州", "damaiId": 893}
+                        ]
+                    }
+                ]
+            }
+        });
+        let map = damai_parse_cities(&payload);
+        assert_eq!(map.get("北京"), Some(&852));
+        assert_eq!(map.get("上海"), Some(&872));
+        assert_eq!(map.get("广州"), Some(&893));
+    }
+
+    #[test]
+    fn resolve_city_id_handles_names_legacy_codes_and_numeric_ids() {
+        let mut cities = BTreeMap::new();
+        cities.insert("北京".to_string(), 852);
+        cities.insert("上海".to_string(), 872);
+
+        let make = |city: &str| -> DamaiSource {
+            let mut cfg = BTreeMap::new();
+            cfg.insert("damai_city".to_string(), city.to_string());
+            DamaiSource::new("https://mtop.damai.cn/", &cfg)
+        };
+
+        assert_eq!(make("北京").resolve_city_id(&cities), 852);
+        assert_eq!(make("上海市").resolve_city_id(&cities), 872);
+        assert_eq!(make("101020100").resolve_city_id(&cities), 872);
+        assert_eq!(make("893").resolve_city_id(&cities), 893);
+        assert_eq!(make("火星").resolve_city_id(&cities), 0);
+    }
+
+    #[test]
+    fn parse_show_time_handles_single_same_year_and_cross_year_ranges() {
+        assert_eq!(
+            damai_parse_show_time("2026.12.19 周六 10:00"),
+            (Some("2026-12-19".to_string()), Some("2026-12-19".to_string()))
+        );
+        assert_eq!(
+            damai_parse_show_time("2026.12.26-12.27"),
+            (Some("2026-12-26".to_string()), Some("2026-12-27".to_string()))
+        );
+        assert_eq!(
+            damai_parse_show_time("2026.12.31-2027.01.03"),
+            (Some("2026-12-31".to_string()), Some("2027-01-03".to_string()))
+        );
     }
 }

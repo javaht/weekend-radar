@@ -28,7 +28,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "北京".into(),
                 adcode: "110000".into(),
-                damai_city: "101010100".into(),
+                damai_city: "北京".into(),
                 bendibao_city: "bj".into(),
                 bendibao_host: "".into(),
                 douban_city: "beijing".into(),
@@ -52,7 +52,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "上海".into(),
                 adcode: "310000".into(),
-                damai_city: "101020100".into(),
+                damai_city: "上海".into(),
                 bendibao_city: "sh".into(),
                 bendibao_host: "".into(),
                 douban_city: "shanghai".into(),
@@ -74,7 +74,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "广州".into(),
                 adcode: "440100".into(),
-                damai_city: "101280100".into(),
+                damai_city: "广州".into(),
                 bendibao_city: "gz".into(),
                 bendibao_host: "".into(),
                 douban_city: "guangzhou".into(),
@@ -93,7 +93,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "深圳".into(),
                 adcode: "440300".into(),
-                damai_city: "101280600".into(),
+                damai_city: "深圳".into(),
                 bendibao_city: "sz".into(),
                 bendibao_host: "sz.bendibao.com".into(),
                 douban_city: "shenzhen".into(),
@@ -112,7 +112,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "杭州".into(),
                 adcode: "330100".into(),
-                damai_city: "101210100".into(),
+                damai_city: "杭州".into(),
                 bendibao_city: "hz".into(),
                 bendibao_host: "".into(),
                 douban_city: "hangzhou".into(),
@@ -131,7 +131,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "成都".into(),
                 adcode: "510100".into(),
-                damai_city: "101270100".into(),
+                damai_city: "成都".into(),
                 bendibao_city: "cd".into(),
                 bendibao_host: "".into(),
                 douban_city: "chengdu".into(),
@@ -151,7 +151,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "武汉".into(),
                 adcode: "420100".into(),
-                damai_city: "101200100".into(),
+                damai_city: "武汉".into(),
                 bendibao_city: "wh".into(),
                 bendibao_host: "".into(),
                 douban_city: "wuhan".into(),
@@ -167,7 +167,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "南京".into(),
                 adcode: "320100".into(),
-                damai_city: "101190100".into(),
+                damai_city: "南京".into(),
                 bendibao_city: "nj".into(),
                 bendibao_host: "".into(),
                 douban_city: "nanjing".into(),
@@ -183,7 +183,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "西安".into(),
                 adcode: "610100".into(),
-                damai_city: "101110100".into(),
+                damai_city: "西安".into(),
                 bendibao_city: "xa".into(),
                 bendibao_host: "".into(),
                 douban_city: "xian".into(),
@@ -199,7 +199,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "重庆".into(),
                 adcode: "500000".into(),
-                damai_city: "101040100".into(),
+                damai_city: "重庆".into(),
                 bendibao_city: "cq".into(),
                 bendibao_host: "".into(),
                 douban_city: "chongqing".into(),
@@ -215,7 +215,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "苏州".into(),
                 adcode: "320500".into(),
-                damai_city: "101190400".into(),
+                damai_city: "苏州".into(),
                 bendibao_city: "suzhou".into(),
                 bendibao_host: "".into(),
                 douban_city: "suzhou".into(),
@@ -231,7 +231,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "天津".into(),
                 adcode: "120000".into(),
-                damai_city: "101030100".into(),
+                damai_city: "天津".into(),
                 bendibao_city: "tj".into(),
                 bendibao_host: "".into(),
                 douban_city: "tianjin".into(),
@@ -247,7 +247,7 @@ pub fn city_presets_list() -> &'static Vec<CityPreset> {
             CityPreset {
                 name: "长沙".into(),
                 adcode: "430100".into(),
-                damai_city: "101250100".into(),
+                damai_city: "长沙".into(),
                 bendibao_city: "cs".into(),
                 bendibao_host: "".into(),
                 douban_city: "changsha".into(),
@@ -505,6 +505,9 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
         ("retries", "3"),
         ("backoff_base", "2"),
         ("allow_http", "www.090expo.com,090expo.com,www.manzhan.com,manzhan.com"),
+        // 按源覆盖 UA：`name=UA; name2=UA2`。空 = 全部使用全局 UA。
+        // 注意：新配置键必须在这里注册，否则 load_config 的合并逻辑会静默丢弃。
+        ("ua_overrides", ""),
     ] {
         fetch.insert(k.into(), v.into());
     }
@@ -513,8 +516,9 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
     let mut extra = BTreeMap::new();
     for (k, v) in [
         ("city", "北京"),
-        ("damai_city", "101010100"),
+        ("damai_city", "北京"),
         ("damai_keyword", "漫展"),
+        ("damai_pages", "1"),
         ("bili_area", "110000"),
         ("bili_ptype", "展览,演出,本地生活"),
         ("bili_pagesize", "20"),
@@ -651,6 +655,24 @@ impl RadarConfig {
             .map(|x| x.trim().to_string())
             .filter(|x| !x.is_empty())
             .collect()
+    }
+
+    /// 按源覆盖 User-Agent。格式：`cnena=UA串; zuoyebang=UA串`。
+    /// 用 `;` 分隔条目（UA 本身含逗号，不能用逗号）。
+    pub fn source_ua(&self, name: &str) -> Option<String> {
+        let raw = self.get("fetch", "ua_overrides");
+        for entry in raw.split(';') {
+            let Some((k, v)) = entry.split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case(name.trim()) {
+                let ua = v.trim();
+                if !ua.is_empty() {
+                    return Some(ua.to_string());
+                }
+            }
+        }
+        None
     }
 }
 
@@ -882,7 +904,7 @@ pub fn apply_env_and_city(cfg: &mut RadarConfig, cli: Option<&CliOverrides>) {
                 cfg.set("extra", "cpp_city", &preset.adcode);
             }
         }
-        if !preset.damai_city.is_empty() && matches!(cfg.get("extra", "damai_city"), "" | "101010100") {
+        if !preset.damai_city.is_empty() && matches!(cfg.get("extra", "damai_city"), "" | "北京" | "101010100") {
             cfg.set("extra", "damai_city", &preset.damai_city);
         }
         if cfg.get("extra", "expo090_article").contains("7772") {
@@ -940,7 +962,7 @@ pub fn apply_env_and_city(cfg: &mut RadarConfig, cli: Option<&CliOverrides>) {
                 let has_custom_code = match sname_low.as_str() {
                     "bili" => !matches!(cfg.get("extra", "bili_area"), "" | "110000"),
                     "cpp" => !matches!(cfg.get("extra", "cpp_city"), "" | "110000"),
-                    "damai" => !matches!(cfg.get("extra", "damai_city"), "" | "101010100"),
+                    "damai" => !matches!(cfg.get("extra", "damai_city"), "" | "北京" | "101010100"),
                     _ => false,
                 };
                 if needs_preset_city && !has_custom_code {

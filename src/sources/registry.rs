@@ -159,6 +159,7 @@ pub fn build_sources(
                     log: log.clone(),
                     default_category: cat,
                     is_expo090: name == "expo090",
+                    ua_override: cfg.source_ua(&name),
                 })
             }
         } else {

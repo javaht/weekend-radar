@@ -262,9 +262,21 @@ pub struct HtmlSource {
     pub log: LogFn,
     pub default_category: String,
     pub is_expo090: bool,
+    /// 按源覆盖 User-Agent。部分站点（实测 cnena.com）对特定 UA 串做了黑名单，
+    /// 全局 UA 会被判 403，只能用该源自己的 UA 才抓得到。
+    pub ua_override: Option<String>,
 }
 
 impl HtmlSource {
+    /// 构造按源覆盖的请求头；没有覆盖时返回 None，走全局默认头。
+    fn hdrs(&self) -> Option<Vec<(&str, &str)>> {
+        self.ua_override
+            .as_deref()
+            .map(|ua| ua.trim())
+            .filter(|ua| !ua.is_empty())
+            .map(|ua| vec![("User-Agent", ua)])
+    }
+
     pub async fn resolve_url(&self, fetcher: &Fetcher) -> String {
         if !self.is_expo090 {
             return self.url.clone();
@@ -275,7 +287,7 @@ impl HtmlSource {
             .map(|s| s.trim())
             .unwrap_or("");
         if !pinned.is_empty() {
-            let chk = fetcher.get(pinned, None, None, false).await;
+            let chk = fetcher.get(pinned, None, self.hdrs().as_deref(), false).await;
             if chk.ok && chk.text.len() > 1000 {
                 return pinned.to_string();
             }
@@ -283,7 +295,7 @@ impl HtmlSource {
                 "  [警告] expo090 指定文章不可用, 回退到列表页探测: {pinned}"
             ));
         }
-        let res = fetcher.get(&self.url, None, None, false).await;
+        let res = fetcher.get(&self.url, None, self.hdrs().as_deref(), false).await;
         if !res.ok {
             return self.url.clone();
         }
@@ -309,7 +321,7 @@ impl HtmlSource {
                     && title.contains(&city_name)
                 {
                     let candidate = format!("{root}{href}");
-                    let chk = fetcher.get(&candidate, None, None, false).await;
+                    let chk = fetcher.get(&candidate, None, self.hdrs().as_deref(), false).await;
                     if chk.ok && chk.text.len() > 1000 {
                         (self.log)(&format!("  [i] 090expo 命中当月文章: {candidate}"));
                         return candidate;
@@ -322,7 +334,7 @@ impl HtmlSource {
 
     pub async fn probe(&self, fetcher: &Fetcher) -> ProbeOutcome {
         let target = self.resolve_url(fetcher).await;
-        let res = fetcher.get(&target, None, None, false).await;
+        let res = fetcher.get(&target, None, self.hdrs().as_deref(), false).await;
         if !res.ok {
             return ProbeOutcome {
                 ok: false,
@@ -349,7 +361,7 @@ impl HtmlSource {
 
     pub async fn fetch(&self, fetcher: &Fetcher, llm: &mut LLM) -> SourceResult {
         let target = self.resolve_url(fetcher).await;
-        let res = fetcher.get(&target, None, None, false).await;
+        let res = fetcher.get(&target, None, self.hdrs().as_deref(), false).await;
         if !res.ok {
             return SourceResult::err(
                 &self.name,
