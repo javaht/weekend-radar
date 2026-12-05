@@ -2,12 +2,14 @@
 
 use chrono::{Datelike, NaiveDate};
 use regex::Regex;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use crate::core::config::normalize_city_name;
 use crate::core::fetch::{Fetcher, LogFn};
 use crate::core::llm::LLM;
+use crate::core::models::Event;
 use crate::sources::base::{coerce_event, SourceResult};
 
 fn script_re() -> &'static Regex {
@@ -345,6 +347,17 @@ impl HtmlSource {
         }
         let text = html_to_text_with_base(&res.text, &target);
         let char_len = text.chars().count();
+        if let Some(evs) = try_parse_structured(&self.name, &res.text, &target) {
+            return ProbeOutcome {
+                ok: true,
+                status: res.status,
+                bytes: res.text.len(),
+                note: format!(
+                    "规则解析 {} 条(免LLM) | 正文 {char_len} 字 | {target}",
+                    evs.len()
+                ),
+            };
+        }
         let ok = char_len >= 200;
         let note = if ok {
             format!("正文 {char_len} 字 | {target}")
@@ -376,6 +389,15 @@ impl HtmlSource {
         }
         let text = html_to_text_with_base(&res.text, &target);
         let char_len = text.chars().count();
+        if let Some(events) = try_parse_structured(&self.name, &res.text, &target) {
+            return SourceResult::ok(
+                &self.name,
+                events,
+                format!("规则解析(免LLM) | 页面 {char_len} 字"),
+                false,
+                res.text.len(),
+            );
+        }
         if char_len < 200 {
             return SourceResult::err(
                 &self.name,
@@ -413,5 +435,576 @@ impl HtmlSource {
             note.push_str("（已截断）");
         }
         SourceResult::ok(&self.name, events, note, true, res.text.len())
+    }
+}
+
+fn clean_inline_html(s: &str) -> String {
+    let no_tags = tag_re().replace_all(s, " ");
+    let decoded = html_escape::decode_html_entities(&no_tags);
+    ws_re().replace_all(decoded.trim(), " ").trim().to_string()
+}
+
+fn fmt_ymd(y: u32, m: u32, d: u32) -> Option<String> {
+    NaiveDate::from_ymd_opt(y as i32, m, d).map(|nd| nd.format("%Y-%m-%d").to_string())
+}
+
+fn clamp_date_range(start: Option<String>, end: Option<String>) -> (Option<String>, Option<String>) {
+    match (start, end) {
+        (Some(s), Some(e)) => {
+            if e < s {
+                (Some(s.clone()), Some(s))
+            } else {
+                (Some(s), Some(e))
+            }
+        }
+        (Some(s), None) => (Some(s.clone()), Some(s)),
+        _ => (None, None),
+    }
+}
+
+fn parse_cn_date_range(s: &str) -> (Option<String>, Option<String>) {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*[-~～至]\s*(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日)?",
+        )
+        .unwrap()
+    });
+    let Some(c) = re.captures(s) else {
+        return (None, None);
+    };
+    let y1: u32 = c[1].parse().unwrap_or(0);
+    let m1: u32 = c[2].parse().unwrap_or(0);
+    let d1: u32 = c[3].parse().unwrap_or(0);
+    let start = fmt_ymd(y1, m1, d1);
+    let end = if let (Some(m2_m), Some(d2_m)) = (c.get(5), c.get(6)) {
+        let y2 = c
+            .get(4)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .unwrap_or(y1);
+        let m2 = m2_m.as_str().parse::<u32>().unwrap_or(0);
+        let d2 = d2_m.as_str().parse::<u32>().unwrap_or(0);
+        fmt_ymd(y2, m2, d2)
+    } else {
+        None
+    };
+    clamp_date_range(start, end)
+}
+
+fn parse_slash_or_dash_date_range(s: &str) -> (Option<String>, Option<String>) {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:\s*[-~～]\s*(?:(\d{4})[./-])?(\d{1,2})[./-](\d{1,2}))?",
+        )
+        .unwrap()
+    });
+    let Some(c) = re.captures(s) else {
+        return (None, None);
+    };
+    let y1: u32 = c[1].parse().unwrap_or(0);
+    let m1: u32 = c[2].parse().unwrap_or(0);
+    let d1: u32 = c[3].parse().unwrap_or(0);
+    let start = fmt_ymd(y1, m1, d1);
+    let end = if let (Some(m2_m), Some(d2_m)) = (c.get(5), c.get(6)) {
+        let y2 = c
+            .get(4)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .unwrap_or(y1);
+        let m2 = m2_m.as_str().parse::<u32>().unwrap_or(0);
+        let d2 = d2_m.as_str().parse::<u32>().unwrap_or(0);
+        fmt_ymd(y2, m2, d2)
+    } else {
+        None
+    };
+    clamp_date_range(start, end)
+}
+
+fn href_attr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap())
+}
+
+fn title_attr_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?is)\btitle\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).unwrap())
+}
+
+fn extract_attr(re: &Regex, attrs: &str) -> Option<String> {
+    let c = re.captures(attrs)?;
+    let raw = c
+        .get(1)
+        .or_else(|| c.get(2))
+        .or_else(|| c.get(3))
+        .map(|m| m.as_str())
+        .unwrap_or("");
+    let dec = html_escape::decode_html_entities(raw.trim()).into_owned();
+    let trimmed = dec.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn strip_cn_label_prefix(s: &str, labels: &[&str]) -> String {
+    let mut t = s.trim();
+    for lbl in labels {
+        if let Some(rest) = t.strip_prefix(lbl) {
+            t = rest.trim_start_matches([':', '：', ' ']).trim();
+            break;
+        }
+    }
+    t.to_string()
+}
+
+/// 090expo 排期文章页规则解析：
+/// `<UL class=intitle>...<B>标题</B></UL>展会时间：...<BR>展会地点：...<BR><A href="...">点击购票：...</A>`
+fn parse_expo090_html(html: &str, base_url: &str) -> Option<Vec<Event>> {
+    static BODY_RE: OnceLock<Regex> = OnceLock::new();
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static TIME_RE: OnceLock<Regex> = OnceLock::new();
+    static VENUE_RE: OnceLock<Regex> = OnceLock::new();
+    static TICKET_TEXT_RE: OnceLock<Regex> = OnceLock::new();
+
+    let body_re = BODY_RE.get_or_init(|| Regex::new(r"(?is)<body\b[^>]*>").unwrap());
+    let title_re = TITLE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<ul\b[^>]*\bclass\s*=\s*(?:"[^"]*\bintitle\b[^"]*"|'[^']*\bintitle\b[^']*'|intitle\b)[^>]*>(.*?)</ul>"#).unwrap()
+    });
+    let time_re = TIME_RE.get_or_init(|| Regex::new(r"展会时间[:：]\s*([^<\r\n]+)").unwrap());
+    let venue_re = VENUE_RE.get_or_init(|| Regex::new(r"展会地点[:：]\s*([^<\r\n]+)").unwrap());
+    let ticket_text_re =
+        TICKET_TEXT_RE.get_or_init(|| Regex::new(r"点击购票[:：]\s*([^<\r\n]+)").unwrap());
+
+    let body = if let Some(bm) = body_re.find(html) {
+        &html[bm.start()..]
+    } else {
+        html
+    };
+    let matches: Vec<(usize, usize, String)> = title_re
+        .captures_iter(body)
+        .filter_map(|c| {
+            let full = c.get(0)?;
+            let inner = c.get(1)?.as_str().to_string();
+            Some((full.start(), full.end(), inner))
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+
+    let mut events = Vec::new();
+    for (idx, (_, end_pos, raw_title)) in matches.iter().enumerate() {
+        let next_start = matches.get(idx + 1).map(|m| m.0).unwrap_or(body.len());
+        let mut limit = (end_pos + 2500).min(next_start);
+        while limit > *end_pos && !body.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        let block = &body[*end_pos..limit];
+
+        let name = clean_inline_html(raw_title);
+        if name.is_empty() {
+            continue;
+        }
+        let Some(t_cap) = time_re.captures(block) else {
+            continue;
+        };
+        let (Some(start_date), end_date) = parse_cn_date_range(&clean_inline_html(&t_cap[1])) else {
+            continue;
+        };
+        let venue = venue_re
+            .captures(block)
+            .map(|c| clean_inline_html(&c[1]))
+            .unwrap_or_default();
+
+        let mut url = String::new();
+        let mut price_text = String::new();
+        for ac in anchor_re().captures_iter(block) {
+            let inner_txt = clean_inline_html(&ac[4]);
+            if inner_txt.contains("购票") {
+                let href = ac
+                    .get(1)
+                    .or_else(|| ac.get(2))
+                    .or_else(|| ac.get(3))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                if let Some(abs) = resolve_abs_url(base_url, href) {
+                    url = abs;
+                }
+                price_text = strip_cn_label_prefix(&inner_txt, &["点击购票"]);
+                break;
+            }
+        }
+        if price_text.is_empty() {
+            if let Some(pc) = ticket_text_re.captures(block) {
+                price_text = clean_inline_html(&pc[1]);
+            }
+        }
+
+        let raw = json!({
+            "name": name,
+            "start_date": start_date,
+            "end_date": end_date.unwrap_or_default(),
+            "venue": venue,
+            "price_text": price_text,
+            "url": url,
+        });
+        if let Some(ev) = coerce_event(&raw, "expo090", "A", base_url) {
+            events.push(ev);
+        }
+    }
+    Some(events)
+}
+
+/// 秀动（showstart.com）SSR 列表页规则解析：
+/// `<a href="/event/..." class="show-item ..."> .title / .artist / .price / .time / .addr </a>`
+fn parse_xiudong_html(html: &str, base_url: &str) -> Option<Vec<Event>> {
+    static ITEM_RE: OnceLock<Regex> = OnceLock::new();
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static ARTIST_RE: OnceLock<Regex> = OnceLock::new();
+    static PRICE_RE: OnceLock<Regex> = OnceLock::new();
+    static TIME_RE: OnceLock<Regex> = OnceLock::new();
+    static ADDR_RE: OnceLock<Regex> = OnceLock::new();
+
+    let item_re = ITEM_RE.get_or_init(|| Regex::new(r"(?is)<a\b([^>]*)>(.*?)</a>").unwrap());
+    let title_re = TITLE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\btitle\b[^"]*"|'[^']*\btitle\b[^']*')[^>]*>(.*?)</div>"#).unwrap()
+    });
+    let artist_re = ARTIST_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\bartist\b[^"]*"|'[^']*\bartist\b[^']*')[^>]*>(.*?)</div>"#).unwrap()
+    });
+    let price_re = PRICE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\bprice\b[^"]*"|'[^']*\bprice\b[^']*')[^>]*>(.*?)</div>"#).unwrap()
+    });
+    let time_re = TIME_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\btime\b[^"]*"|'[^']*\btime\b[^']*')[^>]*>(.*?)</div>"#).unwrap()
+    });
+    let addr_re = ADDR_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\baddr\b[^"]*"|'[^']*\baddr\b[^']*')[^>]*>(.*?)</div>"#).unwrap()
+    });
+
+    let mut matched = 0usize;
+    let mut events = Vec::new();
+    for cap in item_re.captures_iter(html) {
+        let attrs = &cap[1];
+        if !attrs.contains("show-item") {
+            continue;
+        }
+        matched += 1;
+        let inner = &cap[2];
+
+        let name = title_re
+            .captures(inner)
+            .map(|c| clean_inline_html(&c[1]))
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let time_str = time_re
+            .captures(inner)
+            .map(|c| clean_inline_html(&c[1]))
+            .unwrap_or_default();
+        let (Some(start_date), end_date) = parse_slash_or_dash_date_range(&time_str) else {
+            continue;
+        };
+
+        let url = extract_attr(href_attr_re(), attrs)
+            .and_then(|h| resolve_abs_url(base_url, &h))
+            .unwrap_or_default();
+        let price_text = price_re
+            .captures(inner)
+            .map(|c| strip_cn_label_prefix(&clean_inline_html(&c[1]), &["价格"]))
+            .unwrap_or_default();
+        let venue = addr_re
+            .captures(inner)
+            .map(|c| clean_inline_html(&c[1]))
+            .unwrap_or_default();
+        let artist = artist_re
+            .captures(inner)
+            .map(|c| strip_cn_label_prefix(&clean_inline_html(&c[1]), &["艺人"]))
+            .unwrap_or_default();
+        let note = if artist.is_empty() {
+            String::new()
+        } else {
+            format!("艺人：{artist}")
+        };
+
+        let raw = json!({
+            "name": name,
+            "start_date": start_date,
+            "end_date": end_date.unwrap_or_default(),
+            "venue": venue,
+            "price_text": price_text,
+            "url": url,
+            "note": note,
+        });
+        if let Some(ev) = coerce_event(&raw, "xiudong", "A", base_url) {
+            events.push(ev);
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(events)
+}
+
+/// 中国会展网（cnena.com/showroom/）表格行规则解析：
+/// `<tr><td>行业</td><td><a href="...bencandy..." title="展会名">...</a></td><td>YYYY-MM-DD</td>...</tr>`
+fn parse_cnena_html(html: &str, base_url: &str) -> Option<Vec<Event>> {
+    static TR_RE: OnceLock<Regex> = OnceLock::new();
+    static TD_RE: OnceLock<Regex> = OnceLock::new();
+    static A_RE: OnceLock<Regex> = OnceLock::new();
+
+    let tr_re = TR_RE.get_or_init(|| Regex::new(r"(?is)<tr\b[^>]*>(.*?)</tr>").unwrap());
+    let td_re = TD_RE.get_or_init(|| Regex::new(r"(?is)<td\b[^>]*>(.*?)</td>").unwrap());
+    let a_re = A_RE.get_or_init(|| Regex::new(r"(?is)<a\b([^>]*)>(.*?)</a>").unwrap());
+
+    let mut matched = 0usize;
+    let mut events = Vec::new();
+    for tr in tr_re.captures_iter(html) {
+        let row = &tr[1];
+        if !row.contains("bencandy") {
+            continue;
+        }
+        let tds: Vec<&str> = td_re
+            .captures_iter(row)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect();
+        if tds.len() < 3 {
+            continue;
+        }
+        matched += 1;
+
+        let industry = clean_inline_html(tds[0]);
+        let Some(ac) = a_re.captures(tds[1]) else {
+            continue;
+        };
+        let a_attrs = &ac[1];
+        let url = extract_attr(href_attr_re(), a_attrs)
+            .and_then(|h| resolve_abs_url(base_url, &h))
+            .unwrap_or_default();
+        let raw_name = extract_attr(title_attr_re(), a_attrs)
+            .unwrap_or_else(|| clean_inline_html(&ac[2]));
+        let mut name = clean_inline_html(&raw_name);
+        for suffix in ["【专题】", "【品牌展会】", "【推荐】"] {
+            if let Some(stripped) = name.strip_suffix(suffix) {
+                name = stripped.trim().to_string();
+            }
+        }
+        if name.is_empty() {
+            continue;
+        }
+
+        let dt_str = clean_inline_html(tds[2]);
+        let (Some(start_date), end_date) = parse_slash_or_dash_date_range(&dt_str) else {
+            continue;
+        };
+
+        let raw = json!({
+            "name": name,
+            "start_date": start_date,
+            "end_date": end_date.unwrap_or_default(),
+            "url": url,
+            "note": industry,
+        });
+        if let Some(ev) = coerce_event(&raw, "cnena", "C", base_url) {
+            events.push(ev);
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(events)
+}
+
+/// 今日会展（datexpo.com）列表卡片规则解析：
+/// `<li class='info'> ... <a class='name' href='...' title='...'> ... <p class='time'>YYYY年MM月DD日~MM月DD日</p> ... </li>`
+fn parse_datexpo_html(html: &str, base_url: &str) -> Option<Vec<Event>> {
+    static LI_RE: OnceLock<Regex> = OnceLock::new();
+    static NAME_A_RE: OnceLock<Regex> = OnceLock::new();
+    static TIME_P_RE: OnceLock<Regex> = OnceLock::new();
+
+    let li_re = LI_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<li\b[^>]*\bclass\s*=\s*(?:"[^"]*\binfo\b[^"]*"|'[^']*\binfo\b[^']*')[^>]*>(.*?)</li>"#).unwrap()
+    });
+    let name_a_re = NAME_A_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<a\b([^>]*\bclass\s*=\s*(?:"[^"]*\bname\b[^"]*"|'[^']*\bname\b[^']*')[^>]*)>(.*?)</a>"#).unwrap()
+    });
+    let time_p_re = TIME_P_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<p\b[^>]*\bclass\s*=\s*(?:"[^"]*\btime\b[^"]*"|'[^']*\btime\b[^']*')[^>]*>(.*?)</p>"#).unwrap()
+    });
+
+    let mut matched = 0usize;
+    let mut events = Vec::new();
+    for li in li_re.captures_iter(html) {
+        matched += 1;
+        let card = &li[1];
+        let Some(ac) = name_a_re.captures(card) else {
+            continue;
+        };
+        let a_attrs = &ac[1];
+        let url = extract_attr(href_attr_re(), a_attrs)
+            .and_then(|h| resolve_abs_url(base_url, &h))
+            .unwrap_or_default();
+        let raw_name = extract_attr(title_attr_re(), a_attrs)
+            .unwrap_or_else(|| clean_inline_html(&ac[2]));
+        let name = clean_inline_html(&raw_name);
+        if name.is_empty() {
+            continue;
+        }
+        let Some(tp) = time_p_re.captures(card) else {
+            continue;
+        };
+        let (Some(start_date), end_date) = parse_cn_date_range(&clean_inline_html(&tp[1])) else {
+            continue;
+        };
+        let cover_url = img_tag_re()
+            .find(card)
+            .and_then(|im| img_attr_re().captures(im.as_str()))
+            .and_then(|c| {
+                c.get(1)
+                    .or_else(|| c.get(2))
+                    .or_else(|| c.get(3))
+                    .map(|m| m.as_str().to_string())
+            })
+            .and_then(|s| resolve_abs_url(base_url, &s))
+            .unwrap_or_default();
+
+        let raw = json!({
+            "name": name,
+            "start_date": start_date,
+            "end_date": end_date.unwrap_or_default(),
+            "url": url,
+            "cover_url": cover_url,
+        });
+        if let Some(ev) = coerce_event(&raw, "datexpo", "C", base_url) {
+            events.push(ev);
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(events)
+}
+
+/// 若站点属于结构规整的 SSR 模板源，直接确定性解析，免去 LLM 耗时与幻觉；
+/// 返回 `None` 时自动回退到原有的 LLM 抽取流程。
+pub fn try_parse_structured(source_name: &str, html: &str, base_url: &str) -> Option<Vec<Event>> {
+    match source_name {
+        "expo090" => parse_expo090_html(html, base_url),
+        "xiudong" => parse_xiudong_html(html, base_url),
+        "cnena" => parse_cnena_html(html, base_url),
+        "datexpo" => parse_datexpo_html(html, base_url),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod structured_html_tests {
+    use super::*;
+
+    #[test]
+    fn parses_expo090_items_with_ticket_url_and_prices() {
+        let html = r#"<html><head><meta name="description" content="---动漫展---北京·IPM展会时间：2026年12月05日" /></head><body>
+        <UL class=intitle><I></I><B>北京·IPM综合同人创作交流展</B></UL>展会时间：2026年12月05日<BR>展会地点：北京国家会议中心大屯路甲20号<BR><A href="https://show.bilibili.com/platform/detail.html?id=1007522" target=_blank><B>点击购票：</B>&yen;70(早鸟票)&yen;80(预售票)</A><BR><BR>
+        <UL class=intitle><I></I><B>北京·第五人格主题店</B></UL>展会时间：2026年12月11日-2027年01月31日<BR>展会地点：雕刻时光咖啡馆<BR>点击购票：&yen;10(入场券)<BR>
+        </body></html>"#;
+
+        let evs = try_parse_structured(
+            "expo090",
+            html,
+            "http://www.090expo.com/news/exnews_7831.html",
+        )
+        .expect("should match expo090 template");
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].name, "北京·IPM综合同人创作交流展");
+        assert_eq!(evs[0].start_date, "2026-12-05");
+        assert_eq!(evs[0].end_date, "2026-12-05");
+        assert_eq!(evs[0].venue, "北京国家会议中心大屯路甲20号");
+        assert_eq!(evs[0].price_text, "¥70(早鸟票)¥80(预售票)");
+        assert_eq!(evs[0].url, "https://show.bilibili.com/platform/detail.html?id=1007522");
+
+        assert_eq!(evs[1].start_date, "2026-12-11");
+        assert_eq!(evs[1].end_date, "2027-01-31");
+        assert_eq!(evs[1].price_text, "¥10(入场券)");
+    }
+
+    #[test]
+    fn parses_xiudong_show_items() {
+        let html = r#"<div class="list">
+        <a href="/event/298329" class="show-item item" data-v-45a60ebc>
+          <div class="title">开心麻花《午夜调查局》</div>
+          <div class="artist">艺人：开心麻花</div>
+          <div class="price">价格：<span>¥100起</span></div>
+          <div class="time">时间：2026/12/18 19:30</div>
+          <div class="addr"><i class="el-icon-location"></i>[北京]北京·隆福寺A99剧场</div>
+        </a></div>"#;
+
+        let evs = try_parse_structured("xiudong", html, "https://www.showstart.com/event/list")
+            .expect("should match xiudong template");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].name, "开心麻花《午夜调查局》");
+        assert_eq!(evs[0].start_date, "2026-12-18");
+        assert_eq!(evs[0].price_text, "¥100起");
+        assert_eq!(evs[0].venue, "[北京]北京·隆福寺A99剧场");
+        assert_eq!(evs[0].url, "https://www.showstart.com/event/298329");
+        assert_eq!(evs[0].note, "艺人：开心麻花");
+    }
+
+    #[test]
+    fn parses_cnena_table_rows_and_strips_suffixes() {
+        let html = r#"<table>
+        <tr><th>所属行业</th><th>展会名称</th><th>举办时间</th><th>倒计时</th></tr>
+        <tr>
+          <td><a href="http://www.cnena.com/showroom/list-htm-fid-21.html"><center>数码|消费电子</center></a></td>
+          <td><a href="http://www.cnena.com/showroom/bencandy-htm-fid-21-id-48500.html" title="AWE2027中国家电及消费电子博览会【专题】">AWE2027【专题】</a></td>
+          <td><a href="http://www.cnena.com/showroom/bencandy-htm-fid-21-id-48500.html"><center>2027-03-17</center></a></td>
+          <td><script></script></td>
+        </tr></table>"#;
+
+        let evs = try_parse_structured("cnena", html, "http://www.cnena.com/showroom/")
+            .expect("should match cnena template");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].name, "AWE2027中国家电及消费电子博览会");
+        assert_eq!(evs[0].start_date, "2027-03-17");
+        assert_eq!(evs[0].category, "C");
+        assert_eq!(evs[0].note, "数码|消费电子");
+        assert_eq!(
+            evs[0].url,
+            "http://www.cnena.com/showroom/bencandy-htm-fid-21-id-48500.html"
+        );
+    }
+
+    #[test]
+    fn parses_datexpo_cards_and_clamps_inverted_end_year() {
+        let html = r#"<div class="zhlist">
+        <li class='info'><div class='djs'>还剩<span>10</span>天</div><a class='img' href='/web/index_89375.html'><img src='https://img.onezh.com/a.jpg' class='img_235'></a><a class='name' target='_blank' href='/web/index_89375.html' title='2026北京教育展'>2026北京教育展</a><p class='time'>2026年12月12日~12月14日</p></li>
+        <li class='info'><a class='name' href='/web/index_999.html' title='错年展会'>错年展会</a><p class='time'>2027年02月25日~2026年02月27日</p></li>
+        </div>"#;
+
+        let evs = try_parse_structured(
+            "datexpo",
+            html,
+            "https://www.datexpo.com/zhanhui/1_1_0_0_0/0/",
+        )
+        .expect("should match datexpo template");
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].name, "2026北京教育展");
+        assert_eq!(evs[0].start_date, "2026-12-12");
+        assert_eq!(evs[0].end_date, "2026-12-14");
+        assert_eq!(evs[0].url, "https://www.datexpo.com/web/index_89375.html");
+        assert_eq!(evs[0].cover_url, "https://img.onezh.com/a.jpg");
+
+        assert_eq!(evs[1].start_date, "2027-02-25");
+        assert_eq!(evs[1].end_date, "2027-02-25");
+    }
+
+    #[test]
+    fn non_matching_html_returns_none_for_llm_fallback() {
+        assert!(try_parse_structured("expo090", "<html><body>nothing</body></html>", "http://x").is_none());
+        assert!(try_parse_structured("xiudong", "<html><body>nothing</body></html>", "http://x").is_none());
+        assert!(try_parse_structured("cnena", "<html><body>nothing</body></html>", "http://x").is_none());
+        assert!(try_parse_structured("datexpo", "<html><body>nothing</body></html>", "http://x").is_none());
+        assert!(try_parse_structured("bendibao", "<html><body>any</body></html>", "http://x").is_none());
     }
 }

@@ -526,12 +526,17 @@ impl LLM {
                 Ok(r) => r,
                 Err(e) => {
                     drop(permit);
-                    if attempt < 2 {
-                        let jitter: f64 = rand::thread_rng().gen_range(0.0..0.5);
-                        tokio::time::sleep(Duration::from_secs_f64((1 << attempt) as f64 + jitter)).await;
-                        continue;
+                    (self.log)(&format!(
+                        "  [警告] LLM 请求异常 (第 {}/3 次): {e}",
+                        attempt + 1
+                    ));
+                    // 单次请求已达到完整 timeout 时不再静默重试，避免单源拖死数分钟
+                    if e.is_timeout() || attempt >= 2 {
+                        return Err(CallErr::Other(e.to_string()));
                     }
-                    return Err(CallErr::Other(e.to_string()));
+                    let jitter: f64 = rand::thread_rng().gen_range(0.0..0.5);
+                    tokio::time::sleep(Duration::from_secs_f64((1 << attempt) as f64 + jitter)).await;
+                    continue;
                 }
             };
             let st = resp.status().as_u16();
@@ -540,6 +545,10 @@ impl LLM {
             if matches!(st, 429 | 502 | 503 | 504) && attempt < 2 {
                 let jitter: f64 = rand::thread_rng().gen_range(0.0..0.8);
                 let wait = ((2u64 << attempt) as f64 + jitter).min(20.0);
+                (self.log)(&format!(
+                    "  [警告] LLM 返回 HTTP {st}，{wait:.1}s 后重试 (第 {}/3 次)",
+                    attempt + 1
+                ));
                 tokio::time::sleep(Duration::from_secs_f64(wait)).await;
                 continue;
             }
