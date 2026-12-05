@@ -42,6 +42,9 @@ CREATE TABLE IF NOT EXISTS events(
   city        TEXT DEFAULT '',
   district    TEXT DEFAULT '',
   cover_url   TEXT DEFAULT '',
+  short_title TEXT DEFAULT '',
+  vibe_tags   TEXT DEFAULT '',
+  ai_comment  TEXT DEFAULT '',
   status      TEXT DEFAULT 'active'
 );
 CREATE INDEX IF NOT EXISTS ix_events_status ON events(status);
@@ -103,6 +106,9 @@ pub struct DbEventRow {
     pub note: String,
     pub district: String,
     pub cover_url: String,
+    pub short_title: String,
+    pub vibe_tags: String,
+    pub ai_comment: String,
     pub fingerprint: String,
     pub first_seen: String,
     pub last_seen: String,
@@ -142,6 +148,9 @@ impl DbEventRow {
             note: g_str("note"),
             district: g_str("district"),
             cover_url: g_str("cover_url"),
+            short_title: g_str("short_title"),
+            vibe_tags: g_str("vibe_tags"),
+            ai_comment: g_str("ai_comment"),
             fingerprint: g_str("fingerprint"),
             first_seen: g_str("first_seen"),
             last_seen: g_str("last_seen"),
@@ -191,6 +200,14 @@ impl DbEventRow {
             .collect();
         ev.extra.first_seen = self.first_seen.clone();
         ev.extra.last_seen = self.last_seen.clone();
+        ev.extra.short_title = self.short_title.clone();
+        ev.extra.vibe_tags = self
+            .vibe_tags
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        ev.extra.ai_comment = self.ai_comment.clone();
         ev
     }
 
@@ -213,6 +230,9 @@ impl DbEventRow {
             "note": self.note,
             "district": self.district,
             "cover_url": self.cover_url,
+            "short_title": self.short_title,
+            "vibe_tags": self.vibe_tags,
+            "ai_comment": self.ai_comment,
             "fingerprint": self.fingerprint,
             "first_seen": self.first_seen,
             "last_seen": self.last_seen,
@@ -368,6 +388,9 @@ impl Store {
             "sources TEXT",
             "district TEXT DEFAULT ''",
             "cover_url TEXT DEFAULT ''",
+            "short_title TEXT DEFAULT ''",
+            "vibe_tags TEXT DEFAULT ''",
+            "ai_comment TEXT DEFAULT ''",
             "city TEXT DEFAULT ''",
         ] {
             let _ = self.conn.execute(&format!("ALTER TABLE events ADD COLUMN {col}"), []);
@@ -541,6 +564,9 @@ impl Store {
                 note: String::new(),
                 district: String::new(),
                 cover_url: String::new(),
+                short_title: String::new(),
+                vibe_tags: String::new(),
+                ai_comment: String::new(),
                 fingerprint: String::new(),
                 first_seen: String::new(),
                 last_seen: String::new(),
@@ -934,6 +960,72 @@ impl Store {
             return vec![];
         };
         rows.flatten().map(|r| r.to_event()).collect()
+    }
+
+    pub fn get_unenriched_active_events(&self, city: Option<&str>, limit: usize) -> Vec<DbEventRow> {
+        let today = Self::today_iso();
+        let lim = limit.clamp(1, 200) as i64;
+        let (sql, city_param) = if let Some(c) = city.filter(|c| !c.is_empty()) {
+            (
+                "SELECT * FROM events WHERE status='active' AND city=? AND (COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) = '' OR COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) >= ?) AND IFNULL(ai_comment,'') = '' AND IFNULL(vibe_tags,'') = '' ORDER BY id DESC LIMIT ?",
+                Some(c),
+            )
+        } else {
+            (
+                "SELECT * FROM events WHERE status='active' AND (COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) = '' OR COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) >= ?) AND IFNULL(ai_comment,'') = '' AND IFNULL(vibe_tags,'') = '' ORDER BY id DESC LIMIT ?",
+                None,
+            )
+        };
+        let Ok(mut stmt) = self.conn.prepare(sql) else {
+            return vec![];
+        };
+        let iter = if let Some(c) = city_param {
+            stmt.query_map(params![c, today, lim], DbEventRow::from_row)
+        } else {
+            stmt.query_map(params![today, lim], DbEventRow::from_row)
+        };
+        let Ok(rows) = iter else {
+            return vec![];
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn count_unenriched_active_events(&self, city: Option<&str>) -> usize {
+        let today = Self::today_iso();
+        if let Some(c) = city.filter(|c| !c.is_empty()) {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE status='active' AND city=? AND (COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) = '' OR COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) >= ?) AND IFNULL(ai_comment,'') = '' AND IFNULL(vibe_tags,'') = ''",
+                    params![c, today],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as usize
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE status='active' AND (COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) = '' OR COALESCE(NULLIF(end_date,''), NULLIF(start_date,'')) >= ?) AND IFNULL(ai_comment,'') = '' AND IFNULL(vibe_tags,'') = ''",
+                    params![today],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                .max(0) as usize
+        }
+    }
+
+    pub fn update_event_enrichment(
+        &self,
+        id: i64,
+        short_title: &str,
+        vibe_tags_csv: &str,
+        ai_comment: &str,
+    ) -> rusqlite::Result<()> {
+        let _wlock = db_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+        self.conn.execute(
+            "UPDATE events SET short_title=?, vibe_tags=?, ai_comment=? WHERE id=?",
+            params![short_title, vibe_tags_csv, ai_comment, id],
+        )?;
+        Ok(())
     }
 
     pub fn get_recently_gone_events(&self, city: Option<&str>, days: i64) -> Vec<Event> {

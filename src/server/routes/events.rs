@@ -90,6 +90,9 @@ fn serialize_event(ev: &Event, today: NaiveDate, city: &str, extra: Option<(&str
         "deadline": ev.deadline,
         "has_goods": ev.has_goods,
         "note": ev.note,
+        "short_title": ev.extra.short_title,
+        "vibe_tags": ev.extra.vibe_tags,
+        "ai_comment": ev.extra.ai_comment,
     });
     if let Some((k, v)) = extra {
         obj[k] = json!(v);
@@ -157,11 +160,14 @@ pub async fn get_grouped_events(State(st): State<AppState>, Query(q): Query<City
     let days = cfg.as_int("radar", "window_days", 30);
     let groups = weekend_groups(today, days);
 
-    let events = {
+    let (events, unenriched_count) = {
         let Ok(store) = st.open_store(Some(&cfg), &base_city) else {
             return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
         };
-        store.get_active_events_as_objects(Some(&city_name))
+        (
+            store.get_active_events_as_objects(Some(&city_name)),
+            store.count_unenriched_active_events(Some(&city_name)),
+        )
     };
 
     let layout = build_layout(&events, &groups, today, days);
@@ -201,6 +207,7 @@ pub async fn get_grouped_events(State(st): State<AppState>, Query(q): Query<City
         "today": today.format("%Y-%m-%d").to_string(),
         "window_days": days,
         "total_active": events.len(),
+        "unenriched_count": unenriched_count,
         "districts": districts_json,
         "weather_available": !weather_map.is_empty(),
         "weekends": serialized_weekends,
@@ -545,6 +552,65 @@ pub async fn import_events(
         "city": city_name,
         "count": saved.len(),
         "items": saved,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct EnrichRequest {
+    pub city: Option<String>,
+    pub limit: Option<usize>,
+}
+
+pub async fn enrich_events(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EnrichRequest>,
+) -> Response {
+    if let Err((code, msg)) = require_write(&headers) {
+        return api_err(code, msg);
+    }
+    let base_city = st.get_cfg(None).get("radar", "city").to_string();
+    let cfg = st.get_cfg(body.city.as_deref());
+    let city_name = cfg.get("radar", "city").to_string();
+    let limit = body.limit.unwrap_or(40).clamp(1, 80);
+    let log = st.log_fn();
+
+    let rows = {
+        let Ok(store) = st.open_store(Some(&cfg), &base_city) else {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
+        };
+        store.get_unenriched_active_events(Some(&city_name), limit)
+    };
+    let mut llm = LLM::new(&cfg, log.clone());
+    let items = crate::core::llm::enrich_rows_with_llm(&rows, &mut llm, &city_name, &log).await;
+
+    let (enriched, remaining) = {
+        let Ok(store) = st.open_store(Some(&cfg), &base_city) else {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, "无法打开数据库");
+        };
+        let mut cnt = 0usize;
+        for item in items {
+            let tags_csv = item.vibe_tags.join(",");
+            if store
+                .update_event_enrichment(
+                    item.id,
+                    &item.short_title,
+                    &tags_csv,
+                    &item.ai_comment,
+                )
+                .is_ok()
+            {
+                cnt += 1;
+            }
+        }
+        (cnt, store.count_unenriched_active_events(Some(&city_name)))
+    };
+    Json(json!({
+        "ok": true,
+        "city": city_name,
+        "enriched": enriched,
+        "remaining": remaining,
     }))
     .into_response()
 }

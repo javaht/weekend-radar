@@ -809,7 +809,7 @@ pub async fn do_run_unlocked(
     let confirm = cfg.as_int("radar", "confirm_runs", 2);
     let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
 
-    let (diff, text, push_content, health_report) = {
+    let (diff, text, push_content, health_report, unenriched) = {
         let mut store = match Store::open(&db_path, log.clone(), gone_after, &stable, confirm, &city) {
             Ok(s) => s.with_stable_confirm(stable_confirm),
             Err(e) => {
@@ -826,6 +826,7 @@ pub async fn do_run_unlocked(
                 return EXIT_FAIL;
             }
         };
+        let unenriched = store.get_unenriched_active_events(Some(&city), 60);
         let health_report = store.get_source_health_for_city(5, Some(&city));
         log(&format!(
             "差分: NEW {} / 变化 {} / 取消 {}",
@@ -849,8 +850,25 @@ pub async fn do_run_unlocked(
         } else {
             render_push_markdown(&push_evs, &groups, today, days, &push_diff, &stats, &meta)
         };
-        (diff, text, push_content, health_report)
+        (diff, text, push_content, health_report, unenriched)
     };
+
+    if !unenriched.is_empty() {
+        let items = crate::core::llm::enrich_rows_with_llm(&unenriched, &mut llm, &city, log).await;
+        if !items.is_empty() {
+            if let Ok(store) = Store::open(&db_path, log.clone(), gone_after, &stable, confirm, &city) {
+                for item in items {
+                    let tags_csv = item.vibe_tags.join(",");
+                    let _ = store.update_event_enrichment(
+                        item.id,
+                        &item.short_title,
+                        &tags_csv,
+                        &item.ai_comment,
+                    );
+                }
+            }
+        }
+    }
 
     match write_report(cfg, &text, today, &city) {
         Ok(p) => log(&format!("报告已写入: {}", p.display())),

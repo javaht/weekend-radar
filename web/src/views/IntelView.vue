@@ -129,12 +129,40 @@
         </button>
 
         <button
+          v-if="(data?.unenriched_count ?? 0) > 0"
+          @click="runAiEnrich"
+          :disabled="enriching"
+          title="使用 AI 批量清洗短标题、补充场景标签与一句看点"
+          class="tactile-button inline-flex items-center gap-1 rounded-full border border-accent-amber/40 bg-accent-amber/10 px-2.5 py-1.5 text-[12px] font-medium text-accent-amber transition-colors hover:bg-accent-amber/15 disabled:opacity-50"
+        >
+          <Sparkles :size="12" :class="{ 'animate-pulse': enriching }" />
+          <span>{{ enriching ? 'AI 增强中…' : `AI 补全点评 (${data?.unenriched_count})` }}</span>
+        </button>
+
+        <button
           @click="loadData"
           :disabled="loading"
           title="刷新情报"
           class="tactile-button ml-auto inline-flex flex-shrink-0 items-center justify-center rounded-full border border-hairline bg-white p-1.5 text-muted transition-colors hover:border-ink/25 hover:text-ink disabled:opacity-50"
         >
           <RefreshCw :class="{ 'animate-spin': loading }" :size="14" />
+        </button>
+      </div>
+
+      <!-- AI 场景标签快捷筛选条 -->
+      <div v-if="vibeTagOptions.length > 0" class="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <span class="mr-0.5 flex-shrink-0 text-[11px] text-muted-soft">场景</span>
+        <button
+          v-for="vt in vibeTagOptions"
+          :key="vt.tag"
+          @click="selectedVibeTag = selectedVibeTag === vt.tag ? null : vt.tag"
+          class="tactile-button inline-flex flex-shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors"
+          :class="selectedVibeTag === vt.tag
+            ? 'border-ink bg-ink font-medium text-white'
+            : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
+        >
+          <span>{{ vt.tag }}</span>
+          <span class="opacity-65">{{ vt.count }}</span>
         </button>
       </div>
 
@@ -290,6 +318,14 @@
           <X :size="10" />
         </button>
         <button
+          v-if="selectedVibeTag"
+          @click="selectedVibeTag = null"
+          class="inline-flex items-center gap-1 rounded-full bg-surface-subtle px-2 py-0.5 text-ink hover:bg-hairline"
+        >
+          <span>场景：{{ selectedVibeTag }}</span>
+          <X :size="10" />
+        </button>
+        <button
           v-if="sortMode !== 'default'"
           @click="sortMode = 'default'"
           class="inline-flex items-center gap-1 rounded-full bg-surface-subtle px-2 py-0.5 text-ink hover:bg-hairline"
@@ -442,6 +478,13 @@
                   <span v-if="getUserState(ev) === 'done'" class="rounded bg-accent-green/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-green">
                     已去
                   </span>
+                  <span
+                    v-for="vt in (ev.vibe_tags || [])"
+                    :key="vt"
+                    class="rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink/80"
+                  >
+                    {{ vt }}
+                  </span>
                 </div>
 
                 <!-- 第二行：标题 + 右侧醒目价格 -->
@@ -451,20 +494,29 @@
                     :href="ev.url"
                     target="_blank"
                     rel="noopener noreferrer"
+                    :title="ev.name"
                     class="min-w-0 flex-1 text-[15px] font-semibold leading-snug tracking-tight text-ink hover:underline sm:text-[16px]"
                   >
-                    {{ ev.name }}
+                    {{ ev.short_title?.trim() || ev.name }}
                   </a>
-                  <h3 v-else class="min-w-0 flex-1 text-[15px] font-semibold leading-snug tracking-tight text-ink sm:text-[16px]">
-                    {{ ev.name }}
+                  <h3
+                    v-else
+                    :title="ev.name"
+                    class="min-w-0 flex-1 text-[15px] font-semibold leading-snug tracking-tight text-ink sm:text-[16px]"
+                  >
+                    {{ ev.short_title?.trim() || ev.name }}
                   </h3>
                   <span class="flex-shrink-0 text-[13px] font-semibold" :class="priceClass(ev)">
                     {{ priceLabel(ev) }}
                   </span>
                 </div>
 
-                <!-- 第三行：仅当看点与场馆不重复时展示 -->
-                <p v-if="hasDistinctNote(ev)" class="mt-0.5 truncate text-[12px] leading-relaxed text-muted">
+                <!-- 第三行：AI 一句话看点优先，否则展示去重后的 note -->
+                <p v-if="ev.ai_comment" class="mt-0.5 flex items-center gap-1 truncate text-[12px] leading-relaxed text-accent-amber">
+                  <Sparkles :size="11" class="flex-shrink-0" />
+                  <span class="truncate">{{ ev.ai_comment }}</span>
+                </p>
+                <p v-else-if="hasDistinctNote(ev)" class="mt-0.5 truncate text-[12px] leading-relaxed text-muted">
                   {{ ev.note }}
                 </p>
 
@@ -689,7 +741,9 @@ const triggeringRun = ref(false)
 const selectedCategory = ref('ALL')
 const selectedDistrict = ref<string | null>(null)
 const selectedPriceTier = ref<string | null>(null)
+const selectedVibeTag = ref<string | null>(null)
 const onlyEndingSoon = ref(false)
+const enriching = ref(false)
 const priceTiers = ref<Array<{ id: string; label: string }>>([])
 const onlyGoods = ref(false)
 const indoorFirst = ref(false)
@@ -804,6 +858,7 @@ const activeMoreFilterCount = computed(() => {
 const hasAnyFilter = computed(() =>
   selectedCategory.value !== 'ALL'
   || Boolean(selectedDistrict.value)
+  || Boolean(selectedVibeTag.value)
   || activeMoreFilterCount.value > 0
   || Boolean(searchKeyword.value.trim())
   || sortMode.value !== 'default'
@@ -813,6 +868,7 @@ function resetAllFilters() {
   selectedCategory.value = 'ALL'
   selectedDistrict.value = null
   selectedPriceTier.value = null
+  selectedVibeTag.value = null
   onlyEndingSoon.value = false
   onlyGoods.value = false
   indoorFirst.value = false
@@ -1035,10 +1091,29 @@ async function loadData() {
   }
 }
 
+async function runAiEnrich() {
+  if (enriching.value) return
+  enriching.value = true
+  try {
+    const res = await api.enrichEvents({ city: props.city, limit: 40 })
+    if (res.enriched > 0) {
+      emit('toast', `AI 已为 ${res.enriched} 条活动补全短标题与场景标签`, 'ok')
+      await loadData()
+    } else {
+      emit('toast', '暂无需要增强的活动，或请检查 LLM 配置', 'info')
+    }
+  } catch (e: any) {
+    emit('toast', e.message || 'AI 补全失败', 'error')
+  } finally {
+    enriching.value = false
+  }
+}
+
 let lastSeenVersion = 0
 
 watch(() => props.city, () => {
   selectedDistrict.value = null
+  selectedVibeTag.value = null
   selectedIds.value = []
   basketExpanded.value = false
   loadData()
@@ -1111,6 +1186,18 @@ const hiddenCountInCity = computed(() =>
 
 const freeCount = computed(() => allEvents.value.filter(e => e.price_tier === 'free').length)
 
+const vibeTagOptions = computed(() => {
+  const counts: Record<string, number> = {}
+  for (const e of allEvents.value) {
+    for (const t of e.vibe_tags || []) {
+      counts[t] = (counts[t] || 0) + 1
+    }
+  }
+  return Object.entries(counts)
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag))
+})
+
 function matchesFilters(ev: EventItem) {
   const ust = getUserState(ev)
   if (ust === 'hidden') return false
@@ -1119,6 +1206,9 @@ function matchesFilters(ev: EventItem) {
     return false
   }
   if (selectedDistrict.value && ev.district !== selectedDistrict.value) {
+    return false
+  }
+  if (selectedVibeTag.value && !(ev.vibe_tags || []).includes(selectedVibeTag.value)) {
     return false
   }
   if (selectedPriceTier.value && ev.price_tier !== selectedPriceTier.value) {
@@ -1132,7 +1222,7 @@ function matchesFilters(ev: EventItem) {
   }
   if (searchKeyword.value.trim()) {
     const q = searchKeyword.value.trim().toLowerCase()
-    const text = `${ev.name} ${ev.venue} ${ev.district || ''} ${ev.note || ''}`.toLowerCase()
+    const text = `${ev.name} ${ev.short_title || ''} ${ev.venue} ${ev.district || ''} ${ev.note || ''} ${ev.ai_comment || ''}`.toLowerCase()
     if (!text.includes(q)) return false
   }
   return true

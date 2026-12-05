@@ -47,6 +47,7 @@ pub fn build_router(state: AppState) -> Router {
         // events & insights
         .route("/api/events", get(events::list_events))
         .route("/api/events/import", post(events::import_events))
+        .route("/api/events/enrich", post(events::enrich_events))
         .route("/api/events/grouped", get(events::get_grouped_events))
         .route("/api/events/stats", get(events::get_stats))
         .route("/api/weather", get(events::get_weather))

@@ -426,7 +426,7 @@ export async function renderLiquidGlassShareCard(
       ctx.fillText(it.price, rightEdge - pw, imgY + 6)
     }
 
-    const title = cleanPosterTitle(it.name, plan.city)
+    const title = (it.short_title && it.short_title.trim()) || cleanPosterTitle(it.name, plan.city)
     ctx.fillStyle = '#FFFFFF'
     ctx.font = `600 27px ${F_SANS}`
     const lines = wrapLines(ctx, title, maxTW, 2)

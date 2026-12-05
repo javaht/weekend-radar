@@ -346,6 +346,12 @@ pub struct EventExtra {
     pub venue_conflicts: Vec<String>,
     #[serde(default)]
     pub venue_conflict: String,
+    #[serde(default)]
+    pub short_title: String,
+    #[serde(default)]
+    pub vibe_tags: Vec<String>,
+    #[serde(default)]
+    pub ai_comment: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

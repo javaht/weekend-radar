@@ -23,6 +23,9 @@ export interface EventItem {
   deadline?: string
   has_goods: boolean | null
   note?: string
+  short_title?: string
+  vibe_tags?: string[]
+  ai_comment?: string
   extra?: Record<string, any>
 }
 
@@ -65,6 +68,7 @@ export interface GroupedEventsResponse {
   today: string
   window_days: number
   total_active: number
+  unenriched_count?: number
   districts?: DistrictCount[]
   weather_available?: boolean
   weekends: WeekendGroup[]
@@ -129,6 +133,9 @@ export interface ComboPlanItem {
   id?: number | null
   slot: string
   name: string
+  short_title?: string
+  vibe_tags?: string[]
+  ai_comment?: string
   start_date: string
   end_date: string
   venue: string
@@ -447,6 +454,11 @@ export const api = {
     }),
   testPush: (payload: { channel: string; title?: string; body?: string; webhook?: string; secret?: string; pushkey?: string; fields?: Record<string, string> }) =>
     request<any>('/api/push/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  enrichEvents: (payload: { city?: string; limit?: number }) =>
+    request<{ ok: boolean; city: string; enriched: number; remaining: number }>('/api/events/enrich', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

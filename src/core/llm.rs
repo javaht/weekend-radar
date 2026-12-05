@@ -12,6 +12,26 @@ use std::time::Duration;
 
 use crate::core::config::{llm_concurrency, normalize_city_name, RadarConfig};
 use crate::core::fetch::LogFn;
+use crate::core::store::DbEventRow;
+
+pub const VIBE_TAGS: &[&str] = &[
+    "情侣约会",
+    "独行友好",
+    "亲子家庭",
+    "适合拍照",
+    "雨天室内",
+    "免费必冲",
+    "硬核干货",
+    "限时稀缺",
+];
+
+#[derive(Clone, Debug)]
+pub struct EventEnrichment {
+    pub id: i64,
+    pub short_title: String,
+    pub vibe_tags: Vec<String>,
+    pub ai_comment: String,
+}
 
 fn global_llm_semaphore(limit: usize) -> Arc<tokio::sync::Semaphore> {
     static SEM: OnceLock<std::sync::Mutex<(usize, Arc<tokio::sync::Semaphore>)>> = OnceLock::new();
@@ -860,6 +880,20 @@ impl LLM {
     }
 
     pub fn parse_json_array(text: &str) -> (Option<Vec<Value>>, bool) {
+        Self::parse_json_array_with(text, |item| {
+            item.as_object()
+                .map(|m| {
+                    m.get("name").and_then(|v| v.as_str()).is_some_and(|x| !x.is_empty())
+                        && m.get("start_date").and_then(|v| v.as_str()).is_some_and(|x| !x.is_empty())
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    fn parse_json_array_with<F>(text: &str, pred: F) -> (Option<Vec<Value>>, bool)
+    where
+        F: Fn(&Value) -> bool,
+    {
         let mut s = text.trim().to_string();
         if s.is_empty() {
             return (None, false);
@@ -873,17 +907,7 @@ impl LLM {
         if let Some(end) = s.rfind(']') {
             if end > start {
                 if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&s[start..=end]) {
-                    let valid = arr
-                        .into_iter()
-                        .filter(|item| {
-                            item.as_object()
-                                .map(|m| {
-                                    m.get("name").and_then(|v| v.as_str()).is_some_and(|x| !x.is_empty())
-                                        && m.get("start_date").and_then(|v| v.as_str()).is_some_and(|x| !x.is_empty())
-                                })
-                                .unwrap_or(false)
-                        })
-                        .collect();
+                    let valid = arr.into_iter().filter(|item| pred(item)).collect();
                     return (Some(valid), false);
                 }
             }
@@ -913,12 +937,8 @@ impl LLM {
                     if consumed == 0 {
                         break;
                     }
-                    if let Some(m) = val.as_object() {
-                        if m.get("name").and_then(|v| v.as_str()).is_some_and(|x| !x.is_empty())
-                            && m.get("start_date").and_then(|v| v.as_str()).is_some_and(|x| !x.is_empty())
-                        {
-                            salvaged.push(val);
-                        }
+                    if pred(&val) {
+                        salvaged.push(val);
                     }
                     pos += consumed;
                 }
@@ -929,5 +949,203 @@ impl LLM {
             return (Some(salvaged), true);
         }
         (None, false)
+    }
+
+    pub fn parse_enrichment_items(text: &str) -> Vec<EventEnrichment> {
+        let (arr_opt, _) = Self::parse_json_array_with(text, |item| {
+            item.as_object()
+                .is_some_and(|m| m.get("id").and_then(|v| v.as_i64()).is_some())
+        });
+        let Some(arr) = arr_opt else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(m) = item.as_object() else { continue };
+            let Some(id) = m.get("id").and_then(|v| v.as_i64()) else { continue };
+            let short_title: String = m
+                .get("short_title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(28)
+                .collect();
+            let ai_comment: String = m
+                .get("ai_comment")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(48)
+                .collect();
+            let mut tags = Vec::new();
+            if let Some(raw_tags) = m.get("vibe_tags").and_then(|v| v.as_array()) {
+                for t in raw_tags {
+                    let Some(ts) = t.as_str().map(str::trim) else { continue };
+                    if let Some(&canon) = VIBE_TAGS.iter().find(|&&allowed| allowed == ts) {
+                        if !tags.iter().any(|x| x == canon) {
+                            tags.push(canon.to_string());
+                        }
+                        if tags.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if short_title.is_empty() && tags.is_empty() && ai_comment.is_empty() {
+                continue;
+            }
+            out.push(EventEnrichment {
+                id,
+                short_title,
+                vibe_tags: tags,
+                ai_comment,
+            });
+        }
+        out
+    }
+
+    pub async fn enrich_events_batch(&mut self, rows: &[DbEventRow]) -> Result<Vec<EventEnrichment>, String> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let compact_rows: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let name: String = r.name.chars().take(60).collect();
+                let venue: String = r.venue.chars().take(40).collect();
+                let note: String = r.note.chars().take(40).collect();
+                let price = if r.is_free == Some(true) {
+                    "免费".to_string()
+                } else {
+                    r.price_text.chars().take(24).collect()
+                };
+                json!({
+                    "id": r.id,
+                    "name": name,
+                    "venue": venue,
+                    "price": price,
+                    "category": r.category,
+                    "note": note,
+                })
+            })
+            .collect();
+        let allowed = VIBE_TAGS.join(" / ");
+        let system = format!(
+            "你是周末活动策展编辑。为输入的每条活动输出一个紧凑 JSON 数组(单行无缩进, 不要 markdown 代码块):\n\
+             [{{\"id\":数字,\"short_title\":\"...\",\"vibe_tags\":[...],\"ai_comment\":\"...\"}}]\n\
+             规则:\n\
+             1) short_title: 8~20字干净短标题, 去掉城市前缀/【站】/营销括号, 保留核心演出或展览名。\n\
+             2) vibe_tags: 只能从以下 8 个标签里选 1~3 个最贴切的: {allowed}。\n\
+             3) ai_comment: 12~30字真诚的一句话看点或避坑/预约提示(例如是否适合情侣/独行/拍照、需预约等), 绝不编造日期和票价。\n\
+             4) id 必须原样保留, 输入多少条就输出多少条。"
+        );
+        let prompt = serde_json::to_string(&compact_rows).unwrap_or_else(|_| "[]".into());
+        let res = self.complete(&prompt, &system).await;
+        if !res.ok {
+            return Err(res.err);
+        }
+        let parsed = Self::parse_enrichment_items(&res.text);
+        if parsed.is_empty() {
+            return Err("AI 增强返回无法解析为有效 JSON".into());
+        }
+        Ok(parsed)
+    }
+}
+
+pub async fn enrich_rows_with_llm(
+    rows: &[DbEventRow],
+    llm: &mut LLM,
+    city: &str,
+    log: &LogFn,
+) -> Vec<EventEnrichment> {
+    if llm.base.trim().is_empty() || rows.is_empty() {
+        return Vec::new();
+    }
+    let total = rows.len();
+    let mut out = Vec::new();
+    for chunk in rows.chunks(20) {
+        match llm.enrich_events_batch(chunk).await {
+            Ok(items) => out.extend(items),
+            Err(e) => {
+                log(&format!("  [警告] AI 标签增强跳过本批: {e}"));
+                break;
+            }
+        }
+    }
+    if !out.is_empty() {
+        log(&format!(
+            "  [AI 增强] 为 {city} 生成了 {}/{} 条活动的短标题与场景标签",
+            out.len(),
+            total
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod enrich_tests {
+    use super::*;
+    use crate::core::store::Store;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    #[test]
+    fn parse_enrichment_filters_invalid_tags_and_clamps_lengths() {
+        let raw = r#"```json
+        [
+          {"id": 101, "short_title": " 加勒比海盗影视交响音乐会 ", "vibe_tags": ["情侣约会", "瞎编标签", "雨天室内", "独行友好", "适合拍照"], "ai_comment": "适合周末带对象听经典配乐，记得提前选座。"},
+          {"id": 102, "short_title": "国博百戏文物特展", "vibe_tags": ["免费必冲"], "ai_comment": "需提前在国博小程序预约门票"}
+        ]
+        ```"#;
+        let items = LLM::parse_enrichment_items(raw);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, 101);
+        assert_eq!(items[0].short_title, "加勒比海盗影视交响音乐会");
+        assert_eq!(
+            items[0].vibe_tags,
+            vec!["情侣约会", "雨天室内", "独行友好"]
+        );
+        assert_eq!(items[1].vibe_tags, vec!["免费必冲"]);
+    }
+
+    #[test]
+    fn store_persists_enrichment_without_breaking_queries() {
+        let log: LogFn = Arc::new(|_| {});
+        let db = PathBuf::from(format!(
+            "/tmp/radar_enrich_test_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db);
+        let mut store = Store::open(&db, log, 2, &[], 2, "北京").unwrap();
+        let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let future = (chrono::Local::now().date_naive() + chrono::Duration::days(7))
+            .format("%Y-%m-%d")
+            .to_string();
+        let ev = crate::core::models::Event {
+            name: "北京·测试展览".into(),
+            start_date: future.clone(),
+            end_date: future,
+            venue: "国博".into(),
+            source: "chnmuseum".into(),
+            ..Default::default()
+        }
+        .finalize();
+        store.apply(&[ev], &today, true, &[], "北京").unwrap();
+        assert_eq!(store.count_unenriched_active_events(Some("北京")), 1);
+        let unenriched = store.get_unenriched_active_events(Some("北京"), 10);
+        assert_eq!(unenriched.len(), 1);
+        let id = unenriched[0].id;
+        store
+            .update_event_enrichment(id, "国博测试展", "雨天室内,免费必冲", "免费大展适合雨天逛")
+            .unwrap();
+        assert_eq!(store.count_unenriched_active_events(Some("北京")), 0);
+        let fetched = store.get_event_by_id(id).unwrap();
+        assert_eq!(fetched.extra.short_title, "国博测试展");
+        assert_eq!(fetched.extra.vibe_tags, vec!["雨天室内", "免费必冲"]);
+        assert_eq!(fetched.extra.ai_comment, "免费大展适合雨天逛");
+        drop(store);
+        let _ = std::fs::remove_file(&db);
     }
 }

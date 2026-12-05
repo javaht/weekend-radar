@@ -1,6 +1,6 @@
 //! HTML 源：抓页面原文 → LLM 提取。
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 use regex::Regex;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -347,7 +347,7 @@ impl HtmlSource {
         }
         let text = html_to_text_with_base(&res.text, &target);
         let char_len = text.chars().count();
-        if let Some(evs) = try_parse_structured(&self.name, &res.text, &target) {
+        if let Some(evs) = try_parse_structured(&self.name, &res.text, &target, self.today) {
             return ProbeOutcome {
                 ok: true,
                 status: res.status,
@@ -389,7 +389,7 @@ impl HtmlSource {
         }
         let text = html_to_text_with_base(&res.text, &target);
         let char_len = text.chars().count();
-        if let Some(events) = try_parse_structured(&self.name, &res.text, &target) {
+        if let Some(events) = try_parse_structured(&self.name, &res.text, &target, self.today) {
             return SourceResult::ok(
                 &self.name,
                 events,
@@ -466,7 +466,7 @@ fn parse_cn_date_range(s: &str) -> (Option<String>, Option<String>) {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*[-~～至]\s*(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日)?",
+            r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*[-~～至—–]+\s*(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*日)?",
         )
         .unwrap()
     });
@@ -495,7 +495,7 @@ fn parse_slash_or_dash_date_range(s: &str) -> (Option<String>, Option<String>) {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:\s*[-~～]\s*(?:(\d{4})[./-])?(\d{1,2})[./-](\d{1,2}))?",
+            r"(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:\s*[-~～—–]+\s*(?:(\d{4})[./-])?(\d{1,2})[./-](\d{1,2}))?",
         )
         .unwrap()
     });
@@ -887,14 +887,250 @@ fn parse_datexpo_html(html: &str, base_url: &str) -> Option<Vec<Event>> {
     Some(events)
 }
 
+/// 中国国家博物馆（chnmuseum.cn/zl/）展讯列表规则解析：
+/// `<li class="scale_imgs"> <a href="..."> <img src="..."> <div class="hide_title">标题</div> ... 展期 / 地点 </li>`
+fn parse_chnmuseum_html(html: &str, base_url: &str, today: NaiveDate) -> Option<Vec<Event>> {
+    static LI_RE: OnceLock<Regex> = OnceLock::new();
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static P_RE: OnceLock<Regex> = OnceLock::new();
+    static MONTHS_RE: OnceLock<Regex> = OnceLock::new();
+
+    let li_re = LI_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<li\b[^>]*\bclass\s*=\s*(?:"[^"]*\bscale_imgs\b[^"]*"|'[^']*\bscale_imgs\b[^']*')[^>]*>(.*?)</li>"#).unwrap()
+    });
+    let title_re = TITLE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\bhide_title\b[^"]*"|'[^']*\bhide_title\b[^']*')[^>]*>(.*?)</div>"#).unwrap()
+    });
+    let p_re = P_RE.get_or_init(|| Regex::new(r"(?is)<p\b[^>]*>(.*?)</p>").unwrap());
+    let months_re = MONTHS_RE.get_or_init(|| Regex::new(r"展期\s*(\d+)\s*个?月").unwrap());
+
+    let mut matched = 0usize;
+    let mut events = Vec::new();
+    for li in li_re.captures_iter(html) {
+        let block = &li[1];
+        let Some(t_cap) = title_re.captures(block) else {
+            continue;
+        };
+        let name = clean_inline_html(&t_cap[1]);
+        if name.is_empty() {
+            continue;
+        }
+        matched += 1;
+
+        let url = anchor_re()
+            .captures(block)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+            .and_then(|m| resolve_abs_url(base_url, m.as_str()))
+            .unwrap_or_default();
+        let cover_url = img_tag_re()
+            .find(block)
+            .and_then(|im| img_attr_re().captures(im.as_str()))
+            .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+            .and_then(|m| resolve_abs_url(base_url, m.as_str()))
+            .unwrap_or_default();
+
+        let ps: Vec<String> = p_re
+            .captures_iter(block)
+            .map(|c| clean_inline_html(&c[1]))
+            .collect();
+        let mut date_text = String::new();
+        let mut raw_venue = String::new();
+        for pair in ps.chunks(2) {
+            if pair.len() < 2 {
+                continue;
+            }
+            if pair[0].contains("展期") {
+                date_text = pair[1].clone();
+            } else if pair[0].contains("地点") {
+                raw_venue = pair[1].clone();
+            }
+        }
+        if date_text.is_empty() || date_text.contains("基本陈列") {
+            continue;
+        }
+
+        let (start_opt, mut end_opt) = {
+            let cn = parse_cn_date_range(&date_text);
+            if cn.0.is_some() {
+                cn
+            } else {
+                parse_slash_or_dash_date_range(&date_text)
+            }
+        };
+        let Some(start_date) = start_opt else {
+            continue;
+        };
+        let Ok(sd) = NaiveDate::parse_from_str(&start_date, "%Y-%m-%d") else {
+            continue;
+        };
+        let has_explicit_range = date_text.contains('—')
+            || date_text.contains('–')
+            || date_text.contains('-')
+            || date_text.contains('~')
+            || date_text.contains('～')
+            || date_text.contains('至');
+        if !has_explicit_range {
+            if sd.year() < today.year() - 1 {
+                continue;
+            }
+            if let Some(mc) = months_re.captures(&date_text) {
+                let months: i64 = mc[1].parse().unwrap_or(3).clamp(1, 24);
+                end_opt = Some((sd + Duration::days(months * 30)).format("%Y-%m-%d").to_string());
+            } else if date_text.contains('起')
+                || date_text.contains("开展")
+                || date_text.contains("开幕")
+                || date_text.contains("长期")
+            {
+                let open_end = (today + Duration::days(180)).max(sd);
+                end_opt = Some(open_end.format("%Y-%m-%d").to_string());
+            }
+        }
+
+        let external_city = ["成都", "卡塔尔", "前海", "上海", "深圳", "广州", "杭州", "南京", "西安", "重庆", "苏州", "天津", "长沙", "武汉"]
+            .iter()
+            .any(|k| raw_venue.contains(k));
+        let venue = if raw_venue.is_empty() {
+            "中国国家博物馆".to_string()
+        } else if external_city || raw_venue.contains("国家博物馆") {
+            raw_venue
+        } else {
+            format!("中国国家博物馆 {raw_venue}")
+        };
+
+        let raw = json!({
+            "name": name,
+            "start_date": start_date,
+            "end_date": end_opt.unwrap_or_default(),
+            "venue": venue,
+            "price_text": "免费（需预约）",
+            "is_free": true,
+            "url": url,
+            "cover_url": cover_url,
+        });
+        if let Some(ev) = coerce_event(&raw, "chnmuseum", "A", base_url) {
+            events.push(ev);
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(events)
+}
+
+/// 展大人（zhandaren.com）Nuxt SSR 首页卡片规则解析：
+/// `<div class="exhibition-item"> ... <img class="item-cover" src="..."> ... <a href="/exhibition/info?id=..."> <div class="item-title">...</div> <div class="item-prop item-time">...</div> <div class="item-cost"><span class="value">...</span></div>`
+fn parse_zhandaren_html(html: &str, base_url: &str) -> Option<Vec<Event>> {
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static TIME_RE: OnceLock<Regex> = OnceLock::new();
+    static COST_RE: OnceLock<Regex> = OnceLock::new();
+    static PROP_RE: OnceLock<Regex> = OnceLock::new();
+
+    let title_re = TITLE_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\bitem-title\b[^"]*"|'[^']*\bitem-title\b[^']*')[^>]*>(.*?)</div>"#).unwrap()
+    });
+    let time_re = TIME_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\bitem-time\b[^"]*"|'[^']*\bitem-time\b[^']*')[^>]*>(.*?)</div>"#).unwrap()
+    });
+    let cost_re = COST_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\bitem-cost\b[^"]*"|'[^']*\bitem-cost\b[^']*')[^>]*>(.*?)</div>"#).unwrap()
+    });
+    let prop_re = PROP_RE.get_or_init(|| {
+        Regex::new(r#"(?is)<div\b[^>]*\bclass\s*=\s*(?:"[^"]*\bitem-prop\b[^"]*"|'[^']*\bitem-prop\b[^']*')[^>]*>(.*?)</div>"#).unwrap()
+    });
+
+    let chunks: Vec<&str> = html.split(r#"class="exhibition-item""#).skip(1).collect();
+    if chunks.is_empty() {
+        return None;
+    }
+
+    let mut matched = 0usize;
+    let mut events = Vec::new();
+    for raw_chunk in chunks {
+        let mut limit = raw_chunk.len().min(4500);
+        while limit > 0 && !raw_chunk.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        let card = &raw_chunk[..limit];
+        let Some(t_cap) = title_re.captures(card) else {
+            continue;
+        };
+        let name = clean_inline_html(&t_cap[1]);
+        if name.is_empty() {
+            continue;
+        }
+        matched += 1;
+
+        let Some(tm_cap) = time_re.captures(card) else {
+            continue;
+        };
+        let (Some(start_date), end_date) = parse_slash_or_dash_date_range(&clean_inline_html(&tm_cap[1])) else {
+            continue;
+        };
+
+        let url = anchor_re()
+            .captures_iter(card)
+            .filter_map(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)).map(|m| m.as_str()))
+            .find(|h| h.contains("/exhibition/info"))
+            .and_then(|h| resolve_abs_url(base_url, h))
+            .unwrap_or_default();
+        let cover_url = img_tag_re()
+            .find(card)
+            .and_then(|im| img_attr_re().captures(im.as_str()))
+            .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+            .and_then(|m| resolve_abs_url(base_url, m.as_str()))
+            .unwrap_or_default();
+        let price_text = cost_re
+            .captures(card)
+            .map(|c| clean_inline_html(&c[1]))
+            .unwrap_or_default();
+
+        let mut venue = String::new();
+        for pc in prop_re.captures_iter(card) {
+            let full = pc.get(0).map(|m| m.as_str()).unwrap_or("");
+            if full.contains("item-time") || full.contains("item-deadline") {
+                continue;
+            }
+            let txt = clean_inline_html(&pc[1]);
+            if !txt.is_empty() && !txt.contains("进行中") && !txt.contains("已结束") {
+                venue = txt;
+                break;
+            }
+        }
+
+        let raw = json!({
+            "name": name,
+            "start_date": start_date,
+            "end_date": end_date.unwrap_or_default(),
+            "venue": venue,
+            "price_text": price_text,
+            "url": url,
+            "cover_url": cover_url,
+        });
+        if let Some(ev) = coerce_event(&raw, "zhandaren", "C", base_url) {
+            events.push(ev);
+        }
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(events)
+}
+
 /// 若站点属于结构规整的 SSR 模板源，直接确定性解析，免去 LLM 耗时与幻觉；
 /// 返回 `None` 时自动回退到原有的 LLM 抽取流程。
-pub fn try_parse_structured(source_name: &str, html: &str, base_url: &str) -> Option<Vec<Event>> {
+pub fn try_parse_structured(
+    source_name: &str,
+    html: &str,
+    base_url: &str,
+    today: NaiveDate,
+) -> Option<Vec<Event>> {
     match source_name {
         "expo090" => parse_expo090_html(html, base_url),
         "xiudong" => parse_xiudong_html(html, base_url),
         "cnena" => parse_cnena_html(html, base_url),
         "datexpo" => parse_datexpo_html(html, base_url),
+        "chnmuseum" => parse_chnmuseum_html(html, base_url, today),
+        "zhandaren" => parse_zhandaren_html(html, base_url),
         _ => None,
     }
 }
@@ -902,6 +1138,10 @@ pub fn try_parse_structured(source_name: &str, html: &str, base_url: &str) -> Op
 #[cfg(test)]
 mod structured_html_tests {
     use super::*;
+
+    fn sample_today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 5).unwrap()
+    }
 
     #[test]
     fn parses_expo090_items_with_ticket_url_and_prices() {
@@ -914,6 +1154,7 @@ mod structured_html_tests {
             "expo090",
             html,
             "http://www.090expo.com/news/exnews_7831.html",
+            sample_today(),
         )
         .expect("should match expo090 template");
         assert_eq!(evs.len(), 2);
@@ -940,7 +1181,7 @@ mod structured_html_tests {
           <div class="addr"><i class="el-icon-location"></i>[北京]北京·隆福寺A99剧场</div>
         </a></div>"#;
 
-        let evs = try_parse_structured("xiudong", html, "https://www.showstart.com/event/list")
+        let evs = try_parse_structured("xiudong", html, "https://www.showstart.com/event/list", sample_today())
             .expect("should match xiudong template");
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].name, "开心麻花《午夜调查局》");
@@ -962,7 +1203,7 @@ mod structured_html_tests {
           <td><script></script></td>
         </tr></table>"#;
 
-        let evs = try_parse_structured("cnena", html, "http://www.cnena.com/showroom/")
+        let evs = try_parse_structured("cnena", html, "http://www.cnena.com/showroom/", sample_today())
             .expect("should match cnena template");
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].name, "AWE2027中国家电及消费电子博览会");
@@ -986,6 +1227,7 @@ mod structured_html_tests {
             "datexpo",
             html,
             "https://www.datexpo.com/zhanhui/1_1_0_0_0/0/",
+            sample_today(),
         )
         .expect("should match datexpo template");
         assert_eq!(evs.len(), 2);
@@ -1000,11 +1242,59 @@ mod structured_html_tests {
     }
 
     #[test]
+    fn parses_chnmuseum_exhibitions_with_ranges_and_open_ended_dates() {
+        let html = r#"<ul>
+        <li class="scale_imgs"><a href="./lszl/202612/t20261202_1.shtml"><img src="./lszl/202612/p1.jpg" /><div class="hide_layout"><div class="hide_title">万方同乐——中国古代百戏文物展</div><div class="hide_box"><p>展期</p><p>2026年12月2日起对公众展出</p></div><div class="hide_box"><p>地点</p><p>南2展厅</p></div></div></a></li>
+        <li class="scale_imgs"><a href="./lszl/202610/t20261008_2.shtml"><img src="./lszl/202610/p2.jpg" /><div class="hide_layout"><div class="hide_title">罗工柳艺术文献展</div><div class="hide_box"><p>展期</p><p>2026年10月1日—2027年3月28日</p></div><div class="hide_box"><p>地点</p><p>北10展厅</p></div></div></a></li>
+        <li class="scale_imgs"><a href="./lszl/202610/t20261010_3.shtml"><img src="./lszl/202610/p3.jpg" /><div class="hide_layout"><div class="hide_title">大河之东</div><div class="hide_box"><p>展期</p><p>2026年9月29日开幕，展期3个月</p></div><div class="hide_box"><p>地点</p><p>北8展厅</p></div></div></a></li>
+        <li class="scale_imgs"><a href="./ztcl/t1.shtml"><img src="./ztcl/p.jpg" /><div class="hide_layout"><div class="hide_title">古代中国</div><div class="hide_box"><p>展期</p><p>基本陈列（常设）</p></div><div class="hide_box"><p>地点</p><p>北20展厅</p></div></div></a></li>
+        <li class="scale_imgs"><a href="./out/t2.shtml"><img src="./out/p.jpg" /><div class="hide_layout"><div class="hide_title">珠玑玉佩</div><div class="hide_box"><p>展期</p><p>2026年11月27日—2027年4月5日</p></div><div class="hide_box"><p>地点</p><p>成都博物馆3楼特展厅</p></div></div></a></li>
+        </ul>"#;
+
+        let evs = try_parse_structured("chnmuseum", html, "https://www.chnmuseum.cn/zl/", sample_today())
+            .expect("should match chnmuseum template");
+        assert_eq!(evs.len(), 4);
+        assert_eq!(evs[0].name, "万方同乐——中国古代百戏文物展");
+        assert_eq!(evs[0].start_date, "2026-12-02");
+        assert!(evs[0].end_date > "2027-01-01".to_string());
+        assert_eq!(evs[0].venue, "中国国家博物馆 南2展厅");
+        assert_eq!(evs[0].url, "https://www.chnmuseum.cn/zl/lszl/202612/t20261202_1.shtml");
+
+        assert_eq!(evs[1].start_date, "2026-10-01");
+        assert_eq!(evs[1].end_date, "2027-03-28");
+
+        assert_eq!(evs[2].start_date, "2026-09-29");
+        assert_eq!(evs[2].end_date, "2026-12-28");
+
+        assert_eq!(evs[3].venue, "成都博物馆3楼特展厅");
+    }
+
+    #[test]
+    fn parses_zhandaren_exhibition_cards() {
+        let html = r#"<div class="list">
+        <div class="exhibition-item" data-v-7984d31e><div class="item-image"><a href="/exhibition/info?id=S01KSER"><img class="item-cover" src="https://img.zdrcdn.com/a.jpg"></a></div><a href="/exhibition/info?id=S01KSER"><div class="item-info"><div class="item-title">2026全球智能制造与电子产品博览会（AIE）</div><div class="item-prop item-time"><span>2026/12/03 ~ 12/05</span></div><div class="item-extras"><div class="item-cost"><span class="value">免费</span></div></div></div></a></div>
+        </div>"#;
+
+        let evs = try_parse_structured("zhandaren", html, "https://www.zhandaren.com/", sample_today())
+            .expect("should match zhandaren template");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].name, "2026全球智能制造与电子产品博览会（AIE）");
+        assert_eq!(evs[0].start_date, "2026-12-03");
+        assert_eq!(evs[0].end_date, "2026-12-05");
+        assert_eq!(evs[0].price_text, "免费");
+        assert_eq!(evs[0].url, "https://www.zhandaren.com/exhibition/info?id=S01KSER");
+        assert_eq!(evs[0].cover_url, "https://img.zdrcdn.com/a.jpg");
+    }
+
+    #[test]
     fn non_matching_html_returns_none_for_llm_fallback() {
-        assert!(try_parse_structured("expo090", "<html><body>nothing</body></html>", "http://x").is_none());
-        assert!(try_parse_structured("xiudong", "<html><body>nothing</body></html>", "http://x").is_none());
-        assert!(try_parse_structured("cnena", "<html><body>nothing</body></html>", "http://x").is_none());
-        assert!(try_parse_structured("datexpo", "<html><body>nothing</body></html>", "http://x").is_none());
-        assert!(try_parse_structured("bendibao", "<html><body>any</body></html>", "http://x").is_none());
+        let td = sample_today();
+        assert!(try_parse_structured("expo090", "<html><body>nothing</body></html>", "http://x", td).is_none());
+        assert!(try_parse_structured("xiudong", "<html><body>nothing</body></html>", "http://x", td).is_none());
+        assert!(try_parse_structured("cnena", "<html><body>nothing</body></html>", "http://x", td).is_none());
+        assert!(try_parse_structured("datexpo", "<html><body>nothing</body></html>", "http://x", td).is_none());
+        assert!(try_parse_structured("chnmuseum", "<html><body>nothing</body></html>", "http://x", td).is_none());
+        assert!(try_parse_structured("zhandaren", "<html><body>nothing</body></html>", "http://x", td).is_none());
+        assert!(try_parse_structured("bendibao", "<html><body>any</body></html>", "http://x", td).is_none());
     }
 }
