@@ -61,6 +61,7 @@ pub fn build_router(state: AppState) -> Router {
         // feeds & combo
         .route("/api/calendar.ics", get(feeds::get_calendar_ics))
         .route("/api/events/:event_id/calendar.ics", get(feeds::get_single_event_ics))
+        .route("/api/events/:event_id/cover", get(feeds::get_event_cover))
         .route("/api/feed.xml", get(feeds::get_rss_feed))
         .route("/api/plan/combo", post(feeds::plan_weekend_combo))
         // radar tasks & schedules & logs

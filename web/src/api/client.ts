@@ -138,6 +138,7 @@ export interface ComboPlanItem {
   genre_label: string
   indoor: boolean | null
   url: string
+  cover_url?: string
   map_url: string
   note: string
 }
@@ -330,6 +331,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  buildEventCoverUrl: (eventId: number) => `/api/events/${eventId}/cover`,
   buildCalendarUrl: (params: {
     city?: string
     genre?: string

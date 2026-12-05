@@ -1,12 +1,13 @@
 //! 日历订阅 (.ics)、RSS 2.0 订阅源与顺路行程推荐接口。
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Datelike, Local};
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::core::export::{build_ics_with_options, build_rss_with_self};
 use crate::core::genre::{genre_of_rich, parse_disabled};
@@ -174,6 +175,167 @@ pub async fn get_single_event_ics(State(st): State<AppState>, Path(event_id): Pa
             (header::CONTENT_DISPOSITION.as_str(), disp),
         ],
         ics,
+    )
+        .into_response()
+}
+
+fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_public_v4(v4),
+        IpAddr::V6(v6) => is_non_public_v6(v6),
+    }
+}
+
+fn is_non_public_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+}
+
+fn is_non_public_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_non_public_v4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg0 & 0xfe00) == 0xfc00
+        || (seg0 & 0xffc0) == 0xfe80
+}
+
+fn is_safe_public_cover_url(raw: &str) -> Option<url::Url> {
+    let u = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = u.host()?;
+    match host {
+        url::Host::Ipv4(v4) => {
+            if is_non_public_v4(v4) {
+                return None;
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            if is_non_public_v6(v6) {
+                return None;
+            }
+        }
+        url::Host::Domain(dom) => {
+            let d = dom.to_ascii_lowercase();
+            if d == "localhost" || d.ends_with(".local") || d.ends_with(".internal") {
+                return None;
+            }
+            if let Ok(ip) = d.parse::<IpAddr>() {
+                if is_non_public_ip(ip) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(u)
+}
+
+fn infer_image_mime(ct_hdr: &str, url_path: &str) -> Option<String> {
+    let ct = ct_hdr.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if ct.starts_with("image/") && !ct.contains("svg") {
+        return Some(ct);
+    }
+    let p = url_path.to_ascii_lowercase();
+    if p.ends_with(".jpg") || p.ends_with(".jpeg") {
+        Some("image/jpeg".to_string())
+    } else if p.ends_with(".png") {
+        Some("image/png".to_string())
+    } else if p.ends_with(".webp") {
+        Some("image/webp".to_string())
+    } else if p.ends_with(".gif") {
+        Some("image/gif".to_string())
+    } else {
+        None
+    }
+}
+
+/// 同源代理库内活动的 `cover_url`，供前端 Canvas 绘制分享图时避免跨域污染。
+pub async fn get_event_cover(State(st): State<AppState>, Path(event_id): Path<i64>) -> Response {
+    let base_city = st.get_cfg(None).get("radar", "city").to_string();
+    let ev = {
+        let Ok(store) = st.open_store(None, &base_city) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        store.get_event_by_id(event_id)
+    };
+    let Some(ev) = ev else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if ev.cover_url.trim().is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(parsed) = is_safe_public_cover_url(&ev.cover_url) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    let mut req = client
+        .get(parsed.as_str())
+        .header(
+            reqwest::header::USER_AGENT,
+            crate::core::fetch::UA,
+        );
+    if parsed
+        .host_str()
+        .is_some_and(|h| h.to_ascii_lowercase().contains("doubanio.com"))
+    {
+        req = req.header(reqwest::header::REFERER, "https://www.douban.com/");
+    }
+
+    let Ok(resp) = req.send().await else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    if !resp.status().is_success() || is_safe_public_cover_url(resp.url().as_str()).is_none() {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let ct_hdr = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let final_path = resp.url().path().to_string();
+    let Some(mime) = infer_image_mime(&ct_hdr, &final_path) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+
+    let Ok(bytes) = resp.bytes().await else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    if bytes.is_empty() || bytes.len() > 5 * 1024 * 1024 {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+            (
+                HeaderName::from_static("x-content-type-options"),
+                "nosniff".to_string(),
+            ),
+        ],
+        bytes,
     )
         .into_response()
 }

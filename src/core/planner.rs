@@ -24,6 +24,7 @@ pub struct ComboPlanItem {
     pub genre_label: String,
     pub indoor: Option<bool>,
     pub url: String,
+    pub cover_url: String,
     pub map_url: String,
     pub note: String,
 }
@@ -132,6 +133,7 @@ fn serialize_item(ev: &Event, city: &str, slot: &str) -> ComboPlanItem {
         genre_label: genre_label(genre).to_string(),
         indoor,
         url: ev.url.clone(),
+        cover_url: ev.cover_url.clone(),
         map_url: amap_search_url(city, &ev.venue, &ev.name),
         note: ev.note.clone(),
     }

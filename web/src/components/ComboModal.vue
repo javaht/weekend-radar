@@ -51,6 +51,53 @@
         </div>
 
         <template v-else-if="plan">
+          <!-- 分享图预览模式 -->
+          <div v-if="shareMode" class="space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                @click="shareMode = false"
+                class="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium text-muted transition-colors hover:bg-surface-soft hover:text-ink"
+              >
+                <ArrowLeft :size="13" />
+                <span>返回行程详情</span>
+              </button>
+              <label class="inline-flex cursor-pointer select-none items-center gap-1.5 text-[12px] text-muted hover:text-ink">
+                <input v-model="hidePrice" type="checkbox" class="accent-ink" />
+                <span>隐藏票价</span>
+              </label>
+            </div>
+
+            <div class="flex items-center gap-2 rounded-xl border border-hairline bg-surface-soft px-3 py-2">
+              <span class="shrink-0 text-[11px] font-medium text-muted">约伴语</span>
+              <input
+                v-model="slogan"
+                type="text"
+                maxlength="34"
+                placeholder="输入发群约伴文案..."
+                class="w-full min-w-0 bg-transparent text-[12px] text-ink focus:outline-none"
+              />
+            </div>
+
+            <div class="relative flex min-h-[260px] items-center justify-center rounded-2xl bg-[#141210] p-3">
+              <img
+                v-if="cardDataUrl"
+                :src="cardDataUrl"
+                alt="周末约伴液态毛玻璃分享图"
+                class="max-h-[46vh] w-auto rounded-2xl shadow-2xl"
+              />
+              <div
+                v-if="cardRendering"
+                class="absolute inset-0 flex items-center justify-center rounded-2xl bg-black/45 text-[12px] text-white backdrop-blur-[2px]"
+              >
+                正在绘制高清分享图...
+              </div>
+            </div>
+            <p v-if="shareMsg" class="text-center text-[11px] font-medium text-accent-green">{{ shareMsg }}</p>
+          </div>
+
+          <!-- 行程详情模式 -->
+          <template v-else>
           <!-- 跨天提醒 -->
           <div
             v-if="plan.cross_day"
@@ -140,39 +187,82 @@
             </div>
             <pre class="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-xl border border-hairline bg-surface-soft p-3 font-sans text-[12px] leading-relaxed text-ink">{{ plan.share_text }}</pre>
           </div>
+          </template>
         </template>
       </div>
 
       <!-- 底部操作 -->
       <div class="flex flex-wrap items-center justify-between gap-2 border-t border-hairline bg-white px-5 py-3.5">
-        <div class="flex items-center gap-2">
+        <template v-if="shareMode && plan && plan.items.length > 0">
           <button
-            v-if="canShuffle && plan"
-            @click="$emit('shuffle')"
-            :disabled="loading"
-            class="tactile-button inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:opacity-50"
-          >
-            <RefreshCw :size="12" />
-            <span>换一组</span>
-          </button>
-          <a
-            v-if="icsUrl"
-            :href="icsUrl"
-            download="weekend-combo.ics"
+            type="button"
+            @click="shareMode = false"
             class="tactile-button inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink transition-colors hover:border-ink/30"
           >
-            <CalendarPlus :size="12" />
-            <span>导出行程 .ics</span>
-          </a>
-        </div>
-        <button
-          v-if="plan && plan.share_text && plan.items.length > 0"
-          @click="copyShare"
-          class="btn-primary tactile-button inline-flex items-center gap-1.5 px-4 py-2 text-[12px]"
-        >
-          <Copy :size="13" />
-          <span>{{ copied ? '已复制' : '复制约伴文案' }}</span>
-        </button>
+            <ArrowLeft :size="12" />
+            <span>返回</span>
+          </button>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              @click="copyShareImage"
+              :disabled="cardRendering || !cardBlob"
+              class="tactile-button inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:opacity-50"
+            >
+              <Copy :size="12" />
+              <span>复制图片</span>
+            </button>
+            <button
+              type="button"
+              @click="downloadShareImage"
+              :disabled="cardRendering || !cardDataUrl"
+              class="btn-primary tactile-button inline-flex items-center gap-1.5 px-4 py-2 text-[12px] disabled:opacity-50"
+            >
+              <Download :size="13" />
+              <span>下载高清 PNG</span>
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <div class="flex items-center gap-2">
+            <button
+              v-if="canShuffle && plan"
+              @click="$emit('shuffle')"
+              :disabled="loading"
+              class="tactile-button inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:opacity-50"
+            >
+              <RefreshCw :size="12" />
+              <span>换一组</span>
+            </button>
+            <a
+              v-if="icsUrl"
+              :href="icsUrl"
+              download="weekend-combo.ics"
+              class="tactile-button inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink transition-colors hover:border-ink/30"
+            >
+              <CalendarPlus :size="12" />
+              <span>导出 .ics</span>
+            </a>
+          </div>
+          <div v-if="plan && plan.items.length > 0" class="flex items-center gap-2">
+            <button
+              v-if="plan.share_text"
+              @click="copyShare"
+              class="tactile-button inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink transition-colors hover:border-ink/30"
+            >
+              <Copy :size="12" />
+              <span>{{ copied ? '已复制' : '复制文案' }}</span>
+            </button>
+            <button
+              type="button"
+              @click="openShareCard"
+              class="btn-primary tactile-button inline-flex items-center gap-1.5 px-4 py-2 text-[12px]"
+            >
+              <ImageIcon :size="13" />
+              <span>生成分享图</span>
+            </button>
+          </div>
+        </template>
       </div>
     </div>
   </div>
@@ -180,8 +270,9 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onUnmounted } from 'vue'
-import { CalendarPlus, Copy, MapPin, RefreshCw, Sparkles, X } from 'lucide-vue-next'
+import { ArrowLeft, CalendarPlus, Copy, Download, Image as ImageIcon, MapPin, RefreshCw, Sparkles, X } from 'lucide-vue-next'
 import { api, copyTextSafe, type ComboPlanResponse } from '../api/client'
+import { defaultInviteSlogan, renderLiquidGlassShareCard } from '../utils/shareCard'
 
 const props = defineProps<{
   open: boolean
@@ -207,6 +298,16 @@ const dayOptions = [
 
 const copied = ref(false)
 const copyMsg = ref('')
+
+const shareMode = ref(false)
+const slogan = ref('')
+const hidePrice = ref(false)
+const cardDataUrl = ref('')
+const cardBlob = ref<Blob | null>(null)
+const cardRendering = ref(false)
+const shareMsg = ref('')
+let renderSeq = 0
+let sloganTimer: number | undefined
 
 const icsUrl = computed(() => {
   if (!props.plan) return ''
@@ -234,6 +335,61 @@ async function copyShare() {
   }, 2200)
 }
 
+async function renderCard() {
+  if (!props.plan || !props.plan.items.length) return
+  const seq = ++renderSeq
+  cardRendering.value = true
+  try {
+    const out = await renderLiquidGlassShareCard(props.plan, {
+      slogan: slogan.value,
+      hidePrice: hidePrice.value,
+    })
+    if (seq !== renderSeq) return
+    cardDataUrl.value = out.dataUrl
+    cardBlob.value = out.blob
+  } finally {
+    if (seq === renderSeq) {
+      cardRendering.value = false
+    }
+  }
+}
+
+function openShareCard() {
+  if (!props.plan) return
+  if (!slogan.value.trim()) {
+    slogan.value = defaultInviteSlogan(props.plan)
+  }
+  shareMode.value = true
+  shareMsg.value = ''
+  renderCard()
+}
+
+function downloadShareImage() {
+  if (!cardDataUrl.value || !props.plan) return
+  const a = document.createElement('a')
+  a.download = `weekend-radar-${props.plan.city || 'plan'}.png`
+  a.href = cardDataUrl.value
+  a.click()
+  shareMsg.value = '已保存高清 PNG'
+  window.setTimeout(() => { shareMsg.value = '' }, 2200)
+}
+
+async function copyShareImage() {
+  if (!cardBlob.value) return
+  try {
+    const Ctor = (window as any).ClipboardItem
+    if (navigator.clipboard?.write && Ctor) {
+      await navigator.clipboard.write([new Ctor({ 'image/png': cardBlob.value })])
+      shareMsg.value = '图片已复制到剪贴板，可直接粘贴发群'
+    } else {
+      shareMsg.value = '当前浏览器不支持直接复制图片，请点击「下载高清 PNG」'
+    }
+  } catch {
+    shareMsg.value = '复制失败（需 HTTPS 或本机环境），请点击「下载高清 PNG」'
+  }
+  window.setTimeout(() => { shareMsg.value = '' }, 2600)
+}
+
 function onKeyDown(e: KeyboardEvent) {
   if (e.key === 'Escape' && props.open) {
     emit('close')
@@ -243,13 +399,38 @@ function onKeyDown(e: KeyboardEvent) {
 watch(() => props.open, (isOpen) => {
   document.body.style.overflow = isOpen ? 'hidden' : ''
   if (isOpen) {
+    shareMode.value = false
+    shareMsg.value = ''
     window.addEventListener('keydown', onKeyDown)
   } else {
     window.removeEventListener('keydown', onKeyDown)
   }
 })
 
+watch(() => props.plan, (p) => {
+  if (!p) return
+  slogan.value = defaultInviteSlogan(p)
+  if (shareMode.value) {
+    renderCard()
+  }
+})
+
+watch(hidePrice, () => {
+  if (shareMode.value) {
+    renderCard()
+  }
+})
+
+watch(slogan, () => {
+  if (!shareMode.value) return
+  if (sloganTimer) window.clearTimeout(sloganTimer)
+  sloganTimer = window.setTimeout(() => {
+    renderCard()
+  }, 180)
+})
+
 onUnmounted(() => {
+  if (sloganTimer) window.clearTimeout(sloganTimer)
   document.body.style.overflow = ''
   window.removeEventListener('keydown', onKeyDown)
 })
