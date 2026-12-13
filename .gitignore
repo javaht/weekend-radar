@@ -14,4 +14,5 @@ web/node_modules/
 # 前端构建产物：由 `cd web && npm run build` 生成，不入库
 web/dist/
 data/*cookie*.txt
-scripts/__pycache__/
+__pycache__/
+*.py[cod]

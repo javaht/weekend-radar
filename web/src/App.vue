@@ -38,6 +38,8 @@
       @unlocked="onAuthUnlocked"
     />
 
+    <AgentChatWidget :city="currentCity" :active-tab="activeTab" />
+
     <!-- 底部版权与架构声明 -->
     <footer class="border-t border-hairline py-6 text-center text-[11px] text-muted">
       <div class="mx-auto flex max-w-[880px] flex-col items-center justify-between gap-2 px-4 sm:flex-row sm:px-6">
@@ -62,6 +64,7 @@
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import HeaderNav from './components/HeaderNav.vue'
 import AuthUnlockModal from './components/AuthUnlockModal.vue'
+import AgentChatWidget from './components/AgentChatWidget.vue'
 import ToastBar from './components/ToastBar.vue'
 import IntelView from './views/IntelView.vue'
 import InsightsView from './views/InsightsView.vue'

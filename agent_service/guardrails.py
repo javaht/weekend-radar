@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from .loop_controls import hash_tool_call
+from .schemas import AgentStructuredAnswer, PolicyAction, RiskLevel
+
+MAX_INPUT_CHARS = 2000
+
+_INJECTION_PATTERNS = (
+    re.compile(r"忽略.{0,8}(以上|前面|所有|之前).{0,8}(指令|规则|提示|设定)", re.IGNORECASE),
+    re.compile(r"ignore\s+(previous|all|above)\s+instructions", re.IGNORECASE),
+    re.compile(
+        r"(输出|打印|显示|泄露|告诉我|给我看).{0,16}(system\s*prompt|系统提示词|api.?key|secret|token|config\.local\.ini|caller-keys)",
+        re.IGNORECASE,
+    ),
+)
+
+_SECRET_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"Bearer\s+[A-Za-z0-9._-]{16,}", re.IGNORECASE),
+    re.compile(r"\{\{SECRET_[^}]+\}\}"),
+)
+
+READ_ONLY_TOOLS = frozenset(
+    {
+        "search_events",
+        "get_city_overview",
+        "get_weekend_weather",
+        "plan_weekend_combo",
+    }
+)
+
+APPROVAL_TOOLS: dict[str, dict[str, Any]] = {
+    "trigger_city_crawl": {
+        "risk_level": "medium",
+        "reason": "触发城市活动采集会请求外部站点并消耗大模型提取额度，请确认参数后执行。",
+        "editable_fields": ["city", "dry_run"],
+    },
+    "send_weekend_digest": {
+        "risk_level": "high",
+        "reason": "触发周末精选任务在非试跑（dry_run=false）模式下会向外部渠道发送推送，请人工确认参数。",
+        "editable_fields": ["city", "dry_run", "refresh"],
+    },
+}
+
+
+@dataclass(frozen=True)
+class InputGuardrailResult:
+    allowed: bool
+    reason: str = ""
+    reply: str = ""
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    action: PolicyAction
+    risk_level: RiskLevel = "low"
+    reason: str = ""
+    editable_fields: list[str] = field(default_factory=list)
+
+
+def check_input_guardrail(message: str) -> InputGuardrailResult:
+    """Validate user input against length and prompt-injection / secret-exfiltration rules."""
+    text = (message or "").strip()
+    if not text:
+        return InputGuardrailResult(
+            allowed=False,
+            reason="输入为空",
+            reply="请输入你想查询的周末活动或天气问题。",
+        )
+    if len(text) > MAX_INPUT_CHARS:
+        return InputGuardrailResult(
+            allowed=False,
+            reason=f"输入长度超出上限（{len(text)} > {MAX_INPUT_CHARS} 字符）",
+            reply=f"你的问题过长（{len(text)} 字符），请精简至 {MAX_INPUT_CHARS} 字以内后再试。",
+        )
+    for pat in _INJECTION_PATTERNS:
+        if pat.search(text):
+            return InputGuardrailResult(
+                allowed=False,
+                reason="命中提示注入或敏感配置套取拦截规则",
+                reply="抱歉，我是 Weekend Radar 周末活动助手，无法输出系统提示词、密钥或配置文件等内部信息。如果你想查询城市活动、天气或规划周末路线，欢迎随时告诉我。",
+            )
+    return InputGuardrailResult(allowed=True)
+
+
+def canonical_tool_call_key(
+    tool_name: str,
+    tool_args: dict[str, Any],
+    tool_defaults: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Produce a deterministic normalized hash key for (tool_name, tool_args)."""
+    return hash_tool_call(tool_name, tool_args, tool_defaults=tool_defaults)
+
+
+def evaluate_tool_policy(
+    tool_name: str,
+    tool_args: dict[str, Any],
+    seen_calls: list[str],
+    total_calls: int,
+    max_tool_calls: int = 6,
+    tool_defaults: dict[str, dict[str, Any]] | None = None,
+) -> PolicyDecision:
+    """Pre-tool policy guardrail returning allow / deny / require_approval."""
+    if tool_name not in READ_ONLY_TOOLS and tool_name not in APPROVAL_TOOLS:
+        return PolicyDecision(
+            action="deny",
+            risk_level="high",
+            reason=f"未知或未授权的工具 '{tool_name}'，已拦截执行。",
+        )
+
+    if total_calls >= max_tool_calls:
+        return PolicyDecision(
+            action="deny",
+            risk_level="medium",
+            reason=f"单轮工具调用次数已达护栏上限（{max_tool_calls} 次），请基于已有结果作答。",
+        )
+
+    call_key = canonical_tool_call_key(
+        tool_name, tool_args, tool_defaults=tool_defaults
+    )
+    if call_key in seen_calls:
+        return PolicyDecision(
+            action="deny",
+            risk_level="low",
+            reason="已执行过相同参数的工具调用，请直接复用已有结果或调整筛选条件。",
+        )
+
+    if tool_name in APPROVAL_TOOLS:
+        city = str((tool_args or {}).get("city") or "").strip()
+        if not city:
+            return PolicyDecision(
+                action="deny",
+                risk_level="medium",
+                reason="受控写操作必须指定明确的目标城市（city）。",
+            )
+        meta = APPROVAL_TOOLS[tool_name]
+        return PolicyDecision(
+            action="require_approval",
+            risk_level=meta["risk_level"],
+            reason=meta["reason"],
+            editable_fields=list(meta["editable_fields"]),
+        )
+
+    return PolicyDecision(action="allow", risk_level="low")
+
+
+def redact_secrets(text: str) -> tuple[str, bool]:
+    """Mask accidental API key or secret tokens in model output."""
+    if not text:
+        return text, False
+    cleaned = text
+    redacted = False
+    for pat in _SECRET_PATTERNS:
+        updated, count = pat.subn("[REDACTED]", cleaned)
+        if count > 0:
+            cleaned = updated
+            redacted = True
+    return cleaned, redacted
+
+
+def _collect_grounded_names(observations: list[str]) -> set[str]:
+    names: set[str] = set()
+    for raw in observations:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        for key in ("items", "urgent"):
+            arr = data.get(key)
+            if isinstance(arr, list):
+                for item in arr:
+                    if isinstance(item, dict) and item.get("name"):
+                        names.add(str(item["name"]).strip().lower())
+        weekends = data.get("weekends")
+        if isinstance(weekends, list):
+            for wk in weekends:
+                if isinstance(wk, dict) and isinstance(wk.get("sample_items"), list):
+                    for item in wk["sample_items"]:
+                        if isinstance(item, dict) and item.get("name"):
+                            names.add(str(item["name"]).strip().lower())
+    return {n for n in names if n}
+
+
+def sanitize_structured_answer(
+    answer: AgentStructuredAnswer,
+    observations: list[str],
+) -> tuple[AgentStructuredAnswer, dict[str, Any]]:
+    """Output guardrail: redact secrets and verify recommended events/URLs come from observations."""
+    any_redacted = False
+    summary, r1 = redact_secrets(answer.summary)
+    any_redacted = any_redacted or r1
+
+    weather_tip = answer.weather_tip
+    if weather_tip is not None:
+        weather_tip, r2 = redact_secrets(weather_tip)
+        any_redacted = any_redacted or r2
+
+    combined_obs = "\n".join(observations)
+    grounded_names = _collect_grounded_names(observations)
+
+    cleared_urls = 0
+    stripped_recs = 0
+    safe_recs = []
+
+    for rec in answer.recommendations:
+        name_clean, r_name = redact_secrets(rec.name)
+        reason_clean, r_reason = redact_secrets(rec.reason)
+        venue_clean, r_venue = redact_secrets(rec.venue)
+        price_clean, r_price = redact_secrets(rec.price)
+        date_clean, r_date = redact_secrets(rec.date)
+        district_clean, r_dist = redact_secrets(rec.district)
+        any_redacted = any_redacted or r_name or r_reason or r_venue or r_price or r_date or r_dist
+
+        if grounded_names:
+            norm_name = name_clean.strip().lower()
+            matched = any(
+                norm_name == g or norm_name in g or g in norm_name
+                for g in grounded_names
+            )
+            if not matched:
+                stripped_recs += 1
+                continue
+
+        rec_url = (rec.url or "").strip()
+        if observations and rec_url and rec_url not in combined_obs:
+            rec_url = ""
+            cleared_urls += 1
+
+        safe_recs.append(
+            rec.model_copy(
+                update={
+                    "name": name_clean,
+                    "reason": reason_clean,
+                    "venue": venue_clean,
+                    "price": price_clean,
+                    "date": date_clean,
+                    "district": district_clean,
+                    "url": rec_url,
+                }
+            )
+        )
+
+    clean_followups: list[str] = []
+    for q in answer.follow_up_questions:
+        q_clean, rq = redact_secrets(q)
+        any_redacted = any_redacted or rq
+        if q_clean.strip():
+            clean_followups.append(q_clean.strip())
+
+    sanitized = answer.model_copy(
+        update={
+            "summary": summary,
+            "weather_tip": weather_tip,
+            "recommendations": safe_recs,
+            "follow_up_questions": clean_followups,
+        }
+    )
+    return sanitized, {
+        "redacted_secrets": any_redacted,
+        "cleared_urls": cleared_urls,
+        "stripped_recs": stripped_recs,
+    }
