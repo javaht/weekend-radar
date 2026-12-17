@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -129,6 +130,7 @@ class EventIndexStore:
             embedding_provider or LocalHashEmbeddingProvider()
         )
         self._mem_conn: Optional[sqlite3.Connection] = None
+        self._mem_lock = threading.RLock()
         if self._db_path == ":memory:":
             self._mem_conn = self._open_raw_connection()
         self._init_schema()
@@ -233,18 +235,19 @@ class EventIndexStore:
             self._close_if_needed(conn)
 
     def count_docs(self, city: str = "") -> int:
-        conn = self._connect()
-        try:
-            clean_city = (city or "").strip()
-            if clean_city:
-                row = conn.execute(
-                    "SELECT COUNT(*) FROM event_docs WHERE city = ?", (clean_city,)
-                ).fetchone()
-            else:
-                row = conn.execute("SELECT COUNT(*) FROM event_docs").fetchone()
-            return int(row[0]) if row else 0
-        finally:
-            self._close_if_needed(conn)
+        with self._mem_lock:
+            conn = self._connect()
+            try:
+                clean_city = (city or "").strip()
+                if clean_city:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM event_docs WHERE city = ?", (clean_city,)
+                    ).fetchone()
+                else:
+                    row = conn.execute("SELECT COUNT(*) FROM event_docs").fetchone()
+                return int(row[0]) if row and row[0] is not None else 0
+            finally:
+                self._close_if_needed(conn)
 
     async def sync_events(
         self,

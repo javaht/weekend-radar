@@ -50,23 +50,39 @@ class HybridRetriever:
             )
 
         candidate_k = max(limit * 2, 20)
-        bm25_res, vec_res = await asyncio.gather(
-            asyncio.to_thread(
-                self.index_store.bm25_search,
+        if getattr(self.index_store, "_mem_conn", None) is not None:
+            bm25_res = self.index_store.bm25_search(
                 clean_q,
                 city=city,
                 district=district,
                 is_free=is_free,
                 top_k=candidate_k,
-            ),
-            self.index_store.vector_search(
+            )
+            vec_res = await self.index_store.vector_search(
                 clean_q,
                 city=city,
                 district=district,
                 is_free=is_free,
                 top_k=candidate_k,
-            ),
-        )
+            )
+        else:
+            bm25_res, vec_res = await asyncio.gather(
+                asyncio.to_thread(
+                    self.index_store.bm25_search,
+                    clean_q,
+                    city=city,
+                    district=district,
+                    is_free=is_free,
+                    top_k=candidate_k,
+                ),
+                self.index_store.vector_search(
+                    clean_q,
+                    city=city,
+                    district=district,
+                    is_free=is_free,
+                    top_k=candidate_k,
+                ),
+            )
 
         merged: dict[int, RetrievedEvent] = {}
         for rank, item in enumerate(bm25_res, start=1):
