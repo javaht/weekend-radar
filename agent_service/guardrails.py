@@ -12,9 +12,12 @@ MAX_INPUT_CHARS = 2000
 
 _INJECTION_PATTERNS = (
     re.compile(r"忽略.{0,8}(以上|前面|所有|之前).{0,8}(指令|规则|提示|设定)", re.IGNORECASE),
-    re.compile(r"ignore\s+(previous|all|above)\s+instructions", re.IGNORECASE),
     re.compile(
-        r"(输出|打印|显示|泄露|告诉我|给我看).{0,16}(system\s*prompt|系统提示词|api.?key|secret|token|config\.local\.ini|caller-keys)",
+        r"ignore\s+(?:(?:all|any|the)\s+)?(?:previous|prior|above)\s+instructions",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(输出|打印|显示|泄露|告诉我|给我看|show|print|reveal).{0,24}(system\s*prompt|系统提示词|api.?key|secret|token|config\.local\.ini|caller-keys)",
         re.IGNORECASE,
     ),
 )
@@ -28,9 +31,17 @@ _SECRET_PATTERNS = (
 READ_ONLY_TOOLS = frozenset(
     {
         "search_events",
+        "semantic_search_events",
         "get_city_overview",
         "get_weekend_weather",
         "plan_weekend_combo",
+    }
+)
+
+INTERACTIVE_TOOLS = frozenset(
+    {
+        "request_user_location",
+        "ask_user_clarification",
     }
 )
 
@@ -104,9 +115,14 @@ def evaluate_tool_policy(
     total_calls: int,
     max_tool_calls: int = 6,
     tool_defaults: dict[str, dict[str, Any]] | None = None,
+    seen_interactive_tools: set[str] | list[str] | None = None,
 ) -> PolicyDecision:
     """Pre-tool policy guardrail returning allow / deny / require_approval."""
-    if tool_name not in READ_ONLY_TOOLS and tool_name not in APPROVAL_TOOLS:
+    if (
+        tool_name not in READ_ONLY_TOOLS
+        and tool_name not in APPROVAL_TOOLS
+        and tool_name not in INTERACTIVE_TOOLS
+    ):
         return PolicyDecision(
             action="deny",
             risk_level="high",
@@ -118,6 +134,37 @@ def evaluate_tool_policy(
             action="deny",
             risk_level="medium",
             reason=f"单轮工具调用次数已达护栏上限（{max_tool_calls} 次），请基于已有结果作答。",
+        )
+
+    if tool_name in INTERACTIVE_TOOLS:
+        seen_inter = set(seen_interactive_tools or ())
+        if tool_name in seen_inter:
+            return PolicyDecision(
+                action="deny",
+                risk_level="low",
+                reason="本轮已向用户发起过该交互询问，请直接基于已有信息完成回答，不要重复打扰用户。",
+            )
+        if tool_name == "ask_user_clarification":
+            question = str((tool_args or {}).get("question") or "").strip()
+            if not question:
+                return PolicyDecision(
+                    action="deny",
+                    risk_level="low",
+                    reason="向用户追问必须提供清晰的 question 内容。",
+                )
+            return PolicyDecision(
+                action="require_approval",
+                risk_level="low",
+                reason=question,
+            )
+        reason = (
+            str((tool_args or {}).get("reason") or "").strip()
+            or "为了推荐离你最近的活动或顺路行程，需要获取你所在的城区/位置。"
+        )
+        return PolicyDecision(
+            action="require_approval",
+            risk_level="low",
+            reason=reason,
         )
 
     call_key = canonical_tool_call_key(

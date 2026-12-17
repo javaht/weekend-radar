@@ -10,6 +10,7 @@ from .loop_controls import hash_tool_call
 
 DEFAULT_TOOL_TTLS: dict[str, float] = {
     "search_events": 30.0,
+    "semantic_search_events": 30.0,
     "get_city_overview": 30.0,
     "plan_weekend_combo": 30.0,
     "get_weekend_weather": 180.0,

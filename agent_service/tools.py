@@ -7,6 +7,8 @@ import httpx
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 
+from .tool_errors import ToolExecutionError, request_with_retry
+
 
 class SearchEventsInput(BaseModel):
     city: str = Field(default="北京", description="城市名称，例如：北京、上海、深圳")
@@ -16,6 +18,17 @@ class SearchEventsInput(BaseModel):
     category: Optional[str] = Field(default=None, description="活动大类，如 exhibition / salon / expo")
     price_tier: Optional[str] = Field(default=None, description="价格档位过滤")
     limit: int = Field(default=8, ge=1, le=15, description="返回数量上限，建议 5-10")
+
+
+class SemanticSearchEventsInput(BaseModel):
+    query: str = Field(
+        ...,
+        description="自然语言语义检索需求，例如：雨天安静文艺看展、适合拍照打卡的小众市集、AI开发者线下交流",
+    )
+    city: str = Field(default="北京", description="城市名称，例如：北京、上海、深圳")
+    district: Optional[str] = Field(default=None, description="可选城区过滤，例如：朝阳区、海淀区")
+    is_free: Optional[bool] = Field(default=None, description="是否只看免费活动")
+    limit: int = Field(default=6, ge=1, le=12, description="返回数量上限，建议 4-8")
 
 
 class CityOverviewInput(BaseModel):
@@ -55,6 +68,44 @@ class SendWeekendDigestInput(BaseModel):
     )
 
 
+class RequestUserLocationInput(BaseModel):
+    reason: str = Field(
+        default="为了推荐离你更近的周末活动与同区顺路行程，需要确认你当前所在城区或位置。",
+        description="向用户解释为何需要位置的一句话说明",
+    )
+    city: Optional[str] = Field(default=None, description="当前目标城市名称")
+
+
+class ClarificationOptionInput(BaseModel):
+    label: str = Field(..., description="选项展示标题，简短清晰，如：室内看展 / 美术馆")
+    description: Optional[str] = Field(default=None, description="一句话补充说明，可选")
+    value: Optional[str] = Field(default=None, description="可选值，缺省等同 label")
+
+
+class AskUserClarificationInput(BaseModel):
+    question: str = Field(..., description="向用户提出的主问题，简明口语化")
+    reason: Optional[str] = Field(
+        default=None,
+        description="为什么需要补充该信息的一句话说明，可选",
+    )
+    options: list[ClarificationOptionInput] = Field(
+        default_factory=list,
+        description="提供 2-5 个快捷选项，方便用户直接点选",
+    )
+    allow_multiple: bool = Field(
+        default=False,
+        description="是否允许用户多选",
+    )
+    allow_custom_input: bool = Field(
+        default=True,
+        description="是否同时允许用户自由输入自定义偏好",
+    )
+    input_placeholder: str = Field(
+        default="或直接输入你的具体想法...",
+        description="自定义输入框的提示语",
+    )
+
+
 def _compact_event(item: dict[str, Any]) -> dict[str, Any]:
     start_d = str(item.get("start_date") or "")
     end_d = str(item.get("end_date") or "")
@@ -87,13 +138,28 @@ def summarize_tool_observation(tool_name: str, raw_output: str) -> str:
         snippet = raw_output.strip().replace("\n", " ")
         return snippet[:100] + ("..." if len(snippet) > 100 else "")
 
-    if isinstance(data, dict) and data.get("error"):
-        return f"调用返回异常：{data['error']}"
+    if isinstance(data, dict) and (data.get("error") or data.get("ok") is False):
+        code = str(data.get("error_code") or "").strip()
+        msg = str(data.get("error") or "执行异常").strip()
+        if code:
+            return f"调用失败 [{code}]：{msg}"
+        return f"调用返回异常：{msg}"
 
     if tool_name == "search_events":
         total = data.get("total", 0)
         returned = data.get("returned", 0)
         return f"匹配到 {total} 条活动，返回前 {returned} 条"
+
+    if tool_name == "semantic_search_events":
+        returned = data.get("returned", 0)
+        rag_trace = data.get("rag_trace") or {}
+        tags: list[str] = []
+        if rag_trace.get("personalized"):
+            tags.append("个性化")
+        if rag_trace.get("used_fallback"):
+            tags.append("放宽自修正")
+        suffix = f"（{' · '.join(tags)}）" if tags else ""
+        return f"语义混合检索返回 {returned} 条高相关活动{suffix}"
 
     if tool_name == "get_city_overview":
         city = data.get("city", "")
@@ -127,6 +193,18 @@ def summarize_tool_observation(tool_name: str, raw_output: str) -> str:
         msg = data.get("message") or "周末精选任务已触发"
         return f"{msg}（{city} · {dry}）"
 
+    if tool_name == "request_user_location":
+        if data.get("granted"):
+            lbl = data.get("label") or data.get("district") or data.get("area") or "已授权"
+            return f"已获取位置：{lbl}"
+        return "用户暂不提供位置，按全城推荐"
+
+    if tool_name == "ask_user_clarification":
+        if data.get("answered"):
+            summary = str(data.get("summary") or "").strip()
+            return f"用户已补充：{summary}" if summary else "用户已补充需求"
+        return "用户跳过补充，按综合推荐"
+
     return "工具执行完成"
 
 
@@ -134,6 +212,8 @@ def build_radar_tools(
     radar_api_base: str = "http://127.0.0.1:8000",
     client: httpx.AsyncClient | None = None,
     write_token: str | None = None,
+    rag_pipeline: Optional[Any] = None,
+    user_id: str = "default",
 ) -> list[BaseTool]:
     """Build LangChain @tool functions backed by the local Weekend Radar HTTP API."""
     base = radar_api_base.rstrip("/")
@@ -142,6 +222,7 @@ def build_radar_tools(
         method: str,
         path: str,
         *,
+        tool_name: str,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
         is_write: bool = False,
@@ -151,18 +232,28 @@ def build_radar_tools(
         if is_write and write_token:
             headers["X-Radar-token"] = write_token
 
-        if client is not None:
-            resp = await client.request(
-                method, url, params=params, json=json_body, headers=headers or None
-            )
-            resp.raise_for_status()
-            return resp.json()
-        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as local_client:
-            resp = await local_client.request(
-                method, url, params=params, json=json_body, headers=headers or None
-            )
-            resp.raise_for_status()
-            return resp.json()
+        async def _do() -> dict[str, Any]:
+            if client is not None:
+                resp = await client.request(
+                    method, url, params=params, json=json_body, headers=headers or None
+                )
+                resp.raise_for_status()
+                return resp.json()
+            async with httpx.AsyncClient(trust_env=False, timeout=15.0) as local_client:
+                resp = await local_client.request(
+                    method, url, params=params, json=json_body, headers=headers or None
+                )
+                resp.raise_for_status()
+                return resp.json()
+
+        # 只读工具对瞬时超时/5xx 自动退避重试 1 次；写工具严禁自动重试以防重复副作用
+        return await request_with_retry(
+            _do,
+            max_retries=1,
+            base_delay=0.25,
+            allow_retry=not is_write,
+            tool_name=tool_name,
+        )
 
     @tool(args_schema=SearchEventsInput)
     async def search_events(
@@ -192,13 +283,14 @@ def build_radar_tools(
             params["price_tier"] = price_tier
 
         try:
-            data = await _request("GET", "/api/events", params=params)
-        except Exception as exc:
-            return _dump_json({"error": f"查询活动失败: {exc}"})
+            data = await _request("GET", "/api/events", tool_name="search_events", params=params)
+        except ToolExecutionError as err:
+            return err.to_json()
 
         items = [_compact_event(x) for x in (data.get("items") or [])]
         return _dump_json(
             {
+                "ok": True,
                 "city": city,
                 "total": data.get("total", len(items)),
                 "returned": len(items),
@@ -210,9 +302,11 @@ def build_radar_tools(
     async def get_city_overview(city: str = "北京") -> str:
         """获取指定城市的活动概览，包括活跃总量、各周末场次分组、临近截止活动和城区分布。"""
         try:
-            data = await _request("GET", "/api/events/grouped", params={"city": city})
-        except Exception as exc:
-            return _dump_json({"error": f"获取城市概览失败: {exc}"})
+            data = await _request(
+                "GET", "/api/events/grouped", tool_name="get_city_overview", params={"city": city}
+            )
+        except ToolExecutionError as err:
+            return err.to_json()
 
         weekends = []
         for wk in (data.get("weekends") or [])[:3]:
@@ -230,6 +324,7 @@ def build_radar_tools(
         urgent = [_compact_event(x) for x in (data.get("urgent") or [])[:5]]
         return _dump_json(
             {
+                "ok": True,
                 "city": data.get("city", city),
                 "has_data": data.get("has_data", True),
                 "today": data.get("today", ""),
@@ -245,9 +340,11 @@ def build_radar_tools(
     async def get_weekend_weather(city: str = "北京") -> str:
         """获取指定城市未来几日与本周末的天气预报、温度区间、降雨概率和室内外出行建议。"""
         try:
-            data = await _request("GET", "/api/weather", params={"city": city})
-        except Exception as exc:
-            return _dump_json({"error": f"查询天气失败: {exc}"})
+            data = await _request(
+                "GET", "/api/weather", tool_name="get_weekend_weather", params={"city": city}
+            )
+        except ToolExecutionError as err:
+            return err.to_json()
 
         raw_days = data.get("days") or {}
         compact_days = {}
@@ -257,6 +354,7 @@ def build_radar_tools(
 
         return _dump_json(
             {
+                "ok": True,
                 "available": bool(data.get("available")),
                 "city": data.get("city", city),
                 "this_weekend": data.get("this_weekend"),
@@ -279,9 +377,11 @@ def build_radar_tools(
             body["genre"] = genre
 
         try:
-            data = await _request("POST", "/api/plan/combo", json_body=body)
-        except Exception as exc:
-            return _dump_json({"error": f"生成周末行程失败: {exc}"})
+            data = await _request(
+                "POST", "/api/plan/combo", tool_name="plan_weekend_combo", json_body=body
+            )
+        except ToolExecutionError as err:
+            return err.to_json()
 
         items = []
         for it in (data.get("items") or [])[:5]:
@@ -303,6 +403,7 @@ def build_radar_tools(
 
         return _dump_json(
             {
+                "ok": True,
                 "city": data.get("city", city),
                 "date_label": data.get("date_label", ""),
                 "district_note": data.get("district_note", ""),
@@ -315,18 +416,20 @@ def build_radar_tools(
 
     @tool(args_schema=TriggerCityCrawlInput)
     async def trigger_city_crawl(city: str = "北京", dry_run: bool = True) -> str:
-        """【受控写操作】在任务中控触发一次城市活动采集任务。仅当用户明确要求采集/刷新某城市数据或库中暂无该城市活动且用户希望采集时调用。"""
+        """【受控写操作】在任务中控触发一次城市活动采集任务。仅当用户明确要求采集/更新某城市数据或库中暂无该城市活动且用户希望采集时调用。"""
         body = {"city": city, "dry_run": dry_run, "force_push": False}
         try:
-            data = await _request("POST", "/api/radar/run", json_body=body, is_write=True)
+            data = await _request(
+                "POST",
+                "/api/radar/run",
+                tool_name="trigger_city_crawl",
+                json_body=body,
+                is_write=True,
+            )
+            data.setdefault("ok", True)
             return _dump_json(data)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 409:
-                return _dump_json({"error": "当前已有正在运行的后台任务，请稍候再试。"})
-            detail = exc.response.text[:200]
-            return _dump_json({"error": f"触发采集失败 (HTTP {exc.response.status_code}): {detail}"})
-        except Exception as exc:
-            return _dump_json({"error": f"触发采集失败: {exc}"})
+        except ToolExecutionError as err:
+            return err.to_json()
 
     @tool(args_schema=SendWeekendDigestInput)
     async def send_weekend_digest(
@@ -335,21 +438,124 @@ def build_radar_tools(
         """【受控写操作】在任务中控触发本周末精选速览任务（dry_run=false 时会向外部渠道发送推送）。仅当用户明确要求执行周末精选或发推送时调用。"""
         body = {"city": city, "dry_run": dry_run, "refresh": refresh}
         try:
-            data = await _request("POST", "/api/radar/digest", json_body=body, is_write=True)
+            data = await _request(
+                "POST",
+                "/api/radar/digest",
+                tool_name="send_weekend_digest",
+                json_body=body,
+                is_write=True,
+            )
+            data.setdefault("ok", True)
             return _dump_json(data)
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 409:
-                return _dump_json({"error": "当前已有正在运行的后台任务，请稍候再试。"})
-            detail = exc.response.text[:200]
-            return _dump_json({"error": f"触发周末精选失败 (HTTP {exc.response.status_code}): {detail}"})
-        except Exception as exc:
-            return _dump_json({"error": f"触发周末精选失败: {exc}"})
+        except ToolExecutionError as err:
+            return err.to_json()
+
+    @tool(args_schema=RequestUserLocationInput)
+    async def request_user_location(
+        reason: str = "为了推荐离你更近的周末活动与同区顺路行程，需要确认你当前所在城区或位置。",
+        city: Optional[str] = None,
+    ) -> str:
+        """【人机交互弹窗】向用户申请获取位置/所在城区。仅当用户询问“附近/周边/离我近”或“帮我规划顺路行程”且上下文尚未提供用户位置与城区时调用。"""
+        return _dump_json(
+            {
+                "ok": True,
+                "interactive": True,
+                "kind": "location_request",
+                "reason": reason,
+                "city": city or "",
+            }
+        )
+
+    @tool(args_schema=AskUserClarificationInput)
+    async def ask_user_clarification(
+        question: str,
+        reason: Optional[str] = None,
+        options: list[ClarificationOptionInput] | None = None,
+        allow_multiple: bool = False,
+        allow_custom_input: bool = True,
+        input_placeholder: str = "或直接输入你的具体想法...",
+    ) -> str:
+        """【人机交互弹窗】当用户需求过于宽泛或缺少关键偏好（品类、预算、室内外等）时，主动弹窗向用户提供选项并支持自由输入补充需求。"""
+        return _dump_json(
+            {
+                "ok": True,
+                "interactive": True,
+                "kind": "clarification",
+                "question": question,
+                "reason": reason or "",
+                "options": [
+                    opt.model_dump() if hasattr(opt, "model_dump") else dict(opt)
+                    for opt in (options or [])
+                ],
+                "allow_multiple": allow_multiple,
+                "allow_custom_input": allow_custom_input,
+                "input_placeholder": input_placeholder,
+            }
+        )
+
+    @tool(args_schema=SemanticSearchEventsInput)
+    async def semantic_search_events(
+        query: str,
+        city: str = "北京",
+        district: Optional[str] = None,
+        is_free: Optional[bool] = None,
+        limit: int = 6,
+    ) -> str:
+        """【Agentic RAG 语义混合检索】结合向量检索、BM25 混合召回、重排与用户画像个性化，理解口语化/模糊/氛围类活动诉求（如“雨天安静文艺去处”“适合拍照打卡”“符合我偏好的周末活动”）。"""
+        if rag_pipeline is not None and rag_pipeline.retriever.index_store.count_docs() > 0:
+            try:
+                res = await rag_pipeline.search(
+                    query=query,
+                    city=city,
+                    district=district,
+                    is_free=is_free,
+                    user_id=user_id,
+                    top_k=max(1, min(int(limit), 12)),
+                    use_personalization=True,
+                )
+                return _dump_json(res)
+            except Exception:
+                pass
+
+        # 索引未就绪时自动回退至结构化接口
+        params: dict[str, Any] = {
+            "city": city,
+            "status": "active",
+            "keyword": query,
+            "limit": max(1, min(int(limit), 12)),
+        }
+        if district:
+            params["district"] = district
+        if is_free is not None:
+            params["is_free"] = "true" if is_free else "false"
+        try:
+            data = await _request(
+                "GET", "/api/events", tool_name="semantic_search_events", params=params
+            )
+        except ToolExecutionError as err:
+            return err.to_json()
+
+        items = [_compact_event(x) for x in (data.get("items") or [])]
+        return _dump_json(
+            {
+                "ok": True,
+                "city": city,
+                "query": query,
+                "total": data.get("total", len(items)),
+                "returned": len(items),
+                "items": items,
+                "rag_trace": {"used_fallback": True, "personalized": False},
+            }
+        )
 
     return [
         search_events,
+        semantic_search_events,
         get_city_overview,
         get_weekend_weather,
         plan_weekend_combo,
         trigger_city_crawl,
         send_weekend_digest,
+        request_user_location,
+        ask_user_clarification,
     ]
