@@ -62,20 +62,20 @@
 
     <!-- 单行紧凑筛选栏 + 可折叠「更多筛选」抽屉 -->
     <div class="mt-3 space-y-2">
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="relative min-w-[160px] flex-1 sm:max-w-[240px]">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <div class="relative min-w-[116px] flex-1 sm:max-w-[152px]">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" :size="13" />
           <input
             v-model="searchKeyword"
             type="text"
             placeholder="搜索活动 / 场馆..."
-            class="field py-1.5 pl-8 pr-7 text-[12px]"
+            class="field py-1.5 pl-7 pr-6 text-[12px]"
           />
           <button
             v-if="searchKeyword"
             @click="searchKeyword = ''"
             aria-label="清空搜索"
-            class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted hover:text-ink"
+            class="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted hover:text-ink"
           >
             <X :size="12" />
           </button>
@@ -84,7 +84,7 @@
         <select
           v-model="selectedCategory"
           aria-label="品类"
-          class="field w-auto py-1.5 pr-7 text-[12px]"
+          class="field w-[94px] truncate px-2.5 py-1.5 pr-6 text-[12px]"
         >
           <option value="ALL">全部品类</option>
           <option v-for="cat in categories.slice(1)" :key="cat.id" :value="cat.id">
@@ -96,7 +96,7 @@
           v-if="districtOptions.length"
           v-model="districtSelectValue"
           aria-label="区域"
-          class="field w-auto py-1.5 pr-7 text-[12px]"
+          class="field w-[92px] truncate px-2.5 py-1.5 pr-6 text-[12px]"
         >
           <option value="">全城区域</option>
           <option v-for="d in districtOptions" :key="d.name" :value="d.name">
@@ -105,9 +105,21 @@
         </select>
 
         <select
+          v-if="vibeTagOptions.length > 0"
+          v-model="vibeTagSelectValue"
+          aria-label="场景"
+          class="field w-[98px] truncate px-2.5 py-1.5 pr-6 text-[12px]"
+        >
+          <option value="">全部场景</option>
+          <option v-for="vt in vibeTagOptions" :key="vt.tag" :value="vt.tag">
+            {{ vt.tag }} ({{ vt.count }})
+          </option>
+        </select>
+
+        <select
           v-model="sortMode"
           aria-label="排序方式"
-          class="field w-auto py-1.5 pr-7 text-[12px]"
+          class="field w-[98px] truncate px-2.5 py-1.5 pr-6 text-[12px]"
         >
           <option value="default">默认排序</option>
           <option value="indoor_first">优先看室内</option>
@@ -117,7 +129,7 @@
 
         <button
           @click="moreFiltersOpen = !moreFiltersOpen"
-          class="tactile-button inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-[12px] transition-colors"
+          class="tactile-button inline-flex flex-shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2.5 py-1.5 text-[12px] transition-colors"
           :class="moreFiltersOpen || activeMoreFilterCount > 0
             ? 'border-ink bg-ink font-medium text-white'
             : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
@@ -131,7 +143,7 @@
           @click="runAiEnrich"
           :disabled="enriching"
           title="使用 AI 批量清洗短标题、补充场景标签与一句看点"
-          class="tactile-button inline-flex items-center gap-1 rounded-full border border-accent-amber/40 bg-accent-amber/10 px-2.5 py-1.5 text-[12px] font-medium text-accent-amber transition-colors hover:bg-accent-amber/15 disabled:opacity-50"
+          class="tactile-button inline-flex flex-shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-accent-amber/40 bg-accent-amber/10 px-2 py-1.5 text-[12px] font-medium text-accent-amber transition-colors hover:bg-accent-amber/15 disabled:opacity-50"
         >
           <Sparkles :size="12" :class="{ 'animate-pulse': enriching }" />
           <span>{{ enriching ? 'AI 增强中…' : `AI 补全点评 (${data?.unenriched_count})` }}</span>
@@ -144,23 +156,6 @@
           class="tactile-button ml-auto inline-flex flex-shrink-0 items-center justify-center rounded-full border border-hairline bg-white p-1.5 text-muted transition-colors hover:border-ink/25 hover:text-ink disabled:opacity-50"
         >
           <RefreshCw :class="{ 'animate-spin': loading }" :size="14" />
-        </button>
-      </div>
-
-      <!-- AI 场景标签快捷筛选条 -->
-      <div v-if="vibeTagOptions.length > 0" class="flex items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        <span class="mr-0.5 flex-shrink-0 text-[11px] text-muted-soft">场景</span>
-        <button
-          v-for="vt in vibeTagOptions"
-          :key="vt.tag"
-          @click="selectedVibeTag = selectedVibeTag === vt.tag ? null : vt.tag"
-          class="tactile-button inline-flex flex-shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors"
-          :class="selectedVibeTag === vt.tag
-            ? 'border-ink bg-ink font-medium text-white'
-            : 'border-hairline bg-white text-muted hover:border-ink/25 hover:text-ink'"
-        >
-          <span>{{ vt.tag }}</span>
-          <span class="opacity-65">{{ vt.count }}</span>
         </button>
       </div>
 
@@ -727,6 +722,13 @@ const districtSelectValue = computed({
   get: () => selectedDistrict.value || '',
   set: (v: string) => {
     selectedDistrict.value = v || null
+  },
+})
+
+const vibeTagSelectValue = computed({
+  get: () => selectedVibeTag.value || '',
+  set: (v: string) => {
+    selectedVibeTag.value = v || null
   },
 })
 
