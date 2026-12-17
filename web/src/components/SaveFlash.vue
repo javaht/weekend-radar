@@ -3,7 +3,7 @@
   <Transition name="save-flash">
     <div
       v-if="state"
-      class="fixed bottom-6 right-6 z-50 inline-flex max-w-[85vw] items-center gap-1.5 rounded-full border px-3.5 py-2 text-[12px] font-medium shadow-sm"
+      class="fixed bottom-20 right-6 z-50 inline-flex max-w-[85vw] items-center gap-1.5 rounded-full border px-3.5 py-2 text-[12px] font-medium shadow-sm"
       :class="state === 'error'
         ? 'border-accent/25 bg-white text-accent'
         : 'border-accent-green/25 bg-white text-accent-green'"

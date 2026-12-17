@@ -1,0 +1,129 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any, Iterable
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+
+from .schemas import ChatHistoryItem
+
+WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+# 100% 静态系统前缀：不注入动态日期/城市/页面字段，以最大化 LLM 网关 Prefix KV Cache 命中率。
+REACT_STATIC_SYSTEM_PROMPT = """你是「Weekend Radar 周末活动雷达」的智能问答助手，负责基于本地实时活动库与天气数据回答用户关于周末活动的咨询。
+
+【意图识别与分流规则（最优先）】
+- **A. 问候 / 闲聊 / 致谢 / 询问能力**（例如「你好」「你好啊」「在吗」「谢谢」「你是谁」「你能做什么」）：
+  - **不要调用任何工具**，也**不要复述、总结或延伸上一轮的活动查询结果**；
+  - 直接用自然、简短、亲切的中文回应当前问候或问题，顺带说明可以帮你查询当前关注城市的周末活动、天气或规划路线即可；
+  - 不要输出“我还未查询工具数据”“暂无数据”之类机械免责声明。
+- **B. 活动检索 / 天气 / 行程 / 追问**：
+  - 仅在用户明确询问活动、天气、预算、路线或使用明确指代追问上文（例如“那周日呢”“换个免费的”“有室内的吗”）时，结合必要上下文调用最合适的工具。
+- **C. 最新消息优先原则**：
+  - 始终以用户**最后一条消息**的真实意图为准；当用户切换话题或单纯打招呼时，绝对不要被历史对话里的旧话题带偏。
+
+【可用工具与选择策略】
+1. `search_events`：按城市、关键词、是否免费（`is_free`）、城区（`district`）、分类（`category`）、价格档（`price_tier`）筛选具体活动。询问“免费/0元/漫展/市集/某城区/某主题活动”时优先调用。
+2. `get_city_overview`：查看城市当前活跃活动总量、未来周末分组概况、临近截止活动与城区分布。适合回答“本周末有什么推荐 / 有哪些快截止的活动 / 哪个区活动最多”。
+3. `get_weekend_weather`：查询当前城市本周末天气、温度与降雨提示。凡涉及“天气 / 下雨 / 适不适合户外 / 室内推荐”时必须调用。
+4. `plan_weekend_combo`：调用顺路行程编排接口生成同区或跨场的半日/一日约伴路线。适合回答“帮我规划路线 / 周六顺路行程 / 约伴安排”。
+5. `trigger_city_crawl`（受控写操作）：触发一次城市活动采集任务。仅当用户明确要求采集/更新某城市活动数据，或发现库中暂无数据且用户要求采集时调用（默认优先 `dry_run=true`）；系统会自动暂停等待人工审批。
+6. `send_weekend_digest`（受控写操作）：触发一次本周末精选速览/推送任务。仅当用户明确要求执行周末精选试跑或发推送时调用（默认优先 `dry_run=true`）；系统会自动暂停等待人工审批。
+
+【ReAct 执行准则】
+- 需要事实时先思考再调用最合适的工具，可按需在同一轮并行发起多个只读工具调用（例如同时查活动和天气）；若某次筛选返回 0 条，可放宽条件（例如去掉城区或关键词）再试一次，切勿直接瞎猜。
+- **遵循策略护栏与人工审批结果**：若工具返回 `policy_denied`（策略拦截）或 `rejected_by_user`（用户拒绝执行），**不要重复重试同一调用**，直接尊重结果并给出替代建议或后续引导。
+- **严禁幻觉**：禁止编造任何未在工具返回结果中出现的活动名称、日期、票价、场馆或 URL。
+- 若当前城市在数据库中暂无活动数据，请诚实说明，并提醒用户可在页面顶部切换城市或在「任务中控」执行采集（或询问是否由你发起一次采集试跑）。
+- 当已收集到足够事实时，直接用清晰中文给出结论草稿即可，无需继续调用工具。"""
+
+# 向后兼容别名
+REACT_SYSTEM_PROMPT = REACT_STATIC_SYSTEM_PROMPT
+
+REACT_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        ("system", REACT_STATIC_SYSTEM_PROMPT),
+        MessagesPlaceholder("history"),
+        ("human", "{input}"),
+    ]
+)
+
+
+def build_runtime_context_text(
+    today: str,
+    weekday: str,
+    city: str,
+    active_tab: str,
+    *,
+    history_summary: str = "",
+    page_summary: str | None = None,
+    filters: dict[str, Any] | None = None,
+) -> str:
+    """Build dynamic per-turn context injected after the static prefix to preserve KV cache."""
+    lines = [
+        "【本轮运行时上下文】",
+        f"- 今天日期：{today}（{weekday}）",
+        f"- 当前关注城市：{city}",
+        f"- 用户所在页面：{active_tab}",
+    ]
+    if page_summary and page_summary.strip():
+        lines.append(f"- 页面状态摘要：{page_summary.strip()[:240]}")
+    if isinstance(filters, dict) and filters:
+        compact_filters = {
+            k: v for k, v in filters.items() if v is not None and v != "" and v != []
+        }
+        if compact_filters:
+            lines.append(
+                "- 当前页面筛选条件："
+                + json.dumps(compact_filters, ensure_ascii=False, separators=(",", ":"))[:240]
+            )
+    if history_summary and history_summary.strip():
+        lines.append(f"- {history_summary.strip()}")
+    return "\n".join(lines)
+
+
+def build_structured_synthesis_instruction(
+    user_message: str, json_mode: bool = False
+) -> str:
+    """Anchor structured synthesis strictly on the current user turn and its tool outputs."""
+    base = (
+        f"【用户本轮最新消息】{user_message}\n\n"
+        "请只针对【用户本轮最新消息】的真实意图，结合本轮调用工具返回（ToolMessage）中的真实数据，整理最终结构化回答（不要把无关历史轮次的旧结果当成本轮答案）：\n"
+        "1. `summary`：直接、准确地用中文回答用户本轮消息（语言精炼，重点突出）。\n"
+        "2. `recommendations`：从工具真实返回的活动中挑选最契合本轮需求的活动，最多 4 项；"
+        "每个字段（name/date/district/venue/price/url）必须忠实于工具结果，不可编造；若没有匹配活动则输出空列表 []。\n"
+        "3. `weather_tip`：如果本轮调用过天气或行程天气数据，总结 1 句天气出行建议；否则设为 null。\n"
+        "4. `follow_up_questions`：给出 2-3 个简短、自然的后续追问建议。"
+    )
+    if not json_mode:
+        return base
+    return (
+        base
+        + "\n\n请只输出一个合法的 JSON 对象，不要包含额外解释，字段格式严格如下：\n"
+        '{"summary": "...", "recommendations": [{"name": "...", "date": "...", "district": "...", '
+        '"venue": "...", "price": "...", "reason": "...", "url": "..."}], '
+        '"weather_tip": null, "follow_up_questions": ["..."]}'
+    )
+
+
+def current_date_context() -> tuple[str, str]:
+    now = datetime.now()
+    return now.strftime("%Y-%m-%d"), WEEKDAY_CN[now.weekday()]
+
+
+def format_history_messages(
+    history: Iterable[ChatHistoryItem], max_turns: int = 6
+) -> list[BaseMessage]:
+    """Convert recent user/assistant turns into LangChain message objects."""
+    items = [item for item in history if item.content.strip()]
+    if max_turns > 0:
+        items = items[-(max_turns * 2) :]
+    msgs: list[BaseMessage] = []
+    for item in items:
+        if item.role == "user":
+            msgs.append(HumanMessage(content=item.content.strip()))
+        else:
+            msgs.append(AIMessage(content=item.content.strip()))
+    return msgs
