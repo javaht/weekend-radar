@@ -63,12 +63,12 @@
     <!-- 单行紧凑筛选栏 + 可折叠「更多筛选」抽屉 -->
     <div class="mt-3 space-y-2">
       <div class="flex flex-wrap items-center gap-1.5">
-        <div class="relative min-w-[116px] flex-1 sm:max-w-[152px]">
+        <div class="relative min-w-[100px] flex-1 sm:max-w-[132px]">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" :size="13" />
           <input
             v-model="searchKeyword"
             type="text"
-            placeholder="搜索活动 / 场馆..."
+            placeholder="搜索活动/场馆"
             class="field py-1.5 pl-7 pr-6 text-[12px]"
           />
           <button
@@ -81,51 +81,61 @@
           </button>
         </div>
 
-        <select
-          v-model="selectedCategory"
-          aria-label="品类"
-          class="field w-[94px] truncate px-2.5 py-1.5 pr-6 text-[12px]"
-        >
-          <option value="ALL">全部品类</option>
-          <option v-for="cat in categories.slice(1)" :key="cat.id" :value="cat.id">
-            {{ cat.label }}
-          </option>
-        </select>
+        <div class="relative flex-shrink-0">
+          <select
+            v-model="selectedCategory"
+            aria-label="品类"
+            class="field w-[96px] cursor-pointer appearance-none truncate py-1.5 pl-2.5 pr-6 text-[12px]"
+          >
+            <option value="ALL">全部品类</option>
+            <option v-for="cat in categories.slice(1)" :key="cat.id" :value="cat.id">
+              {{ cat.label }}
+            </option>
+          </select>
+          <ChevronDown :size="12" class="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-muted" />
+        </div>
 
-        <select
-          v-if="districtOptions.length"
-          v-model="districtSelectValue"
-          aria-label="区域"
-          class="field w-[92px] truncate px-2.5 py-1.5 pr-6 text-[12px]"
-        >
-          <option value="">全城区域</option>
-          <option v-for="d in districtOptions" :key="d.name" :value="d.name">
-            {{ d.name }} ({{ d.count }})
-          </option>
-        </select>
+        <div v-if="districtOptions.length" class="relative flex-shrink-0">
+          <select
+            v-model="districtSelectValue"
+            aria-label="区域"
+            class="field w-[96px] cursor-pointer appearance-none truncate py-1.5 pl-2.5 pr-6 text-[12px]"
+          >
+            <option value="">全城区域</option>
+            <option v-for="d in districtOptions" :key="d.name" :value="d.name">
+              {{ d.name }} ({{ d.count }})
+            </option>
+          </select>
+          <ChevronDown :size="12" class="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-muted" />
+        </div>
 
-        <select
-          v-if="vibeTagOptions.length > 0"
-          v-model="vibeTagSelectValue"
-          aria-label="场景"
-          class="field w-[98px] truncate px-2.5 py-1.5 pr-6 text-[12px]"
-        >
-          <option value="">全部场景</option>
-          <option v-for="vt in vibeTagOptions" :key="vt.tag" :value="vt.tag">
-            {{ vt.tag }} ({{ vt.count }})
-          </option>
-        </select>
+        <div v-if="vibeTagOptions.length > 0" class="relative flex-shrink-0">
+          <select
+            v-model="vibeTagSelectValue"
+            aria-label="场景"
+            class="field w-[104px] cursor-pointer appearance-none truncate py-1.5 pl-2.5 pr-6 text-[12px]"
+          >
+            <option value="">全部场景</option>
+            <option v-for="vt in vibeTagOptions" :key="vt.tag" :value="vt.tag">
+              {{ vt.tag }} ({{ vt.count }})
+            </option>
+          </select>
+          <ChevronDown :size="12" class="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-muted" />
+        </div>
 
-        <select
-          v-model="sortMode"
-          aria-label="排序方式"
-          class="field w-[98px] truncate px-2.5 py-1.5 pr-6 text-[12px]"
-        >
-          <option value="default">默认排序</option>
-          <option value="indoor_first">优先看室内</option>
-          <option value="price_asc">价格最低优先</option>
-          <option value="ending_soon">即将结束优先</option>
-        </select>
+        <div class="relative flex-shrink-0">
+          <select
+            v-model="sortMode"
+            aria-label="排序方式"
+            class="field w-[106px] cursor-pointer appearance-none truncate py-1.5 pl-2.5 pr-6 text-[12px]"
+          >
+            <option value="default">默认排序</option>
+            <option value="indoor_first">优先看室内</option>
+            <option value="price_asc">价格最低优先</option>
+            <option value="ending_soon">即将结束优先</option>
+          </select>
+          <ChevronDown :size="12" class="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-muted" />
+        </div>
 
         <button
           @click="moreFiltersOpen = !moreFiltersOpen"
@@ -673,7 +683,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onActivated, onBeforeUnmount, watch } from 'vue'
 import {
-  CalendarPlus, Check, Clock, EyeOff, MapPin,
+  CalendarPlus, Check, ChevronDown, Clock, EyeOff, MapPin,
   MoreHorizontal, Navigation, Plus, RefreshCw, Rss, Search, Share2,
   SlidersHorizontal, Sparkles, Star, X,
 } from 'lucide-vue-next'
