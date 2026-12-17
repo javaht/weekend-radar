@@ -45,12 +45,12 @@
     </div>
 
     <!-- 时间主切换（下划线 Tab，作为核心一级导航） -->
-    <div v-if="data?.has_data" class="mt-3 flex items-center gap-4 overflow-x-auto overflow-y-hidden border-b border-hairline [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+    <div v-if="data?.has_data" class="mt-3 flex items-center gap-4 overflow-x-auto overflow-y-hidden border-b border-hairline sm:gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       <button
         v-for="sub in subTabs"
         :key="sub.id"
         @click="activeSubTab = sub.id"
-        class="inline-flex flex-shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-0.5 py-2 text-[13px] transition-colors"
+        class="inline-flex flex-shrink-0 items-center justify-center gap-1.5 whitespace-nowrap border-b-2 px-0.5 py-2 text-[13px] transition-colors sm:flex-1 sm:px-2"
         :class="activeSubTab === sub.id
           ? 'border-ink font-semibold text-ink'
           : 'border-transparent text-muted hover:text-ink'"
