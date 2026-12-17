@@ -908,7 +908,7 @@ const expanded = ref(false)
 const draft = ref('')
 const isComposing = ref(false)
 const generating = ref(false)
-const messages = ref<AgentMessage[]>([])
+const messages = ref<AgentMessage[]>(loadPersistedMessages())
 const copiedId = ref('')
 const expandedTraceIds = ref<Record<string, boolean>>({})
 const pendingEditArgs = ref<Record<string, Record<string, any>>>({})
@@ -1118,11 +1118,73 @@ function stopGeneration() {
     }
     last.streamedText = ''
     last.status = 'stopped'
+    savePersistedMessages()
   }
   generating.value = false
 }
 
 const PENDING_RUN_STORAGE_KEY = 'weekend_radar_agent_pending_run'
+const MESSAGES_STORAGE_KEY = 'weekend_radar_agent_messages_v1'
+const MAX_PERSISTED_MESSAGES = 30
+
+function loadPersistedMessages(): AgentMessage[] {
+  try {
+    const raw = window.localStorage.getItem(MESSAGES_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const valid: AgentMessage[] = []
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue
+      if (item.role !== 'user' && item.role !== 'assistant') continue
+      const st = item.status
+      if (st !== 'done' && st !== 'stopped' && st !== 'error') continue
+      if (!item.content && !item.structured) continue
+      valid.push({
+        ...item,
+        id: String(item.id || nextId()),
+        createdAt: Number(item.createdAt || Date.now()),
+        streamedText: undefined,
+        stageLabel: undefined,
+      })
+    }
+    return valid.slice(-MAX_PERSISTED_MESSAGES)
+  } catch {
+    return []
+  }
+}
+
+function savePersistedMessages() {
+  try {
+    const list = messages.value
+    const last = list[list.length - 1]
+    // 若最后一轮正在流式生成或等待确认，仅持久化之前已完结的轮次
+    const limitIdx =
+      last && (last.status === 'streaming' || last.status === 'paused')
+        ? Math.max(0, list.length - 2)
+        : list.length
+    const settled = list
+      .slice(0, limitIdx)
+      .filter(
+        (m) =>
+          (m.status === 'done' || m.status === 'stopped' || m.status === 'error') &&
+          Boolean(m.content || m.structured)
+      )
+      .slice(-MAX_PERSISTED_MESSAGES)
+      .map((m) => ({
+        ...m,
+        streamedText: undefined,
+        stageLabel: undefined,
+      }))
+    window.localStorage.setItem(MESSAGES_STORAGE_KEY, JSON.stringify(settled))
+  } catch {}
+}
+
+function clearPersistedMessages() {
+  try {
+    window.localStorage.removeItem(MESSAGES_STORAGE_KEY)
+  } catch {}
+}
 
 function savePendingRun(runId: string, userInput: string) {
   try {
@@ -1140,7 +1202,6 @@ function clearPendingRun() {
 }
 
 async function restorePendingRunIfNeeded() {
-  if (messages.value.length > 0) return
   try {
     const raw = window.localStorage.getItem(PENDING_RUN_STORAGE_KEY)
     if (!raw) return
@@ -1148,6 +1209,9 @@ async function restorePendingRunIfNeeded() {
     const runId = String(parsed?.run_id || '').trim()
     if (!runId) {
       clearPendingRun()
+      return
+    }
+    if (messages.value.some((m) => m.status === 'paused' && m.interrupt?.run_id === runId)) {
       return
     }
     const state = await getAgentRunState(runId)
@@ -1165,16 +1229,18 @@ async function restorePendingRunIfNeeded() {
       trace: state.trace || [],
       interrupt: state.interrupt,
     }
-    messages.value = [
-      {
+    const last = messages.value[messages.value.length - 1]
+    const shouldAppendUser = !(last && last.role === 'user' && last.content === userPrompt)
+    if (shouldAppendUser) {
+      messages.value.push({
         id: nextId(),
         role: 'user',
         content: userPrompt,
         createdAt: Number(parsed?.saved_at || Date.now()),
         status: 'done',
-      },
-      restoredMsg,
-    ]
+      })
+    }
+    messages.value.push(restoredMsg)
     if (state.interrupt.kind === 'clarification') {
       reopenClarificationModal(restoredMsg)
     } else if (state.interrupt.kind === 'location_request') {
@@ -1190,6 +1256,7 @@ async function restorePendingRunIfNeeded() {
 function resetConversation() {
   stopGeneration()
   clearPendingRun()
+  clearPersistedMessages()
   messages.value = []
   expandedTraceIds.value = {}
   pendingEditArgs.value = {}
@@ -1343,6 +1410,7 @@ function buildStreamCallbacks(
         targetMsg.recalledMemories = meta.recalled_memories
       }
       targetMsg.status = 'done'
+      savePersistedMessages()
       agentHealth.value = agentHealth.value || {
         ok: true,
         engine: 'langgraph-react',
@@ -1354,6 +1422,7 @@ function buildStreamCallbacks(
     onDone: () => {
       if (targetMsg.status === 'streaming') {
         targetMsg.status = 'done'
+        savePersistedMessages()
       }
       generating.value = false
       if (activeAbortController === controller) {
@@ -1364,6 +1433,7 @@ function buildStreamCallbacks(
     onError: (err) => {
       targetMsg.status = 'error'
       targetMsg.content = err.message || '抱歉，当前回复生成失败，请稍后重试。'
+      savePersistedMessages()
       generating.value = false
       if (activeAbortController === controller) {
         activeAbortController = null
