@@ -21,7 +21,7 @@ from .graph import (
     run_graph_sync,
 )
 from .idempotency import IdempotencyStore
-from .location import get_suggested_districts, resolve_location
+from .location import get_suggested_districts, resolve_location, resolve_location_by_ip
 from .memory import create_memory_backend
 from .retrieval import (
     AgenticRAGPipeline,
@@ -242,6 +242,15 @@ async def resolve_agent_location(req: LocationResolveRequest) -> dict:
         area=req.area,
         source=req.source,
     )
+
+
+@app.get("/api/agent/location/ip")
+async def resolve_agent_location_by_ip(request: Request) -> dict:
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    client_host = request.client.host if request.client else ""
+    client_ip = xff or real_ip or client_host
+    return await resolve_location_by_ip(client_ip)
 
 
 @app.get("/api/agent/graph")

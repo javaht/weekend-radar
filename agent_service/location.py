@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ipaddress
 import math
 from typing import Any, Optional
+
+import httpx
 
 # 13 个支持城市的城区预设（与 src/core/config.rs 对齐，常用核心城区排前）
 CITY_DISTRICTS: dict[str, list[str]] = {
@@ -328,6 +331,49 @@ LANDMARK_TO_DISTRICT: dict[str, dict[str, str]] = {
 }
 
 
+# 13 城中英文/简称标准化映射（适配浏览器/IP 定位返回的英文城市名与“XX市”）
+CITY_ALIASES: dict[str, str] = {
+    "北京": "北京", "北京市": "北京", "beijing": "北京", "peking": "北京",
+    "上海": "上海", "上海市": "上海", "shanghai": "上海",
+    "广州": "广州", "广州市": "广州", "guangzhou": "广州", "canton": "广州",
+    "深圳": "深圳", "深圳市": "深圳", "shenzhen": "深圳",
+    "杭州": "杭州", "杭州市": "杭州", "hangzhou": "杭州",
+    "成都": "成都", "成都市": "成都", "chengdu": "成都",
+    "武汉": "武汉", "武汉市": "武汉", "wuhan": "武汉",
+    "南京": "南京", "南京市": "南京", "nanjing": "南京",
+    "西安": "西安", "西安市": "西安", "xian": "西安", "xi'an": "西安",
+    "重庆": "重庆", "重庆市": "重庆", "chongqing": "重庆",
+    "苏州": "苏州", "苏州市": "苏州", "suzhou": "苏州",
+    "天津": "天津", "天津市": "天津", "tianjin": "天津",
+    "长沙": "长沙", "长沙市": "长沙", "changsha": "长沙",
+}
+
+
+def normalize_supported_city(raw: Optional[str]) -> str:
+    """Normalize Chinese/English city names to a supported preset name if matched."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    low = text.lower().replace(" city", "").strip()
+    if low in CITY_ALIASES:
+        return CITY_ALIASES[low]
+    for alias, canonical in CITY_ALIASES.items():
+        if alias in low:
+            return canonical
+    return text
+
+
+def _is_global_ip(ip_str: str) -> bool:
+    clean = (ip_str or "").strip()
+    if not clean:
+        return False
+    try:
+        addr = ipaddress.ip_address(clean)
+        return addr.is_global
+    except ValueError:
+        return False
+
+
 def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r = 6371.0
     p1 = math.radians(lat1)
@@ -405,7 +451,8 @@ def resolve_location(
     source: Optional[str] = None,
 ) -> dict[str, Any]:
     """Resolve coordinates, district name, or landmark text into a normalized UserLocation dict."""
-    target_city = (city or "").strip()
+    raw_city = (city or "").strip()
+    target_city = normalize_supported_city(raw_city)
     raw_district = (district or "").strip()
     raw_area = (area or "").strip()
 
@@ -433,6 +480,7 @@ def resolve_location(
                 "lon": round(lon_f, 6),
                 "source": source or "geolocation",
                 "distance_km": round(best_km, 2),
+                "supported_city": best_city in CITY_DISTRICTS,
             }
             res["label"] = format_location_label(res)
             return res
@@ -446,6 +494,7 @@ def resolve_location(
             "lat": round(lat_f, 6),
             "lon": round(lon_f, 6),
             "source": source or "geolocation",
+            "supported_city": target_city in CITY_DISTRICTS,
             "note": "坐标不在 13 个支持城市范围内",
         }
         res["label"] = format_location_label(res)
@@ -478,6 +527,101 @@ def resolve_location(
         "district": matched_district,
         "area": landmark_area,
         "source": eff_source,
+        "supported_city": eff_city in CITY_DISTRICTS,
     }
     out["label"] = format_location_label(out)
     return out
+
+
+async def resolve_location_by_ip(
+    client_ip: str = "",
+    *,
+    client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, Any]:
+    """Best-effort city/coordinate lookup by IP for plain HTTP environments."""
+    ip_suffix = client_ip.strip() if _is_global_ip(client_ip) else ""
+
+    async def _get_json(url: str) -> dict[str, Any]:
+        if client is not None:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            return resp.json()
+        async with httpx.AsyncClient(trust_env=True, timeout=3.5) as local_client:
+            resp = await local_client.get(url)
+            resp.raise_for_status()
+            return resp.json()
+
+    raw_city = ""
+    raw_region = ""
+    lat_val: Optional[float] = None
+    lon_val: Optional[float] = None
+
+    # Provider 1: ipwho.is
+    try:
+        d1 = await _get_json(f"https://ipwho.is/{ip_suffix}" if ip_suffix else "https://ipwho.is/")
+        if d1.get("success") is not False and (d1.get("city") or d1.get("latitude") is not None):
+            raw_city = str(d1.get("city") or "").strip()
+            raw_region = str(d1.get("region") or "").strip()
+            if d1.get("latitude") is not None and d1.get("longitude") is not None:
+                lat_val = float(d1["latitude"])
+                lon_val = float(d1["longitude"])
+    except Exception:
+        pass
+
+    # Provider 2 fallback: ip-api.com (Chinese city names supported)
+    if not raw_city and lat_val is None:
+        try:
+            q = f"http://ip-api.com/json/{ip_suffix}?lang=zh-CN&fields=status,city,regionName,lat,lon" if ip_suffix else "http://ip-api.com/json/?lang=zh-CN&fields=status,city,regionName,lat,lon"
+            d2 = await _get_json(q)
+            if d2.get("status") == "success":
+                raw_city = str(d2.get("city") or "").strip()
+                raw_region = str(d2.get("regionName") or "").strip()
+                if d2.get("lat") is not None and d2.get("lon") is not None:
+                    lat_val = float(d2["lat"])
+                    lon_val = float(d2["lon"])
+        except Exception:
+            pass
+
+    if not raw_city and not raw_region and lat_val is None:
+        return {"ok": False, "error": "无法通过 IP 获取当前位置"}
+
+    norm_city = normalize_supported_city(raw_city)
+    if norm_city not in CITY_DISTRICTS and raw_region:
+        reg_norm = normalize_supported_city(raw_region)
+        if reg_norm in CITY_DISTRICTS:
+            norm_city = reg_norm
+
+    if norm_city in CITY_DISTRICTS:
+        res: dict[str, Any] = {
+            "ok": True,
+            "city": norm_city,
+            "district": "",
+            "area": "",
+            "source": "ip",
+            "supported_city": True,
+            "raw_city": raw_city or raw_region,
+        }
+        if lat_val is not None and lon_val is not None:
+            coord_res = resolve_location(city=norm_city, lat=lat_val, lon=lon_val, source="ip")
+            if coord_res.get("city") == norm_city and coord_res.get("district"):
+                res["district"] = coord_res["district"]
+            res["lat"] = coord_res.get("lat")
+            res["lon"] = coord_res.get("lon")
+        res["label"] = format_location_label(res) or norm_city
+        return res
+
+    if lat_val is not None and lon_val is not None:
+        coord_res = resolve_location(city=raw_city or raw_region, lat=lat_val, lon=lon_val, source="ip")
+        coord_res["raw_city"] = raw_city or raw_region
+        return coord_res
+
+    return {
+        "ok": True,
+        "city": norm_city or raw_city or raw_region,
+        "district": "",
+        "area": "",
+        "source": "ip",
+        "supported_city": False,
+        "raw_city": raw_city or raw_region,
+        "label": norm_city or raw_city or raw_region,
+    }

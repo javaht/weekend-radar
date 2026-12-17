@@ -16,7 +16,7 @@ class UserLocation(BaseModel):
     area: Optional[str] = None
     lat: Optional[float] = None
     lon: Optional[float] = None
-    source: Optional[Literal["geolocation", "district_pick", "manual"]] = None
+    source: Optional[Literal["geolocation", "district_pick", "manual", "ip"]] = None
     label: Optional[str] = None
 
 
@@ -26,7 +26,7 @@ class LocationResolveRequest(BaseModel):
     lon: Optional[float] = None
     district: Optional[str] = None
     area: Optional[str] = None
-    source: Optional[Literal["geolocation", "district_pick", "manual"]] = None
+    source: Optional[Literal["geolocation", "district_pick", "manual", "ip"]] = None
 
 
 class RetrievalSearchRequest(BaseModel):

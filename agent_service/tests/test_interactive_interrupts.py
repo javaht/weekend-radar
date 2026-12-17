@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -10,7 +11,12 @@ from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 
 from agent_service.graph import resume_graph_sync, run_graph_sync
-from agent_service.location import get_suggested_districts, resolve_location
+from agent_service.location import (
+    get_suggested_districts,
+    normalize_supported_city,
+    resolve_location,
+    resolve_location_by_ip,
+)
 from agent_service.prompts import REACT_STATIC_SYSTEM_PROMPT
 from agent_service.schemas import (
     AgentChatContext,
@@ -444,6 +450,84 @@ class InteractiveInterruptsTests(unittest.IsolatedAsyncioTestCase):
             ).json()
             self.assertEqual(resolved["district"], "海淀区")
             self.assertEqual(resolved["label"], "北京 · 海淀区（中关村）")
+
+            with patch(
+                "agent_service.server.resolve_location_by_ip",
+                new=AsyncMock(
+                    return_value={
+                        "ok": True,
+                        "city": "北京",
+                        "district": "海淀区",
+                        "area": "",
+                        "source": "ip",
+                        "supported_city": True,
+                        "label": "北京 · 海淀区",
+                    }
+                ),
+            ):
+                ip_res = client.get("/api/agent/location/ip")
+                self.assertEqual(ip_res.status_code, 200)
+                self.assertEqual(ip_res.json()["city"], "北京")
+                self.assertEqual(ip_res.json()["source"], "ip")
+
+    async def test_normalize_supported_city_and_ip_geolocation_fallback(self) -> None:
+        self.assertEqual(normalize_supported_city("Beijing"), "北京")
+        self.assertEqual(normalize_supported_city("上海市"), "上海")
+        self.assertEqual(normalize_supported_city("Shenzhen City"), "深圳")
+
+        # 1. ipwho.is primary provider
+        def handler_ok(request: httpx.Request) -> httpx.Response:
+            if "ipwho.is" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "city": "Shanghai",
+                        "region": "Shanghai",
+                        "latitude": 31.231,
+                        "longitude": 121.484,
+                    },
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_ok)) as c1:
+            res1 = await resolve_location_by_ip("1.2.3.4", client=c1)
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["city"], "上海")
+            self.assertEqual(res1["district"], "黄浦区")
+            self.assertEqual(res1["source"], "ip")
+            self.assertTrue(res1["supported_city"])
+
+        # 2. Primary fails -> fallback to ip-api.com
+        def handler_fb(request: httpx.Request) -> httpx.Response:
+            if "ipwho.is" in str(request.url):
+                return httpx.Response(503)
+            if "ip-api.com" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "success",
+                        "city": "北京市",
+                        "regionName": "北京",
+                        "lat": 39.922,
+                        "lon": 116.444,
+                    },
+                )
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_fb)) as c2:
+            res2 = await resolve_location_by_ip("127.0.0.1", client=c2)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["city"], "北京")
+            self.assertEqual(res2["district"], "朝阳区")
+
+        # 3. Both providers fail -> graceful ok=False
+        def handler_err(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("offline", request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_err)) as c3:
+            res3 = await resolve_location_by_ip("1.2.3.4", client=c3)
+            self.assertFalse(res3["ok"])
 
 
 if __name__ == "__main__":

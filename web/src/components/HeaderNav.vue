@@ -32,13 +32,24 @@
 
       <!-- 右侧：城市选择胶囊 + 写保护锁 + 状态点 -->
       <div class="flex flex-shrink-0 items-center gap-1.5 sm:gap-2">
-        <div class="relative">
-          <MapPin class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted" :size="13" />
+        <div class="relative flex items-center">
+          <button
+            type="button"
+            @click="$emit('locate')"
+            :disabled="locating"
+            :title="locating ? '正在自动定位...' : (locatedLabel ? `当前已定位：${locatedLabel}（点击重新定位）` : '自动定位当前城市与城区')"
+            aria-label="自动定位当前城市"
+            class="absolute left-1.5 top-1/2 z-10 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-lg transition-colors hover:bg-surface-soft disabled:cursor-wait"
+            :class="locatedLabel ? 'text-accent-green' : 'text-muted hover:text-ink'"
+          >
+            <LocateFixed v-if="locating" :size="13" class="animate-spin" />
+            <MapPin v-else :size="13" />
+          </button>
           <select
             :value="currentCity"
             @change="$emit('update:currentCity', ($event.target as HTMLSelectElement).value)"
             aria-label="选择城市"
-            class="tactile-button cursor-pointer appearance-none rounded-xl border border-hairline bg-white py-1.5 pl-7 pr-6 text-[12px] font-medium text-ink outline-none transition-colors hover:border-ink/25 focus:border-ink/30 sm:pr-7"
+            class="tactile-button cursor-pointer appearance-none rounded-xl border border-hairline bg-white py-1.5 pl-8 pr-6 text-[12px] font-medium text-ink outline-none transition-colors hover:border-ink/25 focus:border-ink/30 sm:pr-7"
           >
             <optgroup v-if="collectedCities.length" label="已有活动数据">
               <option v-for="c in collectedCities" :key="c.name" :value="c.name">
@@ -73,7 +84,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Radar, Terminal, SlidersHorizontal, Activity, MapPin, ChevronDown, Lock, Unlock } from 'lucide-vue-next'
+import { Radar, Terminal, SlidersHorizontal, Activity, MapPin, LocateFixed, ChevronDown, Lock, Unlock } from 'lucide-vue-next'
 import type { AuthStatusResponse } from '../api/client'
 
 const props = defineProps<{
@@ -82,6 +93,8 @@ const props = defineProps<{
   cities: string[]
   cityCounts: Record<string, number>
   authStatus?: AuthStatusResponse | null
+  locating?: boolean
+  locatedLabel?: string
   taskStatus: {
     running: boolean
     task_type: string | null
@@ -95,6 +108,7 @@ defineEmits<{
   (e: 'update:activeTab', tab: string): void
   (e: 'update:currentCity', city: string): void
   (e: 'open-auth'): void
+  (e: 'locate'): void
 }>()
 
 const collectedCities = computed(() =>

@@ -880,6 +880,7 @@ import {
 } from 'lucide-vue-next'
 import { copyTextSafe } from '../api/client'
 import {
+  AGENT_LOCATION_EVENT,
   clearSavedAgentLocation,
   formatStructuredAnswerForCopy,
   getAgentHealth,
@@ -953,6 +954,7 @@ const hasPausedInterrupt = computed(() => messages.value.some((m) => m.status ==
 const activeCityLocation = computed<AgentUserLocation | null>(() => {
   const loc = savedLocation.value
   if (!loc) return null
+  if (!loc.district && !loc.area) return null
   const currentCity = (props.city || '北京').trim()
   if (loc.city && loc.city !== currentCity) return null
   return loc
@@ -1736,15 +1738,21 @@ watch(open, async (isOpen) => {
   }
 })
 
+function syncSavedLocationFromEvent() {
+  savedLocation.value = loadSavedAgentLocation()
+}
+
 onMounted(() => {
   refreshHealth()
   restorePendingRunIfNeeded()
+  window.addEventListener(AGENT_LOCATION_EVENT, syncSavedLocationFromEvent)
 })
 
 onUnmounted(() => {
   stopGeneration()
   if (copyTimer !== null) window.clearTimeout(copyTimer)
   window.removeEventListener('keydown', onWindowKeydown)
+  window.removeEventListener(AGENT_LOCATION_EVENT, syncSavedLocationFromEvent)
 })
 </script>
 

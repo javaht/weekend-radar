@@ -3,11 +3,15 @@
     <!-- 顶部导航 -->
     <HeaderNav
       v-model:activeTab="activeTab"
-      v-model:currentCity="currentCity"
+      :currentCity="currentCity"
       :cities="cityList"
       :cityCounts="cityCounts"
       :authStatus="authStatus"
+      :locating="locating"
+      :locatedLabel="locatedLabel"
       :taskStatus="taskStatus"
+      @update:currentCity="onManualCityChange"
+      @locate="runAutoLocate({ silent: false })"
       @open-auth="openAuthModal('')"
     />
 
@@ -71,6 +75,16 @@ import InsightsView from './views/InsightsView.vue'
 import ConsoleView from './views/ConsoleView.vue'
 import SettingsView from './views/SettingsView.vue'
 import { api, type TaskStatus, type AuthStatusResponse } from './api/client'
+import {
+  AGENT_LOCATION_EVENT,
+  detectUserLocationAuto,
+  loadSavedAgentLocation,
+  saveAgentLocation,
+  type AgentUserLocation,
+} from './api/agent'
+
+const MANUAL_CITY_KEY = 'weekend_radar_manual_city'
+const AUTO_LOCATE_DONE_KEY = 'weekend_radar_auto_locate_done'
 
 const VALID_TABS = new Set(['intel', 'insights', 'console', 'settings'])
 
@@ -96,6 +110,13 @@ const dataVersion = ref(0)
 const authStatus = ref<AuthStatusResponse | null>(null)
 const authModalOpen = ref(false)
 const authReason = ref('')
+const locating = ref(false)
+const detectedLocation = ref<AgentUserLocation | null>(loadSavedAgentLocation())
+const locatedLabel = computed(() => {
+  const loc = detectedLocation.value
+  if (!loc) return ''
+  return loc.label || loc.district || loc.city || ''
+})
 
 const toastVisible = ref(false)
 const toastMsg = ref('')
@@ -162,10 +183,67 @@ function onAuthUnlocked() {
   showToast('写操作认证状态已更新', 'ok')
 }
 
+function onManualCityChange(newCity: string) {
+  const c = (newCity || '').trim()
+  if (!c) return
+  currentCity.value = c
+  try {
+    window.localStorage.setItem(MANUAL_CITY_KEY, c)
+  } catch {}
+}
+
 function onCityChangedFromSettings(newCity: string) {
   const c = (newCity || '').trim()
   if (c && cityList.value.includes(c) && currentCity.value !== c) {
-    currentCity.value = c
+    onManualCityChange(c)
+  }
+}
+
+function onExternalLocationUpdate() {
+  detectedLocation.value = loadSavedAgentLocation()
+}
+
+async function runAutoLocate(opts: { silent?: boolean } = {}) {
+  const silent = Boolean(opts.silent)
+  if (locating.value) return
+  locating.value = true
+  try {
+    const loc = await detectUserLocationAuto()
+    if (!loc || !loc.city) {
+      if (!silent) {
+        showToast('未能自动获取当前位置，请在顶部下拉框手动选择城市', 'info')
+      }
+      return
+    }
+
+    const inPresets = cityList.value.includes(loc.city)
+    if (inPresets) {
+      saveAgentLocation(loc)
+      detectedLocation.value = loc
+      const count = cityCounts.value[loc.city] || 0
+      const desc = loc.label || loc.city
+      if (count > 0) {
+        currentCity.value = loc.city
+        if (!silent) {
+          try {
+            window.localStorage.setItem(MANUAL_CITY_KEY, loc.city)
+          } catch {}
+        }
+        showToast(`已${silent ? '自动' : ''}定位到 ${desc}`, 'ok')
+      } else if (!silent) {
+        currentCity.value = loc.city
+        try {
+          window.localStorage.setItem(MANUAL_CITY_KEY, loc.city)
+        } catch {}
+        showToast(`已定位到 ${desc}（该城暂无活动数据，可在任务中控采集）`, 'info')
+      } else {
+        showToast(`检测到你在 ${loc.city}（暂未采集活动），可在顶部手动切换并采集`, 'info')
+      }
+    } else if (!silent) {
+      showToast(`当前定位（${loc.raw_city || loc.city}）暂不在 13 个预设城市内，请手动选择`, 'info')
+    }
+  } finally {
+    locating.value = false
   }
 }
 
@@ -208,13 +286,36 @@ async function fetchStatus() {
 async function initPresets() {
   try {
     await refreshCityCounts()
+    let hasPreferredCity = Boolean(initParsed.city)
     if (!initParsed.city) {
-      const cfg = await api.getConfig()
-      if (cfg.sections?.radar?.city) {
-        currentCity.value = cfg.sections.radar.city
+      let savedManual = ''
+      try {
+        savedManual = (window.localStorage.getItem(MANUAL_CITY_KEY) || '').trim()
+      } catch {}
+      if (savedManual && cityList.value.includes(savedManual)) {
+        currentCity.value = savedManual
+        hasPreferredCity = true
+      } else {
+        const cfg = await api.getConfig()
+        if (cfg.sections?.radar?.city) {
+          currentCity.value = cfg.sections.radar.city
+        }
       }
     }
     syncHash()
+
+    if (!hasPreferredCity) {
+      let alreadyTried = false
+      try {
+        alreadyTried = window.localStorage.getItem(AUTO_LOCATE_DONE_KEY) === '1'
+        if (!alreadyTried) {
+          window.localStorage.setItem(AUTO_LOCATE_DONE_KEY, '1')
+        }
+      } catch {}
+      if (!alreadyTried) {
+        runAutoLocate({ silent: true })
+      }
+    }
   } catch (e) {
     console.error('初始化配置预设失败', e)
   }
@@ -228,6 +329,7 @@ onMounted(() => {
   fetchStatus()
   window.addEventListener('hashchange', onHashChange)
   window.addEventListener('radar:auth-required', onAuthRequired)
+  window.addEventListener(AGENT_LOCATION_EVENT, onExternalLocationUpdate)
   timer = window.setInterval(fetchStatus, 10000)
 })
 
@@ -236,5 +338,6 @@ onUnmounted(() => {
   if (toastTimer) clearTimeout(toastTimer)
   window.removeEventListener('hashchange', onHashChange)
   window.removeEventListener('radar:auth-required', onAuthRequired)
+  window.removeEventListener(AGENT_LOCATION_EVENT, onExternalLocationUpdate)
 })
 </script>

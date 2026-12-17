@@ -63,8 +63,10 @@ export interface AgentUserLocation {
   area?: string
   lat?: number
   lon?: number
-  source?: 'geolocation' | 'district_pick' | 'manual'
+  source?: 'geolocation' | 'district_pick' | 'manual' | 'ip'
   label?: string
+  supported_city?: boolean
+  raw_city?: string
 }
 
 export interface AgentClarificationOption {
@@ -204,6 +206,7 @@ export interface AgentStreamCallbacks {
 
 const AGENT_UID_KEY = 'weekend_radar_agent_uid'
 const AGENT_LOCATION_KEY = 'weekend_radar_agent_location'
+export const AGENT_LOCATION_EVENT = 'radar:location-updated'
 
 function resolveAgentUrl(path: string): string {
   const envBase = ((import.meta as any).env?.VITE_AGENT_API_BASE || '').trim().replace(/\/+$/, '')
@@ -220,7 +223,7 @@ export function loadSavedAgentLocation(): AgentUserLocation | null {
     if (!raw) return null
     const parsed = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object') return null
-    if (!parsed.district && !parsed.area && typeof parsed.lat !== 'number') return null
+    if (!parsed.city && !parsed.district && !parsed.area && typeof parsed.lat !== 'number') return null
     return parsed as AgentUserLocation
   } catch {
     return null
@@ -230,12 +233,14 @@ export function loadSavedAgentLocation(): AgentUserLocation | null {
 export function saveAgentLocation(loc: AgentUserLocation): void {
   try {
     window.localStorage.setItem(AGENT_LOCATION_KEY, JSON.stringify(loc))
+    window.dispatchEvent(new CustomEvent(AGENT_LOCATION_EVENT, { detail: loc }))
   } catch {}
 }
 
 export function clearSavedAgentLocation(): void {
   try {
     window.localStorage.removeItem(AGENT_LOCATION_KEY)
+    window.dispatchEvent(new CustomEvent(AGENT_LOCATION_EVENT, { detail: null }))
   } catch {}
 }
 
@@ -273,10 +278,89 @@ export async function resolveAgentLocation(
       lon: typeof data.lon === 'number' ? data.lon : payload.lon,
       source: data.source || payload.source,
       label: data.label || '',
+      supported_city: typeof data.supported_city === 'boolean' ? data.supported_city : undefined,
+      raw_city: data.raw_city ? String(data.raw_city) : undefined,
     }
   } catch {
     return null
   }
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 3500): Promise<any | null> {
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const res = await fetch(url, { cache: 'no-store', signal: controller.signal })
+    if (!res.ok) return null
+    return await res.json()
+  } catch {
+    return null
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
+export async function detectLocationByIp(): Promise<AgentUserLocation | null> {
+  // 优先浏览器端直连免鉴权 IP 接口（在 Tailscale/内网穿透下可精准反映用户本机公网城市）
+  const clientGeo = await fetchJsonWithTimeout('https://get.geojs.io/v1/ip/geo.json', 3500)
+  if (clientGeo && (clientGeo.city || clientGeo.region || clientGeo.latitude)) {
+    const lat = Number(clientGeo.latitude)
+    const lon = Number(clientGeo.longitude)
+    const resolved = await resolveAgentLocation({
+      city: String(clientGeo.city || clientGeo.region || '').trim() || undefined,
+      lat: Number.isFinite(lat) ? lat : undefined,
+      lon: Number.isFinite(lon) ? lon : undefined,
+      source: 'ip',
+    })
+    if (resolved && resolved.city) {
+      return {
+        ...resolved,
+        raw_city: resolved.raw_city || String(clientGeo.city || clientGeo.region || ''),
+      }
+    }
+  }
+
+  // 兜底请求服务端 IP 定位接口
+  const serverGeo = await fetchJsonWithTimeout(resolveAgentUrl('/api/agent/location/ip'), 4500)
+  if (serverGeo && serverGeo.ok && serverGeo.city) {
+    return {
+      city: serverGeo.city,
+      district: serverGeo.district || '',
+      area: serverGeo.area || '',
+      lat: typeof serverGeo.lat === 'number' ? serverGeo.lat : undefined,
+      lon: typeof serverGeo.lon === 'number' ? serverGeo.lon : undefined,
+      source: 'ip',
+      label: serverGeo.label || serverGeo.city,
+      supported_city: typeof serverGeo.supported_city === 'boolean' ? serverGeo.supported_city : undefined,
+      raw_city: serverGeo.raw_city ? String(serverGeo.raw_city) : undefined,
+    }
+  }
+  return null
+}
+
+export async function detectUserLocationAuto(): Promise<AgentUserLocation | null> {
+  if (typeof window !== 'undefined' && window.isSecureContext && 'geolocation' in navigator) {
+    try {
+      const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, {
+          enableHighAccuracy: false,
+          timeout: 6000,
+          maximumAge: 300000,
+        })
+      })
+      const resolved = await resolveAgentLocation({
+        lat: pos.coords.latitude,
+        lon: pos.coords.longitude,
+        source: 'geolocation',
+      })
+      if (resolved && resolved.city) {
+        return resolved
+      }
+    } catch {
+      // 用户拒绝或超时时自动降级到 IP 定位
+    }
+  }
+  return detectLocationByIp()
 }
 
 export function getOrCreateAgentUserId(): string {
