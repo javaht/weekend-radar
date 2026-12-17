@@ -6,7 +6,7 @@
         v-if="open"
         role="dialog"
         aria-label="Weekend Agent 问答助手"
-        class="mb-3 flex flex-col overflow-hidden rounded-2xl border border-hairline bg-white shadow-2xl transition-[width,height] duration-200"
+        class="relative mb-3 flex flex-col overflow-hidden rounded-2xl border border-hairline bg-white shadow-2xl transition-[width,height] duration-200"
         :class="expanded
           ? 'h-[min(660px,calc(100vh-5rem))] w-[min(480px,calc(100vw-2rem))]'
           : 'h-[min(560px,calc(100vh-5.5rem))] w-[min(392px,calc(100vw-2rem))]'"
@@ -33,12 +33,26 @@
                   <span>{{ agentOnline ? engineLabel : 'Agent 未连接' }}</span>
                 </span>
               </div>
-              <p class="truncate text-[11px] text-muted">
-                当前城市：{{ city || '北京' }}
-                <span v-if="agentHealth?.llm?.model" class="text-muted-soft">
+              <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                <span>当前城市：{{ city || '北京' }}</span>
+                <button
+                  type="button"
+                  @click="openManualLocationModal"
+                  :title="activeCityLocation ? '点击修改或清除当前位置' : '设置所在城区以获取附近顺路推荐'"
+                  class="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none transition-colors"
+                  :class="activeCityLocation
+                    ? 'border-accent-green/35 bg-accent-green/10 text-accent-green hover:bg-accent-green/15'
+                    : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
+                >
+                  <MapPin :size="10" />
+                  <span class="max-w-[96px] truncate">
+                    {{ activeCityLocation ? (activeCityLocation.district || activeCityLocation.area || '已定位') : '设置位置' }}
+                  </span>
+                </button>
+                <span v-if="agentHealth?.llm?.model" class="truncate text-muted-soft">
                   · {{ agentHealth.llm.model }}
                 </span>
-              </p>
+              </div>
             </div>
           </div>
 
@@ -183,8 +197,74 @@
                     </div>
                   </div>
 
-                  <!-- 暂停等待人工确认卡片 -->
+                  <!-- 暂停等待人机交互卡片 -->
                   <div v-else-if="msg.status === 'paused' && msg.interrupt" class="space-y-2.5">
+                    <!-- 分支 1：需求不明确 · 主动追问提示卡 -->
+                    <template v-if="msg.interrupt.kind === 'clarification' && msg.interrupt.clarification">
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-1.5 text-[12px] font-semibold text-ink">
+                          <Sparkles :size="14" class="text-accent" />
+                          <span>需要补充你的偏好</span>
+                        </div>
+                        <span class="rounded-full border border-hairline bg-white px-2 py-0.5 text-[10px] text-muted">
+                          等待选择
+                        </span>
+                      </div>
+                      <p class="text-[12px] leading-snug text-ink-soft">
+                        {{ msg.interrupt.clarification.question }}
+                      </p>
+                      <div class="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          @click="submitClarification(false, msg)"
+                          class="tactile-button rounded-full border border-hairline bg-white px-3 py-1.5 text-[11px] font-medium text-muted transition-colors hover:border-ink/30 hover:text-ink"
+                        >
+                          跳过，直接推荐
+                        </button>
+                        <button
+                          type="button"
+                          @click="reopenClarificationModal(msg)"
+                          class="tactile-button rounded-full bg-ink px-3.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-ink-soft"
+                        >
+                          打开选择弹窗
+                        </button>
+                      </div>
+                    </template>
+
+                    <!-- 分支 2：申请用户位置授权提示卡 -->
+                    <template v-else-if="msg.interrupt.kind === 'location_request'">
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-1.5 text-[12px] font-semibold text-ink">
+                          <MapPin :size="14" class="text-accent-green" />
+                          <span>申请获取你的位置</span>
+                        </div>
+                        <span class="rounded-full border border-hairline bg-white px-2 py-0.5 text-[10px] text-muted">
+                          位置授权
+                        </span>
+                      </div>
+                      <p class="text-[12px] leading-snug text-ink-soft">
+                        {{ msg.interrupt.location_prompt?.reason || msg.interrupt.reason }}
+                      </p>
+                      <div class="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          @click="declineLocationInterrupt(msg)"
+                          class="tactile-button rounded-full border border-hairline bg-white px-3 py-1.5 text-[11px] font-medium text-muted transition-colors hover:border-ink/30 hover:text-ink"
+                        >
+                          暂不提供
+                        </button>
+                        <button
+                          type="button"
+                          @click="reopenLocationModal(msg)"
+                          class="tactile-button rounded-full bg-ink px-3.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-ink-soft"
+                        >
+                          打开定位弹窗
+                        </button>
+                      </div>
+                    </template>
+
+                    <!-- 分支 3：原有受控写操作确认卡 -->
+                    <template v-else>
                     <div class="flex items-center justify-between gap-2">
                       <div class="flex items-center gap-1.5 text-[12px] font-semibold text-ink">
                         <ShieldAlert :size="14" class="text-accent-amber" />
@@ -269,6 +349,7 @@
                         批准并继续
                       </button>
                     </div>
+                    </template>
                   </div>
 
                   <!-- 已完成：可折叠 ReAct 轨迹 -->
@@ -321,6 +402,18 @@
                               class="rounded bg-accent-blue/10 px-1.5 py-0.5 text-accent-blue"
                             >
                               缓存命中
+                            </span>
+                            <span
+                              v-if="step.replayed"
+                              class="rounded bg-surface-soft px-1.5 py-0.5 text-muted"
+                            >
+                              幂等回放
+                            </span>
+                            <span
+                              v-if="step.error_code"
+                              class="rounded bg-accent-soft px-1.5 py-0.5 font-mono text-accent"
+                            >
+                              {{ step.error_code }}
                             </span>
                             <span
                               v-if="step.duration_ms"
@@ -518,6 +611,227 @@
             <span>{{ agentOnline ? `${engineLabel} · 护栏与断点恢复` : 'Python 服务未连接' }}</span>
           </div>
         </footer>
+
+        <!-- 弹窗 A：主动追问补充需求弹窗 -->
+        <div
+          v-if="clarificationModalOpen && activeClarificationMsg?.interrupt?.clarification"
+          role="dialog"
+          aria-modal="true"
+          aria-label="补充你的周末偏好"
+          class="absolute inset-0 z-20 flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[1px]"
+        >
+          <div class="flex max-h-full w-full max-w-[360px] flex-col overflow-hidden rounded-2xl border border-hairline bg-white shadow-2xl">
+            <div class="flex items-center justify-between border-b border-hairline bg-surface-soft px-4 py-3">
+              <div class="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
+                <Sparkles :size="14" class="text-accent" />
+                <span>补充你的周末偏好</span>
+              </div>
+              <button
+                type="button"
+                @click="clarificationModalOpen = false"
+                title="暂时收起"
+                aria-label="暂时收起弹窗"
+                class="rounded-lg p-1 text-muted transition-colors hover:bg-white hover:text-ink"
+              >
+                <X :size="14" />
+              </button>
+            </div>
+
+            <div class="space-y-3 overflow-y-auto p-4">
+              <div>
+                <p class="text-[13px] font-medium leading-snug text-ink">
+                  {{ activeClarificationMsg.interrupt.clarification.question }}
+                </p>
+                <p
+                  v-if="activeClarificationMsg.interrupt.clarification.reason"
+                  class="mt-1 text-[11px] leading-relaxed text-muted"
+                >
+                  {{ activeClarificationMsg.interrupt.clarification.reason }}
+                </p>
+              </div>
+
+              <div
+                v-if="activeClarificationMsg.interrupt.clarification.options?.length"
+                class="space-y-1.5"
+              >
+                <p class="text-[11px] text-muted-soft">
+                  {{ activeClarificationMsg.interrupt.clarification.allow_multiple ? '可多选快捷选项' : '请选择一个方向' }}
+                </p>
+                <button
+                  v-for="(opt, oIdx) in activeClarificationMsg.interrupt.clarification.options"
+                  :key="`clar-opt-${oIdx}`"
+                  type="button"
+                  @click="toggleClarOption(opt.value || opt.label, Boolean(activeClarificationMsg.interrupt?.clarification?.allow_multiple))"
+                  class="flex w-full items-start gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors"
+                  :class="clarSelectedOptions.includes(opt.value || opt.label)
+                    ? 'border-ink bg-surface-soft'
+                    : 'border-hairline bg-white hover:border-ink/30'"
+                >
+                  <span
+                    class="mt-0.5 flex h-4 w-4 flex-shrink-0 items-center justify-center border text-[10px]"
+                    :class="[
+                      activeClarificationMsg.interrupt.clarification.allow_multiple ? 'rounded' : 'rounded-full',
+                      clarSelectedOptions.includes(opt.value || opt.label)
+                        ? 'border-ink bg-ink text-white'
+                        : 'border-hairline bg-white text-transparent',
+                    ]"
+                  >
+                    <Check :size="10" />
+                  </span>
+                  <span class="min-w-0 flex-1">
+                    <span class="block text-[12px] font-medium text-ink">{{ opt.label }}</span>
+                    <span v-if="opt.description" class="mt-0.5 block text-[11px] text-muted">
+                      {{ opt.description }}
+                    </span>
+                  </span>
+                </button>
+              </div>
+
+              <div v-if="activeClarificationMsg.interrupt.clarification.allow_custom_input !== false" class="space-y-1">
+                <label class="block text-[11px] font-medium text-muted">自由输入补充（可选）</label>
+                <textarea
+                  v-model="clarCustomInput"
+                  rows="2"
+                  :placeholder="activeClarificationMsg.interrupt.clarification.input_placeholder || '或直接输入你的具体想法...'"
+                  class="w-full resize-none rounded-xl border border-hairline bg-surface-soft px-3 py-2 text-[12px] text-ink outline-none transition-colors focus:border-ink/30 focus:bg-white"
+                ></textarea>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-end gap-2 border-t border-hairline bg-surface-soft px-4 py-3">
+              <button
+                type="button"
+                @click="submitClarification(false)"
+                class="tactile-button rounded-full border border-hairline bg-white px-3 py-1.5 text-[11px] font-medium text-muted transition-colors hover:border-ink/30 hover:text-ink"
+              >
+                跳过，直接推荐
+              </button>
+              <button
+                type="button"
+                :disabled="!canSubmitClarification"
+                @click="submitClarification(true)"
+                class="tactile-button rounded-full bg-ink px-3.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-ink-soft disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                确认并继续
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 弹窗 B：申请获取用户位置弹窗 -->
+        <div
+          v-if="locationModalOpen"
+          role="dialog"
+          aria-modal="true"
+          aria-label="申请获取你的位置"
+          class="absolute inset-0 z-20 flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[1px]"
+        >
+          <div class="flex max-h-full w-full max-w-[360px] flex-col overflow-hidden rounded-2xl border border-hairline bg-white shadow-2xl">
+            <div class="flex items-center justify-between border-b border-hairline bg-surface-soft px-4 py-3">
+              <div class="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
+                <MapPin :size="14" class="text-accent-green" />
+                <span>申请获取你的位置</span>
+              </div>
+              <button
+                type="button"
+                @click="closeLocationModal"
+                title="暂时收起"
+                aria-label="关闭位置弹窗"
+                class="rounded-lg p-1 text-muted transition-colors hover:bg-white hover:text-ink"
+              >
+                <X :size="14" />
+              </button>
+            </div>
+
+            <div class="space-y-3 overflow-y-auto p-4">
+              <div class="rounded-xl border border-hairline bg-surface-soft p-2.5 text-[11px] leading-relaxed text-ink-soft">
+                {{ activeLocationMsg?.interrupt?.location_prompt?.reason || activeLocationMsg?.interrupt?.reason || '授权所在城区或商圈后，可为你优先匹配离你最近的活动并编排同区顺路行程（仅使用城区级位置，不保存精确门牌号）。' }}
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  :disabled="locating"
+                  @click="requestBrowserGeolocation"
+                  class="tactile-button flex w-full items-center justify-center gap-2 rounded-xl border border-ink/15 bg-ink px-3 py-2 text-[12px] font-medium text-white transition-colors hover:bg-ink-soft disabled:cursor-wait disabled:opacity-60"
+                >
+                  <Navigation :size="13" :class="locating ? 'animate-pulse' : ''" />
+                  <span>{{ locating ? '正在请求浏览器定位...' : '授权浏览器自动定位' }}</span>
+                </button>
+                <p v-if="locError" class="mt-1.5 text-[11px] leading-snug text-accent-amber">
+                  {{ locError }}
+                </p>
+              </div>
+
+              <div v-if="locationSuggestedDistricts.length > 0" class="space-y-1.5">
+                <p class="text-[11px] font-medium text-muted">
+                  或直接选择 {{ locationModalCity }} 所在城区
+                </p>
+                <div class="flex flex-wrap gap-1.5">
+                  <button
+                    v-for="dist in locationSuggestedDistricts"
+                    :key="`loc-dist-${dist}`"
+                    type="button"
+                    @click="selectDistrictChip(dist)"
+                    class="rounded-full border px-2.5 py-1 text-[11px] transition-colors"
+                    :class="locSelectedDistrict === dist
+                      ? 'border-ink bg-ink font-medium text-white'
+                      : 'border-hairline bg-white text-ink-soft hover:border-ink/30 hover:text-ink'"
+                  >
+                    {{ dist }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="space-y-1">
+                <label class="block text-[11px] font-medium text-muted">
+                  或手动输入商圈 / 地标（支持自动识别所属城区）
+                </label>
+                <input
+                  v-model="locCustomArea"
+                  type="text"
+                  placeholder="例如：望京、中关村、三里屯、五道口..."
+                  class="w-full rounded-xl border border-hairline bg-surface-soft px-3 py-2 text-[12px] text-ink outline-none transition-colors focus:border-ink/30 focus:bg-white"
+                />
+              </div>
+
+              <label class="flex cursor-pointer items-center gap-2 text-[11px] text-muted select-none">
+                <input v-model="locRemember" type="checkbox" class="accent-ink" />
+                <span>记住我的位置（后续提问自动带入）</span>
+              </label>
+            </div>
+
+            <div class="flex items-center justify-between gap-2 border-t border-hairline bg-surface-soft px-4 py-3">
+              <div>
+                <button
+                  v-if="!activeLocationMsg && activeCityLocation"
+                  type="button"
+                  @click="clearManualLocation"
+                  class="text-[11px] font-medium text-accent hover:underline"
+                >
+                  清除已设位置
+                </button>
+              </div>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  @click="activeLocationMsg ? declineLocationInterrupt() : closeLocationModal()"
+                  class="tactile-button rounded-full border border-hairline bg-white px-3 py-1.5 text-[11px] font-medium text-muted transition-colors hover:border-ink/30 hover:text-ink"
+                >
+                  {{ activeLocationMsg ? '暂不提供，全城推荐' : '取消' }}
+                </button>
+                <button
+                  type="button"
+                  :disabled="!canConfirmManualLocation || locating"
+                  @click="confirmLocationSelection"
+                  class="tactile-button rounded-full bg-ink px-3.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-ink-soft disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {{ activeLocationMsg ? '使用该位置继续' : '保存位置' }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
     </Transition>
 
@@ -555,6 +869,7 @@ import {
   MapPin,
   Maximize2,
   Minimize2,
+  Navigation,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -565,13 +880,21 @@ import {
 } from 'lucide-vue-next'
 import { copyTextSafe } from '../api/client'
 import {
+  clearSavedAgentLocation,
   formatStructuredAnswerForCopy,
   getAgentHealth,
+  getAgentRunState,
+  getCityDistricts,
+  getOrCreateAgentUserId,
+  loadSavedAgentLocation,
+  resolveAgentLocation,
   resumeAgentReply,
+  saveAgentLocation,
   streamAgentReply,
   type AgentHealthResponse,
   type AgentMessage,
   type AgentStreamCallbacks,
+  type AgentUserLocation,
 } from '../api/agent'
 
 const props = defineProps<{
@@ -589,6 +912,23 @@ const copiedId = ref('')
 const expandedTraceIds = ref<Record<string, boolean>>({})
 const pendingEditArgs = ref<Record<string, Record<string, any>>>({})
 const agentHealth = ref<AgentHealthResponse | null>(null)
+
+// 用户位置授权与保存状态
+const savedLocation = ref<AgentUserLocation | null>(loadSavedAgentLocation())
+const locationModalOpen = ref(false)
+const activeLocationMsgId = ref<string>('')
+const cityDistrictsCache = ref<Record<string, string[]>>({})
+const locSelectedDistrict = ref('')
+const locCustomArea = ref('')
+const locRemember = ref(true)
+const locating = ref(false)
+const locError = ref('')
+
+// 主动追问弹窗状态
+const clarificationModalOpen = ref(false)
+const activeClarificationMsgId = ref<string>('')
+const clarSelectedOptions = ref<string[]>([])
+const clarCustomInput = ref('')
 
 const scrollContainerRef = ref<HTMLElement | null>(null)
 const inputRef = ref<HTMLTextAreaElement | null>(null)
@@ -610,11 +950,76 @@ const missingApiKey = computed(() =>
 )
 const hasPausedInterrupt = computed(() => messages.value.some((m) => m.status === 'paused'))
 
+const activeCityLocation = computed<AgentUserLocation | null>(() => {
+  const loc = savedLocation.value
+  if (!loc) return null
+  const currentCity = (props.city || '北京').trim()
+  if (loc.city && loc.city !== currentCity) return null
+  return loc
+})
+
+const activeClarificationMsg = computed<AgentMessage | null>(() => {
+  const target = messages.value.find(
+    (m) =>
+      m.id === activeClarificationMsgId.value &&
+      m.status === 'paused' &&
+      m.interrupt?.kind === 'clarification'
+  )
+  if (target) return target
+  return (
+    messages.value.find(
+      (m) => m.status === 'paused' && m.interrupt?.kind === 'clarification'
+    ) || null
+  )
+})
+
+const activeLocationMsg = computed<AgentMessage | null>(() => {
+  const target = messages.value.find(
+    (m) =>
+      m.id === activeLocationMsgId.value &&
+      m.status === 'paused' &&
+      m.interrupt?.kind === 'location_request'
+  )
+  if (target) return target
+  return (
+    messages.value.find(
+      (m) => m.status === 'paused' && m.interrupt?.kind === 'location_request'
+    ) || null
+  )
+})
+
+const locationModalCity = computed(
+  () => activeLocationMsg.value?.interrupt?.location_prompt?.city || props.city || '北京'
+)
+
+const locationSuggestedDistricts = computed<string[]>(() => {
+  const promptDistricts = activeLocationMsg.value?.interrupt?.location_prompt?.suggested_districts
+  if (Array.isArray(promptDistricts) && promptDistricts.length > 0) {
+    return promptDistricts
+  }
+  const cached = cityDistrictsCache.value[locationModalCity.value]
+  if (Array.isArray(cached) && cached.length > 0) {
+    return cached
+  }
+  if (locationModalCity.value === '北京') {
+    return ['朝阳区', '海淀区', '东城区', '西城区', '丰台区', '石景山区', '通州区', '昌平区']
+  }
+  return []
+})
+
+const canSubmitClarification = computed(
+  () => clarSelectedOptions.value.length > 0 || clarCustomInput.value.trim().length > 0
+)
+
+const canConfirmManualLocation = computed(
+  () => Boolean(locSelectedDistrict.value.trim() || locCustomArea.value.trim())
+)
+
 const quickPrompts = computed(() => {
   const c = props.city || '北京'
   return [
+    `这周末${c}去哪玩？帮我推荐一下`,
     `这周末${c}有什么免费活动？`,
-    '本周末天气怎么样？适合室外还是室内展？',
     '帮我规划一个周六半日顺路行程',
     `帮我触发一次${c}的周末精选试跑`,
   ]
@@ -651,6 +1056,9 @@ function formatMetrics(msg: AgentMessage): string {
   }
   if ((msg.cacheHits || 0) > 0) {
     parts.push(`${msg.cacheHits} 缓存`)
+  }
+  if ((msg.recalledMemories || 0) > 0) {
+    parts.push(`${msg.recalledMemories} 记忆`)
   }
   return parts.join(' · ')
 }
@@ -712,12 +1120,83 @@ function stopGeneration() {
   generating.value = false
 }
 
+const PENDING_RUN_STORAGE_KEY = 'weekend_radar_agent_pending_run'
+
+function savePendingRun(runId: string, userInput: string) {
+  try {
+    window.localStorage.setItem(
+      PENDING_RUN_STORAGE_KEY,
+      JSON.stringify({ run_id: runId, user_input: userInput, saved_at: Date.now() })
+    )
+  } catch {}
+}
+
+function clearPendingRun() {
+  try {
+    window.localStorage.removeItem(PENDING_RUN_STORAGE_KEY)
+  } catch {}
+}
+
+async function restorePendingRunIfNeeded() {
+  if (messages.value.length > 0) return
+  try {
+    const raw = window.localStorage.getItem(PENDING_RUN_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw)
+    const runId = String(parsed?.run_id || '').trim()
+    if (!runId) {
+      clearPendingRun()
+      return
+    }
+    const state = await getAgentRunState(runId)
+    if (!state || state.status !== 'paused' || !state.interrupt) {
+      clearPendingRun()
+      return
+    }
+    const userPrompt = String(state.user_input || parsed?.user_input || '待确认操作')
+    const restoredMsg: AgentMessage = {
+      id: nextId(),
+      role: 'assistant',
+      content: '',
+      createdAt: Date.now(),
+      status: 'paused',
+      trace: state.trace || [],
+      interrupt: state.interrupt,
+    }
+    messages.value = [
+      {
+        id: nextId(),
+        role: 'user',
+        content: userPrompt,
+        createdAt: Number(parsed?.saved_at || Date.now()),
+        status: 'done',
+      },
+      restoredMsg,
+    ]
+    if (state.interrupt.kind === 'clarification') {
+      reopenClarificationModal(restoredMsg)
+    } else if (state.interrupt.kind === 'location_request') {
+      await reopenLocationModal(restoredMsg)
+    } else {
+      pendingEditArgs.value[state.interrupt.run_id] = { ...(state.interrupt.tool_args || {}) }
+    }
+  } catch {
+    clearPendingRun()
+  }
+}
+
 function resetConversation() {
   stopGeneration()
+  clearPendingRun()
   messages.value = []
   expandedTraceIds.value = {}
   pendingEditArgs.value = {}
   copiedId.value = ''
+  clarificationModalOpen.value = false
+  locationModalOpen.value = false
+  activeClarificationMsgId.value = ''
+  activeLocationMsgId.value = ''
+  locError.value = ''
 }
 
 async function copyMessage(msg: AgentMessage) {
@@ -783,6 +1262,8 @@ function buildStreamCallbacks(
       approval_status,
       cache_hit,
       duration_ms,
+      error_code,
+      replayed,
     }) => {
       const list = targetMsg.trace || []
       const pendingItem = [...list]
@@ -797,6 +1278,8 @@ function buildStreamCallbacks(
         pendingItem.approval_status = approval_status
         pendingItem.cache_hit = cache_hit
         pendingItem.duration_ms = duration_ms
+        pendingItem.error_code = error_code
+        pendingItem.replayed = replayed
       } else {
         list.push({
           step,
@@ -810,6 +1293,8 @@ function buildStreamCallbacks(
           approval_status,
           cache_hit,
           duration_ms,
+          error_code,
+          replayed,
         })
       }
       scrollToBottom(false)
@@ -826,7 +1311,14 @@ function buildStreamCallbacks(
       if (Array.isArray(trace)) {
         targetMsg.trace = trace
       }
-      pendingEditArgs.value[payload.run_id] = { ...(payload.tool_args || {}) }
+      savePendingRun(payload.run_id, payload.tool_name ? `待确认：${payload.tool_name}` : '待确认操作')
+      if (payload.kind === 'clarification') {
+        reopenClarificationModal(targetMsg)
+      } else if (payload.kind === 'location_request') {
+        reopenLocationModal(targetMsg)
+      } else {
+        pendingEditArgs.value[payload.run_id] = { ...(payload.tool_args || {}) }
+      }
       generating.value = false
       if (activeAbortController === controller) {
         activeAbortController = null
@@ -834,6 +1326,7 @@ function buildStreamCallbacks(
       scrollToBottom(true)
     },
     onAnswer: (structured, trace, meta) => {
+      clearPendingRun()
       targetMsg.streamedText = ''
       targetMsg.structured = structured
       targetMsg.content = structured.summary
@@ -845,6 +1338,7 @@ function buildStreamCallbacks(
         targetMsg.tokenUsage = meta.token_usage
         targetMsg.elapsedMs = meta.elapsed_ms
         targetMsg.cacheHits = meta.cache_hits
+        targetMsg.recalledMemories = meta.recalled_memories
       }
       targetMsg.status = 'done'
       agentHealth.value = agentHealth.value || {
@@ -930,6 +1424,8 @@ async function submitQuestion(presetText?: string) {
         context: {
           city: props.city || '北京',
           activeTab: props.activeTab,
+          userId: getOrCreateAgentUserId(),
+          userLocation: activeCityLocation.value || undefined,
         },
       },
       buildStreamCallbacks(targetMsg, controller),
@@ -940,6 +1436,236 @@ async function submitQuestion(presetText?: string) {
       activeAbortController = null
     }
     generating.value = false
+  }
+}
+
+async function ensureDistrictsLoaded(cityName: string) {
+  const c = (cityName || '北京').trim() || '北京'
+  if (cityDistrictsCache.value[c]?.length) return
+  const list = await getCityDistricts(c)
+  if (list.length > 0) {
+    cityDistrictsCache.value = { ...cityDistrictsCache.value, [c]: list }
+  }
+}
+
+function toggleClarOption(val: string, allowMultiple: boolean) {
+  if (allowMultiple) {
+    if (clarSelectedOptions.value.includes(val)) {
+      clarSelectedOptions.value = clarSelectedOptions.value.filter((x) => x !== val)
+    } else {
+      clarSelectedOptions.value = [...clarSelectedOptions.value, val]
+    }
+    return
+  }
+  clarSelectedOptions.value = clarSelectedOptions.value.includes(val) ? [] : [val]
+}
+
+function reopenClarificationModal(msg: AgentMessage) {
+  activeClarificationMsgId.value = msg.id
+  clarSelectedOptions.value = []
+  clarCustomInput.value = ''
+  clarificationModalOpen.value = true
+}
+
+async function reopenLocationModal(msg: AgentMessage) {
+  activeLocationMsgId.value = msg.id
+  locError.value = ''
+  locSelectedDistrict.value = activeCityLocation.value?.district || ''
+  locCustomArea.value = activeCityLocation.value?.area || ''
+  const targetCity = msg.interrupt?.location_prompt?.city || props.city || '北京'
+  await ensureDistrictsLoaded(targetCity)
+  locationModalOpen.value = true
+}
+
+async function openManualLocationModal() {
+  activeLocationMsgId.value = ''
+  locError.value = ''
+  locSelectedDistrict.value = activeCityLocation.value?.district || ''
+  locCustomArea.value = activeCityLocation.value?.area || ''
+  await ensureDistrictsLoaded(props.city || '北京')
+  locationModalOpen.value = true
+}
+
+function closeLocationModal() {
+  locationModalOpen.value = false
+  locError.value = ''
+}
+
+function selectDistrictChip(dist: string) {
+  locSelectedDistrict.value = locSelectedDistrict.value === dist ? '' : dist
+  locError.value = ''
+}
+
+function clearManualLocation() {
+  clearSavedAgentLocation()
+  savedLocation.value = null
+  locSelectedDistrict.value = ''
+  locCustomArea.value = ''
+  locationModalOpen.value = false
+}
+
+async function _resumeWithStream(
+  msg: AgentMessage,
+  req: Parameters<typeof resumeAgentReply>[0],
+  stageLabel: string,
+  resolution: 'approved' | 'edited' | 'rejected'
+) {
+  msg.interruptResolution = resolution
+  msg.status = 'streaming'
+  msg.stageLabel = stageLabel
+  generating.value = true
+  await scrollToBottom(true)
+
+  const controller = new AbortController()
+  activeAbortController = controller
+  try {
+    await resumeAgentReply(req, buildStreamCallbacks(msg, controller), controller.signal)
+  } finally {
+    if (activeAbortController === controller) {
+      activeAbortController = null
+    }
+    generating.value = false
+  }
+}
+
+async function submitClarification(confirmed: boolean, target?: AgentMessage) {
+  const msg = target || activeClarificationMsg.value
+  if (!msg?.interrupt || generating.value) return
+  if (confirmed && !canSubmitClarification.value) return
+
+  const payload = msg.interrupt
+  const selected = confirmed ? [...clarSelectedOptions.value] : []
+  const custom = confirmed ? clarCustomInput.value.trim() : ''
+  clarificationModalOpen.value = false
+
+  await _resumeWithStream(
+    msg,
+    {
+      run_id: payload.run_id,
+      decision: confirmed ? 'clarify' : 'reject',
+      selected_options: selected,
+      custom_input: custom || undefined,
+      idempotencyKey: `resume-${payload.run_id}-${payload.step}-${confirmed ? 'clarify' : 'reject'}`,
+    },
+    confirmed ? '已补充偏好，正在为你精准检索...' : '正在为你做综合推荐...',
+    confirmed ? 'approved' : 'rejected'
+  )
+}
+
+async function submitLocationInterrupt(loc: AgentUserLocation, msgOverride?: AgentMessage) {
+  const msg = msgOverride || activeLocationMsg.value
+  if (!msg?.interrupt || generating.value) return
+  const payload = msg.interrupt
+  locationModalOpen.value = false
+
+  await _resumeWithStream(
+    msg,
+    {
+      run_id: payload.run_id,
+      decision: 'provide_location',
+      location: loc,
+      idempotencyKey: `resume-${payload.run_id}-${payload.step}-loc`,
+    },
+    `已定位至${loc.district || loc.area || loc.city || '目标区域'}，正在规划推荐...`,
+    'approved'
+  )
+}
+
+async function declineLocationInterrupt(msgOverride?: AgentMessage) {
+  const msg = msgOverride || activeLocationMsg.value
+  if (!msg?.interrupt || generating.value) return
+  const payload = msg.interrupt
+  locationModalOpen.value = false
+
+  await _resumeWithStream(
+    msg,
+    {
+      run_id: payload.run_id,
+      decision: 'reject',
+      idempotencyKey: `resume-${payload.run_id}-${payload.step}-loc-reject`,
+    },
+    '按全城综合规划中...',
+    'rejected'
+  )
+}
+
+async function confirmLocationSelection() {
+  const district = locSelectedDistrict.value.trim()
+  const area = locCustomArea.value.trim()
+  if (!district && !area) return
+
+  const targetCity = locationModalCity.value
+  const draftLoc: AgentUserLocation = {
+    city: targetCity,
+    district: district || undefined,
+    area: area || undefined,
+    source: district && !area ? 'district_pick' : 'manual',
+  }
+  const resolved = (await resolveAgentLocation(draftLoc)) || draftLoc
+  if (locRemember.value) {
+    saveAgentLocation(resolved)
+    savedLocation.value = resolved
+  }
+
+  if (activeLocationMsg.value) {
+    await submitLocationInterrupt(resolved, activeLocationMsg.value)
+  } else {
+    locationModalOpen.value = false
+  }
+}
+
+async function requestBrowserGeolocation() {
+  locError.value = ''
+  if (typeof window === 'undefined' || !('geolocation' in navigator)) {
+    locError.value = '当前浏览器不支持地理定位，请直接点选下方城区或输入商圈。'
+    return
+  }
+  if (!window.isSecureContext) {
+    locError.value = '当前为 HTTP 非安全页面，浏览器限制自动 GPS 定位；请直接点选下方城区或输入商圈/地标。'
+    return
+  }
+
+  locating.value = true
+  try {
+    const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(resolve, reject, {
+        enableHighAccuracy: false,
+        timeout: 8000,
+        maximumAge: 300000,
+      })
+    })
+    const resolved = await resolveAgentLocation({
+      city: locationModalCity.value,
+      lat: pos.coords.latitude,
+      lon: pos.coords.longitude,
+      source: 'geolocation',
+    })
+    if (!resolved || (!resolved.district && !resolved.area)) {
+      locError.value = '已获取坐标但未能匹配到具体城区，请手动点选城区或输入商圈。'
+      return
+    }
+    locSelectedDistrict.value = resolved.district || ''
+    locCustomArea.value = resolved.area || ''
+    if (locRemember.value) {
+      saveAgentLocation(resolved)
+      savedLocation.value = resolved
+    }
+    if (activeLocationMsg.value) {
+      await submitLocationInterrupt(resolved, activeLocationMsg.value)
+    } else {
+      locationModalOpen.value = false
+    }
+  } catch (err: any) {
+    const code = err?.code
+    if (code === 1) {
+      locError.value = '你拒绝了浏览器定位权限，请在下方直接选择城区或输入商圈。'
+    } else if (code === 3) {
+      locError.value = '浏览器定位超时，请在下方直接选择城区或输入商圈。'
+    } else {
+      locError.value = '未能获取浏览器位置，请在下方直接选择城区或输入商圈。'
+    }
+  } finally {
+    locating.value = false
   }
 }
 
@@ -977,6 +1703,7 @@ async function handleInterruptDecision(msg: AgentMessage, action: 'approve' | 'r
         run_id: payload.run_id,
         decision,
         edited_args: editedArgs,
+        idempotencyKey: `resume-${payload.run_id}-${payload.step}-${decision}`,
       },
       buildStreamCallbacks(msg, controller),
       controller.signal
@@ -998,6 +1725,7 @@ function onWindowKeydown(e: KeyboardEvent) {
 watch(open, async (isOpen) => {
   if (isOpen) {
     refreshHealth()
+    await restorePendingRunIfNeeded()
     window.addEventListener('keydown', onWindowKeydown)
     await nextTick()
     inputRef.value?.focus()
@@ -1010,6 +1738,7 @@ watch(open, async (isOpen) => {
 
 onMounted(() => {
   refreshHealth()
+  restorePendingRunIfNeeded()
 })
 
 onUnmounted(() => {

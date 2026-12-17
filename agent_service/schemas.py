@@ -7,6 +7,36 @@ from pydantic import BaseModel, Field
 PolicyAction = Literal["allow", "deny", "require_approval"]
 RiskLevel = Literal["low", "medium", "high"]
 ApprovalStatus = Literal["approved", "edited", "rejected"]
+InterruptKind = Literal["tool_approval", "clarification", "location_request"]
+
+
+class UserLocation(BaseModel):
+    city: Optional[str] = None
+    district: Optional[str] = None
+    area: Optional[str] = None
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    source: Optional[Literal["geolocation", "district_pick", "manual"]] = None
+    label: Optional[str] = None
+
+
+class LocationResolveRequest(BaseModel):
+    city: Optional[str] = None
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    district: Optional[str] = None
+    area: Optional[str] = None
+    source: Optional[Literal["geolocation", "district_pick", "manual"]] = None
+
+
+class RetrievalSearchRequest(BaseModel):
+    query: str = Field(..., min_length=1)
+    city: str = "北京"
+    district: Optional[str] = None
+    is_free: Optional[bool] = None
+    user_id: Optional[str] = None
+    top_k: int = Field(default=6, ge=1, le=20)
+    mode: Literal["agentic", "hybrid", "bm25", "vector"] = "agentic"
 
 
 class ChatHistoryItem(BaseModel):
@@ -19,12 +49,16 @@ class AgentChatContext(BaseModel):
     activeTab: Optional[str] = None
     pageSummary: Optional[str] = None
     filters: Optional[dict[str, Any]] = None
+    userId: Optional[str] = None
+    sessionId: Optional[str] = None
+    userLocation: Optional[UserLocation] = None
 
 
 class AgentChatRequest(BaseModel):
     message: str = Field(..., min_length=1, description="用户当前输入问题")
     history: list[ChatHistoryItem] = Field(default_factory=list)
     context: AgentChatContext = Field(default_factory=AgentChatContext)
+    clientRequestId: Optional[str] = None
 
 
 class RecommendedEvent(BaseModel):
@@ -65,23 +99,53 @@ class ReActStep(BaseModel):
     approval_status: Optional[ApprovalStatus] = None
     cache_hit: bool = False
     duration_ms: int = 0
+    error_code: Optional[str] = None
+    replayed: bool = False
+
+
+class ClarificationOption(BaseModel):
+    label: str
+    description: Optional[str] = None
+    value: Optional[str] = None
+
+
+class ClarificationPayload(BaseModel):
+    question: str
+    reason: str = ""
+    options: list[ClarificationOption] = Field(default_factory=list)
+    allow_multiple: bool = False
+    allow_custom_input: bool = True
+    input_placeholder: str = "或直接输入你的具体需求..."
+
+
+class LocationRequestPayload(BaseModel):
+    city: str = "北京"
+    reason: str = ""
+    suggested_districts: list[str] = Field(default_factory=list)
 
 
 class InterruptPayload(BaseModel):
     run_id: str
     step: int
+    kind: InterruptKind = "tool_approval"
     tool_name: str
     tool_args: dict[str, Any] = Field(default_factory=dict)
     risk_level: RiskLevel = "medium"
     reason: str
     editable_fields: list[str] = Field(default_factory=list)
+    clarification: Optional[ClarificationPayload] = None
+    location_prompt: Optional[LocationRequestPayload] = None
 
 
 class AgentResumeRequest(BaseModel):
     run_id: str = Field(..., min_length=1)
-    decision: Literal["approve", "edit", "reject"]
+    decision: Literal["approve", "edit", "reject", "clarify", "provide_location"]
     edited_args: Optional[dict[str, Any]] = None
     comment: Optional[str] = None
+    selected_options: Optional[list[str]] = None
+    custom_input: Optional[str] = None
+    location: Optional[UserLocation] = None
+    idempotencyKey: Optional[str] = None
 
 
 class AgentSyncResponse(BaseModel):
@@ -93,3 +157,6 @@ class AgentSyncResponse(BaseModel):
     token_usage: dict[str, int] = Field(default_factory=dict)
     elapsed_ms: int = 0
     cache_hits: int = 0
+    run_id: str = ""
+    trace_id: str = ""
+    recalled_memories: int = 0

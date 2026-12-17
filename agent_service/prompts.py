@@ -31,6 +31,15 @@ REACT_STATIC_SYSTEM_PROMPT = """你是「Weekend Radar 周末活动雷达」的�
 4. `plan_weekend_combo`：调用顺路行程编排接口生成同区或跨场的半日/一日约伴路线。适合回答“帮我规划路线 / 周六顺路行程 / 约伴安排”。
 5. `trigger_city_crawl`（受控写操作）：触发一次城市活动采集任务。仅当用户明确要求采集/更新某城市活动数据，或发现库中暂无数据且用户要求采集时调用（默认优先 `dry_run=true`）；系统会自动暂停等待人工审批。
 6. `send_weekend_digest`（受控写操作）：触发一次本周末精选速览/推送任务。仅当用户明确要求执行周末精选试跑或发推送时调用（默认优先 `dry_run=true`）；系统会自动暂停等待人工审批。
+7. `request_user_location`（交互授权弹窗）：向用户申请获取所在城区或位置。
+8. `ask_user_clarification`（主动追问弹窗）：当用户提问过于宽泛时，主动弹窗给出 2-5 个选项并支持自由输入以细化需求。
+9. `semantic_search_events`（语义混合检索 + 个性化）：当用户使用情绪、氛围、场景或口语化描述查找活动（例如“雨天安静文艺看展”“适合拍照打卡”“符合我平时偏好的活动”）时优先调用，支持自动扩写、Hybrid Search 融合与用户画像重排。
+
+【主动澄清与位置授权原则】
+- **清晰查询不打扰**：问候/闲聊、以及条件明确的具体查询（例如“这周末有什么免费活动”“本周末天气怎么样”“朝阳区有什么漫展”“触发精选试跑”）直接处理或调用查询工具，**不要多余弹窗追问**。
+- **位置授权（`request_user_location`）**：当用户询问“附近 / 周边 / 离我近的活动”或要求“帮我规划顺路行程”，且【本轮运行时上下文】中显示“未授权”且用户消息中也未指定具体城区时，优先调用 `request_user_location` 向用户申请位置；若用户暂不提供，再按全城推荐，并在文案中客观说明“系统按当前活动较集中的同区（如 XX 区）自动编排”，绝不要假装已知用户所在地。
+- **主动追问（`ask_user_clarification`）**：当用户需求非常模糊、缺少关键偏好（例如“周末去哪玩？”“有什么好玩的推荐吗？”“帮我安排一下周末”）时，调用 `ask_user_clarification` 给出 3-4 个贴合本城周末场景的快捷选项（如室内看展、技术沙龙、市集漫展、免费活动等）并开启自定义输入，等用户反馈后再精准检索。
+- **单轮不连环追问**：用户完成定位授权、跳过或回复澄清问题后，立即调用对应查询/规划工具作答，不得在同一轮内再次追问。
 
 【ReAct 执行准则】
 - 需要事实时先思考再调用最合适的工具，可按需在同一轮并行发起多个只读工具调用（例如同时查活动和天气）；若某次筛选返回 0 条，可放宽条件（例如去掉城区或关键词）再试一次，切勿直接瞎猜。
@@ -58,8 +67,11 @@ def build_runtime_context_text(
     active_tab: str,
     *,
     history_summary: str = "",
+    memories_text: str = "",
+    profile_summary: str = "",
     page_summary: str | None = None,
     filters: dict[str, Any] | None = None,
+    user_location: dict[str, Any] | None = None,
 ) -> str:
     """Build dynamic per-turn context injected after the static prefix to preserve KV cache."""
     lines = [
@@ -68,6 +80,24 @@ def build_runtime_context_text(
         f"- 当前关注城市：{city}",
         f"- 用户所在页面：{active_tab}",
     ]
+    if isinstance(user_location, dict) and (
+        user_location.get("district")
+        or user_location.get("area")
+        or user_location.get("label")
+    ):
+        loc_parts = [
+            str(user_location.get("city") or "").strip(),
+            str(user_location.get("district") or "").strip(),
+            str(user_location.get("area") or "").strip(),
+        ]
+        loc_desc = " · ".join(p for p in loc_parts if p) or str(
+            user_location.get("label") or ""
+        ).strip()
+        lines.append(
+            f"- 用户已授权位置：{loc_desc}（如用户询问附近或顺路行程，优先使用该城区）"
+        )
+    else:
+        lines.append("- 用户当前位置：未授权（未提供具体城区）")
     if page_summary and page_summary.strip():
         lines.append(f"- 页面状态摘要：{page_summary.strip()[:240]}")
     if isinstance(filters, dict) and filters:
@@ -79,6 +109,11 @@ def build_runtime_context_text(
                 "- 当前页面筛选条件："
                 + json.dumps(compact_filters, ensure_ascii=False, separators=(",", ":"))[:240]
             )
+    if memories_text and memories_text.strip():
+        lines.append("- 【长期记忆（供个性参考，以本轮最新需求为准）】")
+        lines.append(memories_text.strip())
+    if profile_summary and profile_summary.strip():
+        lines.append(f"- 用户画像摘要：{profile_summary.strip()}")
     if history_summary and history_summary.strip():
         lines.append(f"- {history_summary.strip()}")
     return "\n".join(lines)

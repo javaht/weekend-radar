@@ -1,0 +1,285 @@
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import re
+from typing import Any, Optional, Protocol
+
+import httpx
+import numpy as np
+
+from ..config import AgentSettings, is_local_or_private_host, load_agent_settings, normalize_openai_base_url
+
+_CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_+-]*", re.IGNORECASE)
+
+# 轻量语义同义词锚点：在本地哈希向量与 FTS5 索引词中做一致展开，提升口语表达召回
+_SYNONYM_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("sem_free", ("免费", "0元", "免票", "不要钱", "公益")),
+    ("sem_exhibition", ("展览", "美术馆", "艺术展", "艺术", "画展", "摄影展", "摄影", "博物馆", "看展", "文艺")),
+    ("sem_tech", ("技术", "ai", "开发者", "开源", "沙龙", "大模型", "算法", "编程", "程序员", "meetup", "黑客松", "llm")),
+    ("sem_indoor", ("室内", "雨天", "下雨", "避雨", "躲雨", "馆内", "冷天", "保暖", "美术馆", "博物馆", "剧场", "展厅", "沙龙", "书店")),
+    ("sem_anime", ("漫展", "二次元", "动漫", "cos", "同人", "谷子", "acg")),
+    ("sem_market", ("市集", "文创", "手作", "逛街", "集市", "快闪", "摊位")),
+    ("sem_show", ("演出", "音乐会", "话剧", "脱口秀", "livehouse", "戏剧", "音乐", "戏剧", "喜剧")),
+    ("sem_photo", ("拍照", "打卡", "出片", "潮流", "文艺", "小众", "安静", "美学")),
+    ("sem_family", ("亲子", "带娃", "儿童", "家庭", "小朋友", "研学")),
+    ("sem_outdoor", ("户外", "露营", "徒步", "公园", "草坪", "市郊", "骑行", "跑步")),
+)
+
+
+class EmbeddingProvider(Protocol):
+    dimension: int
+    provider_name: str
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]: ...
+
+    async def embed_query(self, text: str) -> list[float]: ...
+
+
+def tokenize_chinese_and_english(
+    text: str,
+    *,
+    expand_synonyms: bool = True,
+    include_unigrams: bool = True,
+) -> list[str]:
+    """Tokenize Chinese/English text into unigrams, bigrams, trigrams, ASCII words, and synonym anchors."""
+    clean = (text or "").strip().lower()
+    if not clean:
+        return []
+
+    tokens: list[str] = []
+    for span in _CJK_SPAN_RE.findall(clean):
+        n = len(span)
+        if include_unigrams:
+            for ch in span:
+                tokens.append(ch)
+        if n >= 2:
+            for i in range(n - 1):
+                tokens.append(span[i : i + 2])
+        if n >= 3:
+            for i in range(n - 2):
+                tokens.append(span[i : i + 3])
+
+    for tok in _ASCII_TOKEN_RE.findall(clean):
+        if len(tok) >= 2 or tok.isdigit():
+            tokens.append(tok)
+
+    if expand_synonyms:
+        for anchor, kws in _SYNONYM_GROUPS:
+            if any(kw in clean for kw in kws):
+                # Inject semantic anchor twice so local vector projection captures concept similarity
+                tokens.append(anchor)
+                tokens.append(anchor)
+
+    return tokens
+
+
+def tokenize_for_fts(text: str) -> str:
+    """Build space-separated Chinese ngram + ASCII + semantic anchor tokens for SQLite FTS5."""
+    tokens = tokenize_chinese_and_english(
+        text, expand_synonyms=True, include_unigrams=True
+    )
+    # Deduplicate while preserving frequency signal lightly (cap repeats at 2)
+    counts: dict[str, int] = {}
+    out: list[str] = []
+    for t in tokens:
+        cnt = counts.get(t, 0)
+        if cnt < 2:
+            out.append(t)
+            counts[t] = cnt + 1
+    return " ".join(out)
+
+
+def build_event_document(event: dict[str, Any]) -> str:
+    """Construct rich searchable text representation for an event record."""
+    name = str(event.get("name") or "").strip()
+    short_title = str(event.get("short_title") or "").strip()
+    city = str(event.get("city") or "").strip()
+    district = str(event.get("district") or "").strip()
+    venue = str(event.get("venue") or "").strip()
+    category = str(event.get("category") or "").strip()
+    genre = str(event.get("genre") or "").strip()
+    vibe_tags = event.get("vibe_tags") or ""
+    if isinstance(vibe_tags, list):
+        vibe_str = " ".join(str(x) for x in vibe_tags if x)
+    else:
+        vibe_str = str(vibe_tags).strip()
+    ai_comment = str(event.get("ai_comment") or "").strip()
+    note = str(event.get("note") or "").strip()
+    is_free = event.get("is_free")
+    price_text = str(event.get("price_text") or event.get("price") or "").strip()
+    price_label = "免费 免票 0元" if is_free in (True, 1) else price_text
+
+    parts = [
+        name,
+        short_title,
+        f"{city} {district}".strip(),
+        venue,
+        category,
+        genre,
+        vibe_str,
+        price_label,
+        ai_comment,
+        note,
+    ]
+    return " | ".join(p for p in parts if p)
+
+
+def compute_event_hash(event: dict[str, Any]) -> str:
+    """Deterministic SHA-256 content hash for incremental index updates."""
+    doc = build_event_document(event)
+    payload = "|".join(
+        [
+            str(event.get("id") or event.get("event_id") or ""),
+            str(event.get("start_date") or ""),
+            str(event.get("end_date") or ""),
+            str(event.get("url") or ""),
+            doc,
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def _l2_normalize(vec: np.ndarray) -> list[float]:
+    norm = float(np.linalg.norm(vec))
+    if norm <= 1e-12:
+        # Non-zero fallback unit vector so vec0 never divides by zero
+        out = np.zeros_like(vec, dtype=np.float32)
+        if len(out) > 0:
+            out[0] = 1.0
+        return out.tolist()
+    return (vec / norm).astype(np.float32).tolist()
+
+
+class LocalHashEmbeddingProvider:
+    """Zero-dependency signed-hash semantic embedding provider backed by numpy."""
+
+    def __init__(self, dimension: int = 256) -> None:
+        self.dimension = max(32, int(dimension))
+        self.provider_name = "local-hash"
+
+    def _embed_one(self, text: str) -> list[float]:
+        tokens = tokenize_chinese_and_english(
+            text, expand_synonyms=True, include_unigrams=True
+        )
+        vec = np.zeros(self.dimension, dtype=np.float32)
+        if not tokens:
+            return _l2_normalize(vec)
+
+        tf: dict[str, int] = {}
+        for tok in tokens:
+            tf[tok] = tf.get(tok, 0) + 1
+
+        for tok, count in tf.items():
+            # Longer n-grams and semantic anchors carry higher salience
+            length_bonus = 1.8 if tok.startswith("sem_") else (1.4 if len(tok) >= 2 else 0.7)
+            weight = (1.0 + math.log(count)) * length_bonus
+            digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+            raw_int = int.from_bytes(digest, "little", signed=False)
+            bucket = raw_int % self.dimension
+            sign = 1.0 if ((raw_int >> 63) & 1) == 0 else -1.0
+            vec[bucket] += sign * weight
+
+        return _l2_normalize(vec)
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        return [self._embed_one(t) for t in texts]
+
+    async def embed_query(self, text: str) -> list[float]:
+        return self._embed_one(text)
+
+
+class OpenAICompatibleEmbeddingProvider:
+    """OpenAI-compatible /v1/embeddings provider with automatic LocalHash fallback."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        *,
+        dimension: Optional[int] = None,
+        timeout: float = 15.0,
+        client: Optional[httpx.AsyncClient] = None,
+        fallback: Optional[LocalHashEmbeddingProvider] = None,
+    ) -> None:
+        self._base_url = normalize_openai_base_url(base_url)
+        self._api_key = (api_key or "").strip()
+        self._model = (model or "text-embedding-3-small").strip()
+        self._client = client
+        self._timeout = max(3.0, float(timeout))
+        self.dimension = int(dimension or 1536)
+        self._fallback = fallback or LocalHashEmbeddingProvider(dimension=self.dimension)
+        self.provider_name = f"openai-compatible:{self._model}"
+
+    def _headers(self) -> dict[str, str]:
+        hdrs = {"Content-Type": "application/json"}
+        if self._api_key:
+            hdrs["Authorization"] = f"Bearer {self._api_key}"
+        return hdrs
+
+    async def _call_remote(self, texts: list[str]) -> list[list[float]]:
+        url = f"{self._base_url}/embeddings"
+        body: dict[str, Any] = {"model": self._model, "input": texts}
+        if self.dimension and "text-embedding-3" in self._model:
+            body["dimensions"] = self.dimension
+
+        if self._client is not None:
+            resp = await self._client.post(url, json=body, headers=self._headers())
+            resp.raise_for_status()
+            data = resp.json()
+        else:
+            trust_env = not is_local_or_private_host(self._base_url)
+            async with httpx.AsyncClient(
+                trust_env=trust_env, timeout=self._timeout
+            ) as local_client:
+                resp = await local_client.post(url, json=body, headers=self._headers())
+                resp.raise_for_status()
+                data = resp.json()
+
+        rows = sorted(data.get("data") or [], key=lambda r: int(r.get("index", 0)))
+        if len(rows) != len(texts):
+            raise ValueError("Embedding response count mismatch")
+
+        vectors: list[list[float]] = []
+        for row in rows:
+            arr = np.asarray(row["embedding"], dtype=np.float32)
+            self.dimension = int(arr.shape[0])
+            vectors.append(_l2_normalize(arr))
+        return vectors
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        try:
+            return await self._call_remote(texts)
+        except Exception:
+            self._fallback = LocalHashEmbeddingProvider(dimension=self.dimension)
+            return await self._fallback.embed_texts(texts)
+
+    async def embed_query(self, text: str) -> list[float]:
+        vecs = await self.embed_texts([text])
+        return vecs[0] if vecs else [0.0] * self.dimension
+
+
+def create_embedding_provider(settings: Optional[AgentSettings] = None) -> EmbeddingProvider:
+    """Create remote OpenAI-compatible provider when configured, else LocalHashEmbeddingProvider."""
+    emb_model = os.environ.get("AGENT_EMBEDDING_MODEL", "").strip()
+    dim_raw = os.environ.get("AGENT_EMBEDDING_DIM", "").strip()
+    if emb_model:
+        cfg = settings or load_agent_settings()
+        base_url = os.environ.get("AGENT_EMBEDDING_BASE_URL", "").strip() or cfg.base_url
+        api_key = os.environ.get("AGENT_EMBEDDING_API_KEY", "").strip() or cfg.api_key
+        dim = int(dim_raw) if dim_raw.isdigit() else 1536
+        if base_url:
+            return OpenAICompatibleEmbeddingProvider(
+                base_url=base_url,
+                api_key=api_key,
+                model=emb_model,
+                dimension=dim,
+            )
+
+    local_dim = int(dim_raw) if dim_raw.isdigit() else 256
+    return LocalHashEmbeddingProvider(dimension=local_dim)

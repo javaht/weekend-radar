@@ -15,6 +15,8 @@ export interface AgentToolTrace {
   approval_status?: 'approved' | 'edited' | 'rejected' | null
   cache_hit?: boolean
   duration_ms?: number
+  error_code?: string
+  replayed?: boolean
 }
 
 export interface AgentTokenUsage {
@@ -33,6 +35,9 @@ export interface AgentAnswerMeta {
   token_usage?: AgentTokenUsage
   elapsed_ms?: number
   cache_hits?: number
+  run_id?: string
+  trace_id?: string
+  recalled_memories?: number
 }
 
 export interface AgentRecommendedEvent {
@@ -52,14 +57,48 @@ export interface AgentStructuredAnswer {
   follow_up_questions: string[]
 }
 
+export interface AgentUserLocation {
+  city?: string
+  district?: string
+  area?: string
+  lat?: number
+  lon?: number
+  source?: 'geolocation' | 'district_pick' | 'manual'
+  label?: string
+}
+
+export interface AgentClarificationOption {
+  label: string
+  description?: string
+  value?: string
+}
+
+export interface AgentClarificationPayload {
+  question: string
+  reason?: string
+  options: AgentClarificationOption[]
+  allow_multiple?: boolean
+  allow_custom_input?: boolean
+  input_placeholder?: string
+}
+
+export interface AgentLocationPromptPayload {
+  city: string
+  reason?: string
+  suggested_districts: string[]
+}
+
 export interface AgentInterruptPayload {
   run_id: string
   step: number
+  kind?: 'tool_approval' | 'clarification' | 'location_request'
   tool_name: string
   tool_args: Record<string, any>
   risk_level: 'low' | 'medium' | 'high'
   reason: string
   editable_fields: string[]
+  clarification?: AgentClarificationPayload | null
+  location_prompt?: AgentLocationPromptPayload | null
 }
 
 export interface AgentGuardrailEvent {
@@ -100,24 +139,33 @@ export interface AgentMessage {
   tokenUsage?: AgentTokenUsage
   elapsedMs?: number
   cacheHits?: number
+  recalledMemories?: number
 }
 
 export interface AgentChatContext {
   city: string
   activeTab?: string
+  userId?: string
+  sessionId?: string
+  userLocation?: AgentUserLocation | null
 }
 
 export interface AgentChatRequest {
   message: string
   history: Array<{ role: AgentRole; content: string }>
   context: AgentChatContext
+  clientRequestId?: string
 }
 
 export interface AgentResumeRequest {
   run_id: string
-  decision: 'approve' | 'edit' | 'reject'
+  decision: 'approve' | 'edit' | 'reject' | 'clarify' | 'provide_location'
   edited_args?: Record<string, any>
   comment?: string
+  selected_options?: string[]
+  custom_input?: string
+  location?: AgentUserLocation
+  idempotencyKey?: string
 }
 
 export interface AgentStreamCallbacks {
@@ -140,6 +188,8 @@ export interface AgentStreamCallbacks {
     approval_status?: 'approved' | 'edited' | 'rejected' | null
     cache_hit?: boolean
     duration_ms?: number
+    error_code?: string
+    replayed?: boolean
   }) => void
   onGuardrail?: (payload: AgentGuardrailEvent) => void
   onInterrupt?: (payload: AgentInterruptPayload, trace: AgentToolTrace[]) => void
@@ -152,9 +202,146 @@ export interface AgentStreamCallbacks {
   onError?: (err: Error) => void
 }
 
+const AGENT_UID_KEY = 'weekend_radar_agent_uid'
+const AGENT_LOCATION_KEY = 'weekend_radar_agent_location'
+
+function resolveAgentUrl(path: string): string {
+  const envBase = ((import.meta as any).env?.VITE_AGENT_API_BASE || '').trim().replace(/\/+$/, '')
+  if (envBase) return `${envBase}${path}`
+  if (typeof window !== 'undefined' && window.location.port === '8000') {
+    return `${window.location.protocol}//${window.location.hostname}:8001${path}`
+  }
+  return path
+}
+
+export function loadSavedAgentLocation(): AgentUserLocation | null {
+  try {
+    const raw = window.localStorage.getItem(AGENT_LOCATION_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return null
+    if (!parsed.district && !parsed.area && typeof parsed.lat !== 'number') return null
+    return parsed as AgentUserLocation
+  } catch {
+    return null
+  }
+}
+
+export function saveAgentLocation(loc: AgentUserLocation): void {
+  try {
+    window.localStorage.setItem(AGENT_LOCATION_KEY, JSON.stringify(loc))
+  } catch {}
+}
+
+export function clearSavedAgentLocation(): void {
+  try {
+    window.localStorage.removeItem(AGENT_LOCATION_KEY)
+  } catch {}
+}
+
+export async function getCityDistricts(city: string): Promise<string[]> {
+  try {
+    const res = await fetch(
+      resolveAgentUrl(`/api/agent/location/districts?city=${encodeURIComponent(city || '北京')}`),
+      { cache: 'no-store' }
+    )
+    if (!res.ok) return []
+    const data = await res.json()
+    return Array.isArray(data?.districts) ? data.districts : []
+  } catch {
+    return []
+  }
+}
+
+export async function resolveAgentLocation(
+  payload: AgentUserLocation
+): Promise<AgentUserLocation | null> {
+  try {
+    const res = await fetch(resolveAgentUrl('/api/agent/location/resolve'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) return null
+    const data = await res.json()
+    if (!data || typeof data !== 'object') return null
+    return {
+      city: data.city || payload.city,
+      district: data.district || '',
+      area: data.area || '',
+      lat: typeof data.lat === 'number' ? data.lat : payload.lat,
+      lon: typeof data.lon === 'number' ? data.lon : payload.lon,
+      source: data.source || payload.source,
+      label: data.label || '',
+    }
+  } catch {
+    return null
+  }
+}
+
+export function getOrCreateAgentUserId(): string {
+  try {
+    const existing = window.localStorage.getItem(AGENT_UID_KEY)
+    if (existing && existing.trim()) return existing.trim()
+    const fresh = `u-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`
+    window.localStorage.setItem(AGENT_UID_KEY, fresh)
+    return fresh
+  } catch {
+    return 'default'
+  }
+}
+
+export async function getAgentRunState(runId: string): Promise<{
+  run_id: string
+  status: string
+  city?: string
+  user_input?: string
+  interrupt?: AgentInterruptPayload | null
+  trace?: AgentToolTrace[]
+} | null> {
+  if (!runId) return null
+  try {
+    const res = await fetch(resolveAgentUrl(`/api/agent/runs/${encodeURIComponent(runId)}`), {
+      cache: 'no-store',
+    })
+    if (!res.ok) return null
+    return await res.json()
+  } catch {
+    return null
+  }
+}
+
+export async function getAgentMemories(userId: string): Promise<any[]> {
+  try {
+    const res = await fetch(
+      resolveAgentUrl(`/api/agent/memory?user_id=${encodeURIComponent(userId || 'default')}`),
+      { cache: 'no-store' }
+    )
+    if (!res.ok) return []
+    const data = await res.json()
+    return Array.isArray(data?.items) ? data.items : []
+  } catch {
+    return []
+  }
+}
+
+export async function deleteAgentMemory(userId: string, memoryId: string): Promise<boolean> {
+  try {
+    const res = await fetch(
+      resolveAgentUrl(
+        `/api/agent/memory/${encodeURIComponent(memoryId)}?user_id=${encodeURIComponent(userId || 'default')}`
+      ),
+      { method: 'DELETE' }
+    )
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
 export async function getAgentHealth(): Promise<AgentHealthResponse | null> {
   try {
-    const res = await fetch('/api/agent/health', { cache: 'no-store' })
+    const res = await fetch(resolveAgentUrl('/api/agent/health'), { cache: 'no-store' })
     if (!res.ok) return null
     const data = await res.json()
     return data && data.ok ? (data as AgentHealthResponse) : null
@@ -281,6 +468,8 @@ async function _consumeAgentSse(
           approval_status: payload?.approval_status,
           cache_hit: Boolean(payload?.cache_hit),
           duration_ms: typeof payload?.duration_ms === 'number' ? payload.duration_ms : 0,
+          error_code: payload?.error_code ? String(payload.error_code) : undefined,
+          replayed: Boolean(payload?.replayed),
         })
       } else if (evType === 'guardrail') {
         callbacks.onGuardrail?.({
@@ -304,6 +493,10 @@ async function _consumeAgentSse(
             token_usage: payload?.token_usage,
             elapsed_ms: typeof payload?.elapsed_ms === 'number' ? payload.elapsed_ms : undefined,
             cache_hits: typeof payload?.cache_hits === 'number' ? payload.cache_hits : undefined,
+            run_id: payload?.run_id ? String(payload.run_id) : undefined,
+            trace_id: payload?.trace_id ? String(payload.trace_id) : undefined,
+            recalled_memories:
+              typeof payload?.recalled_memories === 'number' ? payload.recalled_memories : undefined,
           }
         )
       } else if (evType === 'error') {
@@ -345,7 +538,7 @@ export async function streamAgentReply(
   callbacks: AgentStreamCallbacks,
   signal?: AbortSignal
 ): Promise<void> {
-  return _consumeAgentSse('/api/agent/chat', req, callbacks, signal)
+  return _consumeAgentSse(resolveAgentUrl('/api/agent/chat'), req, callbacks, signal)
 }
 
 export async function resumeAgentReply(
@@ -353,5 +546,5 @@ export async function resumeAgentReply(
   callbacks: AgentStreamCallbacks,
   signal?: AbortSignal
 ): Promise<void> {
-  return _consumeAgentSse('/api/agent/resume', req, callbacks, signal)
+  return _consumeAgentSse(resolveAgentUrl('/api/agent/resume'), req, callbacks, signal)
 }

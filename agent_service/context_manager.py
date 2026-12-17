@@ -114,8 +114,11 @@ def build_initial_messages(
     weekday: str,
     city: str,
     active_tab: str,
+    memories_text: str = "",
+    profile_summary: str = "",
     page_summary: str | None = None,
     filters: dict[str, Any] | None = None,
+    user_location: dict[str, Any] | None = None,
     max_history_tokens: int = 2200,
 ) -> list[BaseMessage]:
     """Assemble KV-cache friendly messages: static SystemMessage first, dynamic context last."""
@@ -128,8 +131,11 @@ def build_initial_messages(
         city=city,
         active_tab=active_tab,
         history_summary=history_summary,
+        memories_text=memories_text,
+        profile_summary=profile_summary,
         page_summary=page_summary,
         filters=filters,
+        user_location=user_location,
     )
     current_human = HumanMessage(
         content=f"{runtime_ctx}\n\n【用户消息】\n{user_input.strip()}"

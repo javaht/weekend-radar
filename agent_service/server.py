@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 
 import aiosqlite
 from fastapi import FastAPI, HTTPException, Request
@@ -20,9 +20,28 @@ from .graph import (
     run_graph_stream,
     run_graph_sync,
 )
-from .schemas import AgentChatRequest, AgentResumeRequest, AgentSyncResponse
+from .idempotency import IdempotencyStore
+from .location import get_suggested_districts, resolve_location
+from .memory import create_memory_backend
+from .retrieval import (
+    AgenticRAGPipeline,
+    EventIndexStore,
+    HybridRetriever,
+    UserProfileStore,
+    apply_personalization,
+    create_embedding_provider,
+    create_reranker,
+)
+from .schemas import (
+    AgentChatRequest,
+    AgentResumeRequest,
+    AgentSyncResponse,
+    LocationResolveRequest,
+    RetrievalSearchRequest,
+)
 from .tool_cache import ReadOnlyToolCache
 from .tools import build_radar_tools
+from .tracing import TraceStore
 
 
 @asynccontextmanager
@@ -37,15 +56,42 @@ async def lifespan(app: FastAPI):
     app.state.checkpointer = checkpointer
     app.state.checkpoint_conn = conn
     app.state.tool_cache = ReadOnlyToolCache()
+    app.state.memory_backend = create_memory_backend()
+    app.state.idempotency_store = IdempotencyStore()
+    app.state.trace_store = TraceStore()
+    app.state.profile_store = UserProfileStore()
+    app.state.embedding_provider = create_embedding_provider()
+    app.state.event_index = EventIndexStore(embedding_provider=app.state.embedding_provider)
+    app.state.hybrid_retriever = HybridRetriever(app.state.event_index)
+    app.state.reranker = create_reranker()
+    app.state.rag_pipeline = AgenticRAGPipeline(
+        app.state.hybrid_retriever,
+        app.state.reranker,
+        app.state.profile_store,
+    )
+    try:
+        await app.state.event_index.sync_from_radar_db(root / "data" / "radar.sqlite")
+    except Exception:
+        pass
     try:
         yield
     finally:
+        for store_name in (
+            "memory_backend",
+            "idempotency_store",
+            "trace_store",
+            "profile_store",
+            "event_index",
+        ):
+            st = getattr(app.state, store_name, None)
+            if st is not None and hasattr(st, "close"):
+                st.close()
         await conn.close()
 
 
 app = FastAPI(
     title="Weekend Radar LangGraph Agent",
-    version="0.4.0",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -57,6 +103,7 @@ app.add_middleware(
         "http://127.0.0.1:8000",
         "http://localhost:8000",
     ],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|100\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -88,9 +135,11 @@ def _extract_write_token(request: Request) -> str | None:
 
 
 @app.get("/api/agent/health")
-async def health() -> dict:
+async def health(request: Request) -> dict:
     settings = load_agent_settings()
     tools = build_radar_tools(settings.radar_api_base)
+    mem_backend = getattr(request.app.state, "memory_backend", None)
+    event_index = getattr(request.app.state, "event_index", None)
     return {
         "ok": True,
         "engine": "langgraph-react",
@@ -101,10 +150,98 @@ async def health() -> dict:
             "sqlite_checkpointer",
             "context_engineering",
             "cost_latency_optimization",
+            "long_term_memory",
+            "unified_tool_errors",
+            "idempotency_recovery",
+            "end_to_end_tracing",
+            "interactive_clarification",
+            "location_permission",
+            "evaluation_suite",
+            "hybrid_rag_search",
+            "user_profile_personalization",
         ],
+        "memory_backend": mem_backend.backend_name() if mem_backend else "sqlite",
+        "index_docs": event_index.count_docs() if event_index else 0,
         "llm": settings.safe_summary(),
         "tools": [t.name for t in tools],
     }
+
+
+@app.get("/api/agent/profile")
+async def get_user_profile(request: Request, user_id: str = "default") -> dict:
+    store: UserProfileStore = request.app.state.profile_store
+    return store.get_profile(user_id).to_dict()
+
+
+@app.delete("/api/agent/profile")
+async def delete_user_profile(request: Request, user_id: str = "default") -> dict:
+    store: UserProfileStore = request.app.state.profile_store
+    deleted = store.delete_profile(user_id)
+    return {"ok": True, "user_id": user_id, "deleted": deleted}
+
+
+@app.post("/api/agent/retrieval/sync")
+async def sync_retrieval_index(request: Request) -> dict:
+    root = Path(__file__).resolve().parent.parent
+    index: EventIndexStore = request.app.state.event_index
+    stats = await index.sync_from_radar_db(root / "data" / "radar.sqlite")
+    return {"ok": True, **stats}
+
+
+@app.post("/api/agent/retrieval/search")
+async def search_retrieval_index(req: RetrievalSearchRequest, request: Request) -> dict:
+    if req.mode == "agentic":
+        rag: AgenticRAGPipeline = request.app.state.rag_pipeline
+        return await rag.search(
+            query=req.query,
+            city=req.city,
+            district=req.district,
+            is_free=req.is_free,
+            user_id=req.user_id,
+            top_k=req.top_k,
+            use_personalization=bool(req.user_id),
+        )
+    retriever: HybridRetriever = request.app.state.hybrid_retriever
+    results = await retriever.search(
+        req.query,
+        city=req.city,
+        district=req.district or "",
+        is_free=req.is_free,
+        top_k=req.top_k,
+        mode=req.mode,
+    )
+    if req.user_id:
+        profile = request.app.state.profile_store.get_profile(req.user_id)
+        results = apply_personalization(results, profile)
+    return {
+        "ok": True,
+        "city": req.city,
+        "query": req.query,
+        "mode": req.mode,
+        "returned": len(results),
+        "items": [r.to_dict() for r in results],
+    }
+
+
+@app.get("/api/agent/location/districts")
+async def list_city_districts(city: str = "北京") -> dict:
+    clean_city = (city or "北京").strip() or "北京"
+    return {
+        "city": clean_city,
+        "districts": get_suggested_districts(clean_city, limit=12),
+    }
+
+
+@app.post("/api/agent/location/resolve")
+async def resolve_agent_location(req: LocationResolveRequest) -> dict:
+    return resolve_location(
+        city=req.city,
+        lat=req.lat,
+        lon=req.lon,
+        district=req.district,
+        area=req.area,
+        source=req.source,
+    )
 
 
 @app.get("/api/agent/graph")
@@ -123,12 +260,59 @@ async def get_run_checkpoint(run_id: str, request: Request) -> dict:
     return state
 
 
+@app.get("/api/agent/memory")
+async def list_user_memories(
+    request: Request, user_id: str = "default", limit: int = 30
+) -> dict:
+    backend = request.app.state.memory_backend
+    items = await backend.list_memories(user_id, limit=max(1, min(100, limit)))
+    return {
+        "user_id": user_id,
+        "backend": backend.backend_name(),
+        "items": [it.to_dict() for it in items],
+    }
+
+
+@app.delete("/api/agent/memory/{memory_id}")
+async def delete_user_memory(
+    memory_id: str, request: Request, user_id: str = "default"
+) -> dict:
+    backend = request.app.state.memory_backend
+    deleted = await backend.delete_memory(user_id, memory_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="未找到该记忆条目")
+    return {"ok": True, "deleted": memory_id}
+
+
+@app.get("/api/agent/traces")
+async def list_agent_traces(
+    request: Request, limit: int = 20, user_id: Optional[str] = None
+) -> dict:
+    trace_store: TraceStore = request.app.state.trace_store
+    items = trace_store.list_traces(limit=max(1, min(100, limit)), user_id=user_id)
+    return {"items": items}
+
+
+@app.get("/api/agent/traces/{trace_id}")
+async def get_agent_trace(trace_id: str, request: Request) -> dict:
+    trace_store: TraceStore = request.app.state.trace_store
+    item = trace_store.get_trace(trace_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="未找到对应链路追踪记录")
+    return item
+
+
 @app.post("/api/agent/chat")
 async def chat_stream(req: AgentChatRequest, request: Request) -> StreamingResponse:
     settings = load_agent_settings()
     write_token = _extract_write_token(request)
     checkpointer = request.app.state.checkpointer
     tool_cache = request.app.state.tool_cache
+    memory_backend = request.app.state.memory_backend
+    idempotency_store = request.app.state.idempotency_store
+    trace_store = request.app.state.trace_store
+    profile_store = request.app.state.profile_store
+    rag_pipeline = request.app.state.rag_pipeline
 
     async def event_generator() -> AsyncGenerator[str, None]:
         if settings.needs_api_key:
@@ -137,7 +321,12 @@ async def chat_stream(req: AgentChatRequest, request: Request) -> StreamingRespo
             return
 
         llm = create_chat_model(settings)
-        tools = build_radar_tools(settings.radar_api_base, write_token=write_token)
+        tools = build_radar_tools(
+            settings.radar_api_base,
+            write_token=write_token,
+            rag_pipeline=rag_pipeline,
+            user_id=req.context.userId or "default",
+        )
         try:
             async for ev in run_graph_stream(
                 req,
@@ -149,6 +338,10 @@ async def chat_stream(req: AgentChatRequest, request: Request) -> StreamingRespo
                 max_wall_time=settings.max_wall_time,
                 context_max_tokens=settings.context_max_tokens,
                 tool_cache=tool_cache,
+                memory_backend=memory_backend,
+                idempotency_store=idempotency_store,
+                trace_store=trace_store,
+                profile_store=profile_store,
             ):
                 ev_type = str(ev.get("type") or "message")
                 yield _format_sse(ev_type, ev)
@@ -174,7 +367,10 @@ async def chat_sync(req: AgentChatRequest, request: Request) -> AgentSyncRespons
         raise HTTPException(status_code=400, detail=_missing_key_message(settings))
     llm = create_chat_model(settings)
     tools = build_radar_tools(
-        settings.radar_api_base, write_token=_extract_write_token(request)
+        settings.radar_api_base,
+        write_token=_extract_write_token(request),
+        rag_pipeline=request.app.state.rag_pipeline,
+        user_id=req.context.userId or "default",
     )
     try:
         return await run_graph_sync(
@@ -187,6 +383,10 @@ async def chat_sync(req: AgentChatRequest, request: Request) -> AgentSyncRespons
             max_wall_time=settings.max_wall_time,
             context_max_tokens=settings.context_max_tokens,
             tool_cache=request.app.state.tool_cache,
+            memory_backend=request.app.state.memory_backend,
+            idempotency_store=request.app.state.idempotency_store,
+            trace_store=request.app.state.trace_store,
+            profile_store=request.app.state.profile_store,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=_format_agent_error(exc))
@@ -196,8 +396,18 @@ async def chat_sync(req: AgentChatRequest, request: Request) -> AgentSyncRespons
 async def resume_stream(resume_req: AgentResumeRequest, request: Request) -> StreamingResponse:
     settings = load_agent_settings()
     write_token = _extract_write_token(request)
+    if not resume_req.idempotencyKey:
+        hdr_key = (request.headers.get("idempotency-key") or "").strip()
+        if hdr_key:
+            resume_req.idempotencyKey = hdr_key
+
     checkpointer = request.app.state.checkpointer
     tool_cache = request.app.state.tool_cache
+    memory_backend = request.app.state.memory_backend
+    idempotency_store = request.app.state.idempotency_store
+    trace_store = request.app.state.trace_store
+    profile_store = request.app.state.profile_store
+    rag_pipeline = request.app.state.rag_pipeline
 
     async def event_generator() -> AsyncGenerator[str, None]:
         if settings.needs_api_key:
@@ -206,7 +416,11 @@ async def resume_stream(resume_req: AgentResumeRequest, request: Request) -> Str
             return
 
         llm = create_chat_model(settings)
-        tools = build_radar_tools(settings.radar_api_base, write_token=write_token)
+        tools = build_radar_tools(
+            settings.radar_api_base,
+            write_token=write_token,
+            rag_pipeline=rag_pipeline,
+        )
         try:
             async for ev in resume_graph_stream(
                 resume_req,
@@ -214,6 +428,10 @@ async def resume_stream(resume_req: AgentResumeRequest, request: Request) -> Str
                 tools=tools,
                 checkpointer=checkpointer,
                 tool_cache=tool_cache,
+                memory_backend=memory_backend,
+                idempotency_store=idempotency_store,
+                trace_store=trace_store,
+                profile_store=profile_store,
             ):
                 ev_type = str(ev.get("type") or "message")
                 yield _format_sse(ev_type, ev)
@@ -237,9 +455,15 @@ async def resume_sync(resume_req: AgentResumeRequest, request: Request) -> Agent
     settings = load_agent_settings()
     if settings.needs_api_key:
         raise HTTPException(status_code=400, detail=_missing_key_message(settings))
+    if not resume_req.idempotencyKey:
+        hdr_key = (request.headers.get("idempotency-key") or "").strip()
+        if hdr_key:
+            resume_req.idempotencyKey = hdr_key
     llm = create_chat_model(settings)
     tools = build_radar_tools(
-        settings.radar_api_base, write_token=_extract_write_token(request)
+        settings.radar_api_base,
+        write_token=_extract_write_token(request),
+        rag_pipeline=request.app.state.rag_pipeline,
     )
     try:
         return await resume_graph_sync(
@@ -248,6 +472,10 @@ async def resume_sync(resume_req: AgentResumeRequest, request: Request) -> Agent
             tools=tools,
             checkpointer=request.app.state.checkpointer,
             tool_cache=request.app.state.tool_cache,
+            memory_backend=request.app.state.memory_backend,
+            idempotency_store=request.app.state.idempotency_store,
+            trace_store=request.app.state.trace_store,
+            profile_store=request.app.state.profile_store,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=_format_agent_error(exc))
