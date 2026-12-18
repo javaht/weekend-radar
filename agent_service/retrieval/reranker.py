@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Optional, Protocol
 
 import httpx
 
-from ..config import is_local_or_private_host, normalize_openai_base_url
+from ..config import (
+    is_local_or_private_host,
+    load_embedding_settings,
+    normalize_embedding_base_url,
+)
 from .embeddings import tokenize_chinese_and_english
 from .vector_store import RetrievedEvent
 
@@ -138,7 +143,7 @@ class CrossEncoderAPIReranker:
         client: Optional[httpx.AsyncClient] = None,
         fallback: Optional[HeuristicMultiFactorReranker] = None,
     ) -> None:
-        self._base_url = normalize_openai_base_url(base_url)
+        self._base_url = normalize_embedding_base_url(base_url)
         self._api_key = (api_key or "").strip()
         self._model = model.strip()
         self._timeout = max(2.0, float(timeout))
@@ -209,11 +214,19 @@ class CrossEncoderAPIReranker:
             )
 
 
-def create_reranker() -> Reranker:
-    """Create CrossEncoderAPIReranker when AGENT_RERANK_MODEL is configured, else heuristic."""
+def create_reranker(*, project_root: Optional[Path] = None) -> Reranker:
+    """Create CrossEncoderAPIReranker from env or [embedding].rerank_model, else heuristic."""
     model = os.environ.get("AGENT_RERANK_MODEL", "").strip()
     base_url = os.environ.get("AGENT_RERANK_BASE_URL", "").strip()
     api_key = os.environ.get("AGENT_RERANK_API_KEY", "").strip()
     if model and base_url:
         return CrossEncoderAPIReranker(base_url=base_url, api_key=api_key, model=model)
+
+    emb = load_embedding_settings(project_root=project_root)
+    if emb.rerank_model and emb.base_url:
+        return CrossEncoderAPIReranker(
+            base_url=emb.base_url,
+            api_key=emb.api_key,
+            model=emb.rerank_model,
+        )
     return HeuristicMultiFactorReranker()

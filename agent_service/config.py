@@ -15,7 +15,9 @@ from langchain_openai import ChatOpenAI
 
 _VER_SUFFIX_RE = re.compile(r"/v\d+$")
 _PLACEHOLDER_SECRET_RE = re.compile(r"^(\{\{.*\}\}|\*+)$")
-_EMBEDDING_ENDPOINTS_RE = re.compile(r"/(?:embeddings?|chat/completions|models)$", re.IGNORECASE)
+_EMBEDDING_ENDPOINTS_RE = re.compile(
+    r"/(?:embeddings?|rerank|chat/completions|models)$", re.IGNORECASE
+)
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "magic": {
@@ -285,6 +287,7 @@ class EmbeddingSettings:
     base_url: str
     model: str
     api_key: str
+    rerank_model: str = ""
     dimension: Optional[int] = None
     timeout: float = 20.0
 
@@ -296,6 +299,7 @@ class EmbeddingSettings:
         return {
             "base_url": self.base_url,
             "model": self.model,
+            "rerank_model": self.rerank_model,
             "key": "***" if self.key_configured else "",
             "key_configured": self.key_configured,
             "dimension": self.dimension,
@@ -323,6 +327,11 @@ def load_embedding_settings(project_root: Path | None = None) -> EmbeddingSettin
         or emb_sec.get("model", "")
         or ""
     ).strip()
+    rerank_model = (
+        os.environ.get("AGENT_RERANK_MODEL")
+        or emb_sec.get("rerank_model", "")
+        or ""
+    ).strip()
     api_key = _clean_secret(
         os.environ.get("AGENT_EMBEDDING_API_KEY")
         or emb_sec.get("key", "")
@@ -338,6 +347,7 @@ def load_embedding_settings(project_root: Path | None = None) -> EmbeddingSettin
         base_url=base_url,
         model=model,
         api_key=api_key,
+        rerank_model=rerank_model,
         dimension=dim,
     )
 
@@ -410,11 +420,12 @@ def save_embedding_settings(
     *,
     base_url: Optional[str] = None,
     model: Optional[str] = None,
+    rerank_model: Optional[str] = None,
     api_key: Optional[str] = None,
     clear_key: bool = False,
     project_root: Path | None = None,
 ) -> EmbeddingSettings:
-    """Persist [embedding] config: base_url/model -> config.ini, key -> config.local.ini only."""
+    """Persist [embedding] config: base_url/model/rerank_model -> config.ini, key -> config.local.ini only."""
     root = project_root or Path(__file__).resolve().parent.parent
     ini_path = root / "config.ini"
     local_path = root / "config.local.ini"
@@ -425,10 +436,12 @@ def save_embedding_settings(
         public_updates["base_url"] = clean_base
     if model is not None:
         public_updates["model"] = model.strip()
+    if rerank_model is not None:
+        public_updates["rerank_model"] = rerank_model.strip()
 
     if public_updates:
         _upsert_ini_section_keys(ini_path, "embedding", public_updates)
-        # If config.local.ini already overrides [embedding] base_url/model, update it there too
+        # If config.local.ini already overrides [embedding] base_url/model/rerank_model, update it there too
         if local_path.is_file():
             cp_local = configparser.ConfigParser(interpolation=None)
             cp_local.read(local_path, encoding="utf-8")
@@ -455,8 +468,15 @@ def save_embedding_settings(
     return load_embedding_settings(project_root=root)
 
 
+def _is_rerank_model_id(model_id: str) -> bool:
+    low = model_id.lower()
+    return any(kw in low for kw in ("rerank", "bge-reranker", "gte-rerank"))
+
+
 def _is_embedding_model_id(model_id: str) -> bool:
     low = model_id.lower()
+    if _is_rerank_model_id(low):
+        return False
     return any(
         kw in low
         for kw in ("bge", "embed", "m3", "e5", "gte", "jina", "nomic", "vector")
@@ -470,7 +490,7 @@ async def fetch_embedding_models(
     project_root: Path | None = None,
     client: Optional[httpx.AsyncClient] = None,
 ) -> dict[str, Any]:
-    """Fetch available models from /models and sort embedding-capable IDs to the top."""
+    """Fetch available models from /models and return embedding & rerank lists sorted by role."""
     saved = load_embedding_settings(project_root=project_root)
     eff_base = normalize_embedding_base_url(base_url) if base_url.strip() else saved.base_url
     submitted_key = _clean_secret(api_key)
@@ -480,9 +500,11 @@ async def fetch_embedding_models(
         return {
             "ok": False,
             "models": [],
+            "rerank_models": [],
             "count": 0,
             "current": saved.model,
-            "note": "请先填写向量模型接口地址 (base_url)",
+            "current_rerank": saved.rerank_model,
+            "note": "请先填写接口地址 (base_url)",
         }
 
     url = f"{eff_base}/models"
@@ -501,8 +523,10 @@ async def fetch_embedding_models(
             return {
                 "ok": False,
                 "models": [],
+                "rerank_models": [],
                 "count": 0,
                 "current": saved.model,
+                "current_rerank": saved.rerank_model,
                 "note": f"网关返回 HTTP {resp.status_code}：{resp.text[:160]}",
             }
         data = resp.json()
@@ -516,26 +540,33 @@ async def fetch_embedding_models(
                     raw_ids.append(mid)
 
         emb_first = [m for m in raw_ids if _is_embedding_model_id(m)]
-        others = [m for m in raw_ids if not _is_embedding_model_id(m)]
-        ordered = emb_first + others
-        note = (
-            f"其中 {len(emb_first)} 个向量相关模型已置顶"
-            if emb_first
-            else f"共返回 {len(ordered)} 个模型"
-        )
+        rerank_first = [m for m in raw_ids if _is_rerank_model_id(m)]
+        others = [
+            m
+            for m in raw_ids
+            if not _is_embedding_model_id(m) and not _is_rerank_model_id(m)
+        ]
+        ordered_emb = emb_first + others + rerank_first
+        ordered_rerank = rerank_first + others + emb_first
+        note = f"Embedding {len(emb_first)} 个 · Rerank {len(rerank_first)} 个已分别置顶"
         return {
-            "ok": bool(ordered),
-            "models": ordered,
-            "count": len(ordered),
+            "ok": bool(raw_ids),
+            "models": ordered_emb,
+            "rerank_models": ordered_rerank,
+            "count": len(raw_ids),
             "embedding_count": len(emb_first),
+            "rerank_count": len(rerank_first),
             "current": saved.model,
-            "note": note if ordered else "接口返回为空模型列表",
+            "current_rerank": saved.rerank_model,
+            "note": note if raw_ids else "接口返回为空模型列表",
         }
     except Exception as exc:
         return {
             "ok": False,
             "models": [],
+            "rerank_models": [],
             "count": 0,
             "current": saved.model,
+            "current_rerank": saved.rerank_model,
             "note": f"请求 /models 失败：{exc}",
         }

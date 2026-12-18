@@ -73,7 +73,7 @@ async def lifespan(app: FastAPI):
     app.state.embedding_provider = create_embedding_provider(project_root=root)
     app.state.event_index = EventIndexStore(embedding_provider=app.state.embedding_provider)
     app.state.hybrid_retriever = HybridRetriever(app.state.event_index)
-    app.state.reranker = create_reranker()
+    app.state.reranker = create_reranker(project_root=root)
     app.state.rag_pipeline = AgenticRAGPipeline(
         app.state.hybrid_retriever,
         app.state.reranker,
@@ -238,11 +238,13 @@ async def get_embedding_config(request: Request) -> dict:
     root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
     emb = load_embedding_settings(project_root=root)
     provider = getattr(request.app.state, "embedding_provider", None)
+    reranker = getattr(request.app.state, "reranker", None)
     index = getattr(request.app.state, "event_index", None)
     return {
         "ok": True,
         **emb.safe_summary(),
         "provider_name": getattr(provider, "provider_name", "local-hash"),
+        "reranker_name": getattr(reranker, "reranker_name", "heuristic-multifactor"),
         "active_dimension": int(getattr(provider, "dimension", 256) or 256),
         "index_docs": index.count_docs() if index is not None else 0,
     }
@@ -271,36 +273,52 @@ async def update_embedding_config(
     emb = save_embedding_settings(
         base_url=req.base_url,
         model=req.model,
+        rerank_model=req.rerank_model,
         api_key=req.key,
         clear_key=req.clear_key,
         project_root=root,
     )
     new_provider = create_embedding_provider(project_root=root)
     new_name = getattr(new_provider, "provider_name", "local-hash")
+    new_reranker = create_reranker(project_root=root)
+    request.app.state.reranker = new_reranker
+    if getattr(request.app.state, "rag_pipeline", None) is not None:
+        request.app.state.rag_pipeline.reranker = new_reranker
 
-    old_index = getattr(request.app.state, "event_index", None)
-    index_db_path = getattr(old_index, "_db_path", None)
-    if old_index is not None and hasattr(old_index, "close"):
-        old_index.close()
-    new_index = EventIndexStore(db_path=index_db_path, embedding_provider=new_provider)
-    request.app.state.embedding_provider = new_provider
-    request.app.state.event_index = new_index
-    if getattr(request.app.state, "hybrid_retriever", None) is not None:
-        request.app.state.hybrid_retriever.index_store = new_index
-
+    emb_changed = (
+        new_name != prev_name
+        or req.key is not None
+        or req.clear_key
+        or req.base_url is not None
+        or req.resync
+    )
     sync_stats: Optional[dict[str, int]] = None
     radar_db = root / "data" / "radar.sqlite"
-    if req.resync:
-        sync_stats = await new_index.sync_from_radar_db(radar_db)
-    elif new_name != prev_name or req.key is not None or req.base_url is not None:
-        asyncio.create_task(new_index.sync_from_radar_db(radar_db))
+
+    if emb_changed:
+        old_index = getattr(request.app.state, "event_index", None)
+        index_db_path = getattr(old_index, "_db_path", None)
+        if old_index is not None and hasattr(old_index, "close"):
+            old_index.close()
+        active_index = EventIndexStore(db_path=index_db_path, embedding_provider=new_provider)
+        request.app.state.embedding_provider = new_provider
+        request.app.state.event_index = active_index
+        if getattr(request.app.state, "hybrid_retriever", None) is not None:
+            request.app.state.hybrid_retriever.index_store = active_index
+        if req.resync:
+            sync_stats = await active_index.sync_from_radar_db(radar_db)
+        else:
+            asyncio.create_task(active_index.sync_from_radar_db(radar_db))
+    else:
+        active_index = getattr(request.app.state, "event_index", None)
 
     return {
         "ok": True,
         **emb.safe_summary(),
         "provider_name": new_name,
+        "reranker_name": getattr(new_reranker, "reranker_name", "heuristic-multifactor"),
         "active_dimension": int(getattr(new_provider, "dimension", 256) or 256),
-        "index_docs": new_index.count_docs(),
+        "index_docs": active_index.count_docs() if active_index is not None else 0,
         "sync_stats": sync_stats,
     }
 

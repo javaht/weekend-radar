@@ -307,18 +307,20 @@
           </div>
         </div>
 
-        <!-- 2.5 [embedding] 向量模型配置 -->
+        <!-- 2.5 [embedding] 向量与重排模型配置 -->
         <div class="border-t border-hairline pt-4">
           <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h3 class="font-mono text-[11px] font-semibold uppercase tracking-wider text-muted">
-              [embedding] 向量模型（语义检索）
+              [embedding] 向量与重排模型（语义召回 + 结果精排）
             </h3>
-            <span
-              v-if="embOnline"
-              class="rounded-full border border-hairline bg-surface-soft px-2 py-0.5 font-mono text-[10px] text-muted"
-            >
-              当前引擎：{{ embConfig.provider_name }} · {{ embConfig.active_dimension }}d · 已索引 {{ embConfig.index_docs }} 条
-            </span>
+            <div v-if="embOnline" class="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted">
+              <span class="rounded-full border border-hairline bg-surface-soft px-2 py-0.5">
+                向量：{{ embConfig.provider_name }} · {{ embConfig.active_dimension }}d · {{ embConfig.index_docs }}条
+              </span>
+              <span class="rounded-full border border-hairline bg-surface-soft px-2 py-0.5">
+                重排：{{ embConfig.reranker_name }}
+              </span>
+            </div>
             <span
               v-else
               class="rounded-full border border-accent-amber/30 bg-accent-amber/10 px-2 py-0.5 text-[10px] text-accent-amber"
@@ -327,42 +329,74 @@
             </span>
           </div>
 
-          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
+            <div class="sm:col-span-3">
               <label class="field-label">接口地址 (base_url)</label>
               <input
                 v-model="embConfig.base_url"
                 @blur="saveEmbeddingPatch({ base_url: embConfig.base_url })"
                 type="text"
-                placeholder="例: https://api.siliconflow.cn/v1 或 http://100.89.91.18:3425"
+                placeholder="例: https://api.siliconflow.cn/v1"
                 class="field"
               />
             </div>
-            <div>
-              <label class="field-label">模型名称 (model)</label>
+
+            <div class="sm:col-span-4">
+              <label class="field-label">
+                <span>Embedding 向量</span>
+                <span class="ml-1.5 rounded border border-accent-blue/30 bg-accent-blue/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent-blue">
+                  语义召回
+                </span>
+              </label>
+              <select
+                v-if="embModelOptions.length && !embModelManual"
+                v-model="embConfig.model"
+                @change="saveEmbeddingPatch({ model: embConfig.model })"
+                class="field min-w-0"
+              >
+                <option value="">留空（本地 256d 哈希向量）</option>
+                <option v-for="m in embModelOptions" :key="m" :value="m">{{ m }}</option>
+              </select>
+              <input
+                v-else
+                v-model="embConfig.model"
+                @blur="saveEmbeddingPatch({ model: embConfig.model })"
+                type="text"
+                class="field min-w-0"
+                placeholder="例: BAAI/bge-m3（转向量库用）"
+              />
+            </div>
+
+            <div class="sm:col-span-5">
+              <label class="field-label">
+                <span>Rerank 重排</span>
+                <span class="ml-1.5 rounded border border-accent-amber/35 bg-accent-amber/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent-amber">
+                  结果精排
+                </span>
+              </label>
               <div class="flex gap-2">
                 <select
-                  v-if="embModelOptions.length && !embModelManual"
-                  v-model="embConfig.model"
-                  @change="saveEmbeddingPatch({ model: embConfig.model })"
+                  v-if="rerankModelOptions.length && !embModelManual"
+                  v-model="embConfig.rerank_model"
+                  @change="saveEmbeddingPatch({ rerank_model: embConfig.rerank_model })"
                   class="field min-w-0"
                 >
-                  <option value="">留空（使用本地哈希向量）</option>
-                  <option v-for="m in embModelOptions" :key="m" :value="m">{{ m }}</option>
+                  <option value="">留空（本地多因子重排）</option>
+                  <option v-for="m in rerankModelOptions" :key="m" :value="m">{{ m }}</option>
                 </select>
                 <input
                   v-else
-                  v-model="embConfig.model"
-                  @blur="saveEmbeddingPatch({ model: embConfig.model })"
+                  v-model="embConfig.rerank_model"
+                  @blur="saveEmbeddingPatch({ rerank_model: embConfig.rerank_model })"
                   type="text"
                   class="field min-w-0"
-                  placeholder="例: BAAI/bge-m3 或 group/bge（留空走本地向量）"
+                  placeholder="例: BAAI/bge-reranker-v2-m3（精排打分用）"
                 />
                 <button
                   type="button"
                   @click="handleFetchEmbModels"
                   :disabled="fetchingEmbModels"
-                  title="从向量网关 /models 接口拉取可用模型列表"
+                  title="从网关 /models 接口同时拉取 Embedding 与 Rerank 模型列表"
                   class="tactile-button flex h-[34px] flex-shrink-0 items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-2.5 text-[11px] font-medium text-muted transition-colors hover:border-ink/30 hover:text-ink disabled:opacity-50"
                 >
                   <span v-if="fetchingEmbModels" class="h-3 w-3 animate-spin rounded-full border-2 border-muted border-t-transparent"></span>
@@ -381,7 +415,7 @@
               {{ embModelNote }}
             </span>
             <button
-              v-if="embModelOptions.length"
+              v-if="embModelOptions.length || rerankModelOptions.length"
               type="button"
               @click="embModelManual = !embModelManual"
               class="text-[11px] text-muted underline-offset-2 hover:text-ink hover:underline"
@@ -400,7 +434,7 @@
                     @blur="onEmbKeyBlur"
                     :type="showEmbKey ? 'text' : 'password'"
                     autocomplete="off"
-                    placeholder="输入向量接口密钥后移开焦点自动保存；留空读取环境变量"
+                    placeholder="输入向量/重排共用密钥后移开焦点自动保存；留空读取环境变量"
                     class="field pr-16"
                   />
                   <button
@@ -420,7 +454,7 @@
                 </button>
               </div>
               <p class="mt-1 text-[11px] text-muted-soft">
-                {{ embKeyConfigured ? '已设置向量模型密钥（安全掩码展示，空输入不会误覆盖）。' : '尚未设置独立密钥（将尝试读取环境变量 AGENT_EMBEDDING_API_KEY）。' }}仅写入 git 忽略的 config.local.ini；留空模型名时自动使用本地 256 维向量。
+                {{ embKeyConfigured ? '已设置密钥（安全掩码展示，空输入不会误覆盖）。' : '尚未设置独立密钥（将尝试读取环境变量）。' }}公用于 Embedding 向量召回与 Rerank 结果精排，仅写入 config.local.ini；留空模型名则自动回落本地算法。
               </p>
             </div>
             <div class="flex flex-col">
@@ -813,13 +847,15 @@ const fetchingModels = ref(false)
 const modelNote = ref('')
 const modelFetchOk = ref(false)
 
-// [embedding] 向量模型配置状态
+// [embedding] 向量与重排模型配置状态
 const embOnline = ref(false)
 const embConfig = ref({
   base_url: '',
   model: '',
+  rerank_model: '',
   key: '',
   provider_name: 'local-hash',
+  reranker_name: 'heuristic-multifactor',
   active_dimension: 256,
   index_docs: 0,
 })
@@ -828,6 +864,7 @@ const revealingEmbKey = ref(false)
 const embKeyConfigured = ref(false)
 const revealedEmbKeyValue = ref('')
 const embModelOptions = ref<string[]>([])
+const rerankModelOptions = ref<string[]>([])
 const embModelManual = ref(false)
 const fetchingEmbModels = ref(false)
 const embModelNote = ref('')
@@ -1028,8 +1065,10 @@ function applyEmbConfigResponse(res: any, submittedKey?: string) {
   embConfig.value = {
     base_url: res.base_url || '',
     model: res.model || '',
+    rerank_model: res.rerank_model || '',
     key: res.key || '',
     provider_name: res.provider_name || 'local-hash',
+    reranker_name: res.reranker_name || 'heuristic-multifactor',
     active_dimension: Number(res.active_dimension || 256),
     index_docs: Number(res.index_docs || 0),
   }
@@ -1054,7 +1093,7 @@ async function loadEmbeddingData() {
 }
 
 async function saveEmbeddingPatch(
-  patch: { base_url?: string; model?: string; key?: string; clear_key?: boolean; resync?: boolean },
+  patch: { base_url?: string; model?: string; rerank_model?: string; key?: string; clear_key?: boolean; resync?: boolean },
   submittedKey?: string
 ) {
   try {
@@ -1125,12 +1164,9 @@ async function handleFetchEmbModels() {
     embModelFetchOk.value = res.ok
     if (res.ok) {
       embModelOptions.value = res.models
+      rerankModelOptions.value = res.rerank_models?.length ? res.rerank_models : res.models
       embModelManual.value = false
-      if (res.current && !res.models.includes(res.current)) {
-        embModelNote.value = `已获取 ${res.count} 个模型（${res.note}）；当前「${res.current}」不在列表中，请重新选择`
-      } else {
-        embModelNote.value = `已获取 ${res.count} 个模型 · ${res.note}`
-      }
+      embModelNote.value = `已获取 ${res.count} 个模型 · ${res.note}`
     } else {
       embModelNote.value = res.note || '获取失败，请检查接口地址与密钥'
     }

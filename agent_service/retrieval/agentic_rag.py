@@ -119,7 +119,10 @@ def grade_retrieval(
             "reason": "未命中任何匹配活动",
         }
 
-    top_score = max(float(r.rerank_score or r.final_score) for r in results)
+    top_score = max(
+        max(float(r.rerank_score or 0.0), float(r.vec_score or 0.0), float(r.final_score or 0.0))
+        for r in results
+    )
     if count < min_results or top_score < min_top_score:
         return {
             "grade": "weak",

@@ -438,9 +438,11 @@ export interface AgentEmbeddingConfig {
   ok: boolean
   base_url: string
   model: string
+  rerank_model: string
   key: string
   key_configured: boolean
   provider_name: string
+  reranker_name: string
   active_dimension: number
   index_docs: number
   sync_stats?: { indexed: number; skipped: number; removed: number; total: number } | null
@@ -449,9 +451,12 @@ export interface AgentEmbeddingConfig {
 export interface AgentEmbeddingModelsResponse {
   ok: boolean
   models: string[]
+  rerank_models?: string[]
   count: number
   embedding_count?: number
+  rerank_count?: number
   current?: string
+  current_rerank?: string
   note: string
 }
 
@@ -476,6 +481,7 @@ export async function revealEmbeddingKey(): Promise<{ value: string; configured:
 export async function updateEmbeddingConfig(patch: {
   base_url?: string
   model?: string
+  rerank_model?: string
   key?: string
   clear_key?: boolean
   resync?: boolean

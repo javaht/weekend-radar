@@ -42,6 +42,7 @@ from agent_service.retrieval import (
     OpenAICompatibleEmbeddingProvider,
     UserProfileStore,
     apply_personalization,
+    create_reranker,
 )
 from agent_service.schemas import (
     AgentChatContext,
@@ -403,15 +404,20 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
                 saved = save_embedding_settings(
                     base_url="https://api.siliconflow.cn/v1/embedding",
                     model="BAAI/bge-m3",
+                    rerank_model="BAAI/bge-reranker-v2-m3",
                     api_key="sk-secret-emb-key",
                     project_root=root,
                 )
                 self.assertEqual(saved.base_url, "https://api.siliconflow.cn/v1")
                 self.assertEqual(saved.model, "BAAI/bge-m3")
+                self.assertEqual(saved.rerank_model, "BAAI/bge-reranker-v2-m3")
                 self.assertEqual(saved.api_key, "sk-secret-emb-key")
                 self.assertTrue(saved.key_configured)
                 self.assertNotIn("sk-secret-emb-key", (root / "config.ini").read_text(encoding="utf-8"))
                 self.assertIn("sk-secret-emb-key", (root / "config.local.ini").read_text(encoding="utf-8"))
+
+                reranker = create_reranker(project_root=root)
+                self.assertEqual(reranker.reranker_name, "cross-encoder:BAAI/bge-reranker-v2-m3")
 
                 # Mask *** must NOT overwrite real secret
                 after_mask = save_embedding_settings(api_key="***", project_root=root)
@@ -432,6 +438,7 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
                         json={
                             "data": [
                                 {"id": "deepseek-chat"},
+                                {"id": "BAAI/bge-reranker-v2-m3"},
                                 {"id": "BAAI/bge-m3"},
                                 {"id": "group/bge"},
                             ]
@@ -462,8 +469,9 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
                         client=client,
                     )
                     self.assertTrue(models_res["ok"])
-                    # Embedding models sorted ahead of chat models
+                    # Embedding models sorted ahead of chat/rerank models; rerank_models sorted with rerankers first
                     self.assertEqual(models_res["models"][:2], ["BAAI/bge-m3", "group/bge"])
+                    self.assertEqual(models_res["rerank_models"][0], "BAAI/bge-reranker-v2-m3")
 
                 provider = OpenAICompatibleEmbeddingProvider(
                     "http://100.89.91.18:3425",
@@ -522,12 +530,15 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
                             json={
                                 "base_url": "https://api.siliconflow.cn/v1",
                                 "model": "BAAI/bge-m3",
+                                "rerank_model": "BAAI/bge-reranker-v2-m3",
                                 "key": "sk-api-test-key",
                             },
                         )
                         self.assertEqual(put_res.status_code, 200)
                         data = put_res.json()
                         self.assertEqual(data["model"], "BAAI/bge-m3")
+                        self.assertEqual(data["rerank_model"], "BAAI/bge-reranker-v2-m3")
+                        self.assertEqual(data["reranker_name"], "cross-encoder:BAAI/bge-reranker-v2-m3")
                         self.assertEqual(data["key"], "***")
                         self.assertTrue(data["key_configured"])
                         self.assertEqual(data["provider_name"], "openai-compatible:BAAI/bge-m3")
@@ -547,6 +558,9 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
                     app.state.embedding_provider = orig_prov
                     if getattr(app.state, "hybrid_retriever", None) is not None:
                         app.state.hybrid_retriever.index_store = orig_index
+                    app.state.reranker = create_reranker(project_root=orig_root)
+                    if getattr(app.state, "rag_pipeline", None) is not None:
+                        app.state.rag_pipeline.reranker = app.state.reranker
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ class RetrievalSearchRequest(BaseModel):
 class EmbeddingConfigUpdateRequest(BaseModel):
     base_url: Optional[str] = None
     model: Optional[str] = None
+    rerank_model: Optional[str] = None
     key: Optional[str] = None
     clear_key: bool = False
     resync: bool = False
