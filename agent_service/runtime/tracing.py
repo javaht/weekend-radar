@@ -94,7 +94,7 @@ class TraceStore:
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         if db_path is None:
-            root = Path(__file__).resolve().parent.parent
+            root = Path(__file__).resolve().parents[2]
             target = root / "data" / "agent_traces.sqlite"
             target.parent.mkdir(parents=True, exist_ok=True)
             self._db_path = str(target)

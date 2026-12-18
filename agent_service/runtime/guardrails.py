@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .loop_controls import hash_tool_call
-from .schemas import AgentStructuredAnswer, PolicyAction, RiskLevel
+from ..schemas import AgentStructuredAnswer, PolicyAction, RiskLevel
 
 MAX_INPUT_CHARS = 2000
 

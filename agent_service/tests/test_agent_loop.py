@@ -24,7 +24,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from agent_service.config import load_agent_settings, normalize_openai_base_url
-from agent_service.context_manager import (
+from agent_service.runtime.context_manager import (
     build_initial_messages,
     compact_messages_for_llm,
 )
@@ -35,8 +35,8 @@ from agent_service.graph import (
     run_graph_stream,
     run_graph_sync,
 )
-from agent_service.guardrails import sanitize_structured_answer
-from agent_service.loop_controls import estimate_tokens
+from agent_service.runtime.guardrails import sanitize_structured_answer
+from agent_service.runtime.loop_controls import estimate_tokens
 from agent_service.prompts import REACT_STATIC_SYSTEM_PROMPT
 from agent_service.schemas import (
     AgentChatContext,
@@ -46,8 +46,8 @@ from agent_service.schemas import (
     ChatHistoryItem,
     RecommendedEvent,
 )
-from agent_service.tool_cache import ReadOnlyToolCache
-from agent_service.tools import build_radar_tools
+from agent_service.tools.cache import ReadOnlyToolCache
+from agent_service.tools.registry import build_radar_tools
 
 
 class _FakeStructuredRunner:

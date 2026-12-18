@@ -16,8 +16,8 @@ from langgraph.checkpoint.memory import MemorySaver
 from ..config import create_chat_model, load_agent_settings
 from ..graph import run_graph_stream
 from ..schemas import AgentChatContext, AgentChatRequest, AgentStructuredAnswer
-from ..tool_cache import ReadOnlyToolCache
-from ..tools import build_radar_tools
+from ..tools.cache import ReadOnlyToolCache
+from ..tools.registry import build_radar_tools
 from .run_eval import _OfflineMockModel, _city_sample_rec, _fixture_transport
 
 WORKLOAD_CASES: list[dict[str, str]] = [

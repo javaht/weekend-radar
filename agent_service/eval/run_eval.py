@@ -30,8 +30,8 @@ from ..schemas import (
     RecommendedEvent,
     UserLocation,
 )
-from ..tool_cache import ReadOnlyToolCache
-from ..tools import build_radar_tools
+from ..tools.cache import ReadOnlyToolCache
+from ..tools.registry import build_radar_tools
 from .judge import HeuristicJudge, LLMJudge, evaluate_rules
 
 DATASETS_DIR = Path(__file__).resolve().parent / "datasets"

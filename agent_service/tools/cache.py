@@ -5,8 +5,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from .guardrails import READ_ONLY_TOOLS
-from .loop_controls import hash_tool_call
+from ..runtime.guardrails import READ_ONLY_TOOLS
+from ..runtime.loop_controls import hash_tool_call
 
 DEFAULT_TOOL_TTLS: dict[str, float] = {
     "search_events": 30.0,

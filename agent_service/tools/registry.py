@@ -7,7 +7,7 @@ import httpx
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 
-from .tool_errors import ToolExecutionError, request_with_retry
+from .errors import ToolExecutionError, request_with_retry
 
 
 class SearchEventsInput(BaseModel):

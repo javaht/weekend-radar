@@ -12,8 +12,8 @@ from langchain_core.messages import (
 )
 
 from .loop_controls import compress_observation, estimate_tokens
-from .prompts import REACT_STATIC_SYSTEM_PROMPT, build_runtime_context_text
-from .schemas import ChatHistoryItem
+from ..prompts import REACT_STATIC_SYSTEM_PROMPT, build_runtime_context_text
+from ..schemas import ChatHistoryItem
 
 _KNOWN_CITIES = (
     "北京", "上海", "广州", "深圳", "杭州", "成都", "武汉",

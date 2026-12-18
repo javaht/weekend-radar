@@ -11,7 +11,7 @@ from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
 from pydantic_core import PydanticUndefined
 
-from .schemas import AgentStructuredAnswer, RecommendedEvent
+from ..schemas import AgentStructuredAnswer, RecommendedEvent
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 _WHITESPACE_RE = re.compile(r"\s+")

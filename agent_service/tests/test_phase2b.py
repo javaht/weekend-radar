@@ -13,7 +13,7 @@ from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.checkpoint.memory import MemorySaver
 
 from agent_service.graph import resume_graph_sync, run_graph_sync
-from agent_service.idempotency import IdempotencyStore
+from agent_service.runtime.idempotency import IdempotencyStore
 from agent_service.memory import (
     HindsightMemoryBackend,
     SqliteMemoryBackend,
@@ -28,8 +28,8 @@ from agent_service.schemas import (
     AgentStructuredAnswer,
 )
 from agent_service.server import app
-from agent_service.tools import build_radar_tools
-from agent_service.tracing import TraceStore
+from agent_service.runtime.tracing import TraceStore
+from agent_service.tools.registry import build_radar_tools
 
 
 class _FakeStructuredRunner:

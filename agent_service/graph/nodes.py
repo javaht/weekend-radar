@@ -1,0 +1,991 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any, Optional
+
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.tools import BaseTool
+from langgraph.types import interrupt
+
+from ..location import format_location_label
+from ..memory import (
+    MemoryBackend,
+    MemoryItem,
+    extract_memories_from_turn,
+    format_memories_for_context,
+)
+from ..prompts import current_date_context
+from ..retrieval.personalization import UserProfileStore
+from ..runtime.context_manager import build_initial_messages, compact_messages_for_llm
+from ..runtime.guardrails import (
+    APPROVAL_TOOLS,
+    INTERACTIVE_TOOLS,
+    READ_ONLY_TOOLS,
+    canonical_tool_call_key,
+    check_input_guardrail,
+    evaluate_tool_policy,
+    redact_secrets,
+    sanitize_structured_answer,
+)
+from ..runtime.idempotency import IdempotencyStore
+from ..runtime.loop_controls import (
+    ConvergenceTracker,
+    TokenBudget,
+    build_partial_result,
+    compress_observation,
+    is_converging,
+)
+from ..runtime.tracing import RunTracer
+from ..schemas import (
+    AgentStructuredAnswer,
+    ChatHistoryItem,
+    InterruptPayload,
+    ReActStep,
+)
+from ..tools.cache import ReadOnlyToolCache
+from ..tools.errors import extract_tool_error
+from ..tools.registry import summarize_tool_observation
+from .interrupts import build_interactive_interrupt_payload, handle_human_approval_resume
+from .state import (
+    AgentGraphState,
+    emit_event,
+    extract_raw_text,
+    extract_text,
+    normalize_tool_call,
+    to_serializable_ai_message,
+)
+from .synthesis import synthesize_structured_answer
+
+
+async def _execute_tool_call(
+    tool_map: dict[str, BaseTool],
+    name: str,
+    args: dict[str, Any],
+) -> tuple[str, bool, Optional[str]]:
+    tool = tool_map.get(name)
+    if tool is None:
+        return (
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": f"未知工具 '{name}'，请从可用工具列表中选择。",
+                    "error_code": "INVALID_ARGS",
+                    "retryable": False,
+                },
+                ensure_ascii=False,
+            ),
+            False,
+            "INVALID_ARGS",
+        )
+    try:
+        raw_obs = await tool.ainvoke(args)
+        obs_str = (
+            raw_obs
+            if isinstance(raw_obs, str)
+            else json.dumps(raw_obs, ensure_ascii=False)
+        )
+        err_meta = extract_tool_error(obs_str)
+        if err_meta is not None:
+            return obs_str, False, err_meta["error_code"]
+        return obs_str, True, None
+    except Exception as exc:
+        return (
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": f"工具执行失败: {exc}",
+                    "error_code": "INTERNAL_ERROR",
+                    "retryable": False,
+                },
+                ensure_ascii=False,
+            ),
+            False,
+            "INTERNAL_ERROR",
+        )
+
+
+async def _invoke_agent_model(
+    llm_with_tools: Any,
+    input_msgs: list[BaseMessage],
+) -> AIMessage:
+    """Stream text tokens in real time while still detecting tool calls cleanly."""
+    if not hasattr(llm_with_tools, "astream"):
+        raw = await llm_with_tools.ainvoke(input_msgs)
+        return to_serializable_ai_message(raw)
+
+    agg: Any = None
+    saw_tool_chunk = False
+    try:
+        async for chunk in llm_with_tools.astream(input_msgs):
+            agg = chunk if agg is None else (agg + chunk)
+            if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
+                saw_tool_chunk = True
+            if not saw_tool_chunk:
+                delta = extract_raw_text(getattr(chunk, "content", ""))
+                if delta:
+                    emit_event({"type": "token", "delta": delta})
+    except Exception:
+        if agg is None:
+            raw = await llm_with_tools.ainvoke(input_msgs)
+            return to_serializable_ai_message(raw)
+        raise
+
+    if agg is None:
+        return AIMessage(content="")
+    return to_serializable_ai_message(agg)
+
+
+async def _safe_retain_memories(
+    memory_backend: Optional[MemoryBackend],
+    profile_store: Optional[UserProfileStore],
+    user_id: str,
+    user_message: str,
+    city: str,
+    district: str,
+    trace: list[dict[str, Any]],
+) -> None:
+    try:
+        extracted = extract_memories_from_turn(user_id, user_message, city, trace)
+        if memory_backend is not None and extracted:
+            await memory_backend.retain(user_id, extracted)
+        if profile_store is not None:
+            if extracted:
+                profile_store.sync_from_memories(user_id, extracted)
+            profile_store.record_turn_interaction(
+                user_id, city=city, query=user_message, district=district
+            )
+    except Exception:
+        pass
+
+
+def make_input_guard_node(
+    *,
+    memory_backend: Optional[MemoryBackend] = None,
+    profile_store: Optional[UserProfileStore] = None,
+    tracer: Optional[RunTracer] = None,
+):
+    async def input_guard_node(state: AgentGraphState) -> dict[str, Any]:
+        t0 = time.monotonic()
+        user_input = (state.get("user_input") or "").strip()
+        guard = check_input_guardrail(user_input)
+        if not guard.allowed:
+            ans = AgentStructuredAnswer(
+                summary=guard.reply,
+                recommendations=[],
+                weather_tip=None,
+                follow_up_questions=[],
+            ).model_dump()
+            emit_event(
+                {
+                    "type": "guardrail",
+                    "stage": "input",
+                    "action": "deny",
+                    "reason": guard.reason,
+                }
+            )
+            emit_event(
+                {
+                    "type": "answer",
+                    "data": ans,
+                    "trace": [],
+                    "status": "blocked",
+                    "stop_reason": "input_guardrail_blocked",
+                    "token_usage": {},
+                    "elapsed_ms": 0,
+                    "cache_hits": 0,
+                    "run_id": str(state.get("run_id") or ""),
+                    "trace_id": str(state.get("trace_id") or ""),
+                    "recalled_memories": 0,
+                }
+            )
+            if tracer is not None:
+                tracer.record_span(
+                    "input_guard",
+                    kind="node",
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    status="blocked",
+                    attributes={"reason": guard.reason},
+                )
+            return {
+                "blocked": True,
+                "status": "blocked",
+                "stop_reason": "input_guardrail_blocked",
+                "answer": ans,
+            }
+
+        today, weekday = current_date_context()
+        city = (state.get("city") or "北京").strip() or "北京"
+        active_tab = (state.get("active_tab") or "intel").strip() or "intel"
+        user_id = (state.get("user_id") or "default").strip() or "default"
+
+        recalled_dicts: list[dict[str, Any]] = []
+        memories_text = ""
+        recalled_objs: list[MemoryItem] = []
+        if memory_backend is not None:
+            m_t0 = time.monotonic()
+            try:
+                recalled_objs = await memory_backend.recall(
+                    user_id, user_input, city=city, limit=5
+                )
+                recalled_dicts = [m.to_dict() for m in recalled_objs]
+                memories_text = format_memories_for_context(recalled_objs)
+            except Exception:
+                recalled_objs = []
+                recalled_dicts = []
+                memories_text = ""
+            if tracer is not None:
+                tracer.record_span(
+                    "memory_recall",
+                    kind="memory",
+                    duration_ms=int((time.monotonic() - m_t0) * 1000),
+                    attributes={
+                        "backend": memory_backend.backend_name(),
+                        "recalled_count": len(recalled_dicts),
+                    },
+                )
+
+        profile_summary = ""
+        if profile_store is not None:
+            try:
+                if recalled_objs:
+                    profile = profile_store.sync_from_memories(user_id, recalled_objs)
+                else:
+                    profile = profile_store.get_profile(user_id)
+                profile_summary = profile.to_context_summary()
+            except Exception:
+                profile_summary = ""
+
+        raw_history = state.get("history") or []
+        history_items = [ChatHistoryItem.model_validate(h) for h in raw_history]
+        ctx_limit = int(state.get("context_max_tokens") or 8000)
+        history_budget = max(600, min(2600, int(ctx_limit * 0.28)))
+
+        init_msgs = build_initial_messages(
+            user_input=user_input,
+            history=history_items,
+            today=today,
+            weekday=weekday,
+            city=city,
+            active_tab=active_tab,
+            memories_text=memories_text,
+            profile_summary=profile_summary,
+            page_summary=state.get("page_summary"),
+            filters=state.get("filters"),
+            user_location=state.get("user_location"),
+            max_history_tokens=history_budget,
+        )
+        if tracer is not None:
+            tracer.record_span(
+                "input_guard",
+                kind="node",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                attributes={"recalled_memories": len(recalled_dicts)},
+            )
+        return {
+            "blocked": False,
+            "messages": init_msgs,
+            "step": 0,
+            "recalled_memories": recalled_dicts,
+        }
+
+    return input_guard_node
+
+
+def make_agent_node(
+    *,
+    llm: Any,
+    tool_list: list[BaseTool],
+    tracer: Optional[RunTracer] = None,
+):
+    async def agent_node(state: AgentGraphState) -> dict[str, Any]:
+        if llm is None:
+            raise RuntimeError("LLM instance is required to run agent_node.")
+
+        t0 = time.monotonic()
+        budget = TokenBudget.from_dict(state.get("token_budget_state"))
+        current_step = int(state.get("step") or 0)
+        started_at = float(state.get("started_at") or 0.0)
+        max_wall_time = float(state.get("max_wall_time") or 90.0)
+        if started_at > 0 and (time.monotonic() - started_at) > max_wall_time:
+            return {
+                "pending_tool_calls": [],
+                "stop_reason": "wall_time_exceeded",
+                "early_stop_note": "本次思考耗时已接近超时上限，已直接整理当前检索到的结果。",
+            }
+        if current_step > 0 and not budget.can_continue_loop():
+            return {
+                "pending_tool_calls": [],
+                "stop_reason": "token_budget_exceeded",
+                "early_stop_note": "本轮 Token 预算已达上限，已直接基于现有结果总结。",
+            }
+
+        step = current_step + 1
+        emit_event(
+            {
+                "type": "status",
+                "stage": "thinking",
+                "step": step,
+                "node": "agent_node",
+            }
+        )
+
+        ctx_limit = int(state.get("context_max_tokens") or 8000)
+        compacted_msgs, ctx_meta = compact_messages_for_llm(
+            list(state.get("messages") or []),
+            max_context_tokens=ctx_limit,
+        )
+        if ctx_meta["compacted_tool_msgs"] > 0 or ctx_meta["dropped_history_msgs"] > 0:
+            emit_event(
+                {
+                    "type": "guardrail",
+                    "stage": "context",
+                    "action": "compact",
+                    "reason": (
+                        f"上下文压缩：折叠 {ctx_meta['compacted_tool_msgs']} 条旧工具结果，"
+                        f"裁剪 {ctx_meta['dropped_history_msgs']} 条早期对话"
+                    ),
+                }
+            )
+
+        llm_with_tools = llm.bind_tools(tool_list)
+        ai_msg = await _invoke_agent_model(llm_with_tools, compacted_msgs)
+        call_tokens = budget.record_llm_call(ai_msg, compacted_msgs)
+
+        text_content = extract_text(getattr(ai_msg, "content", ""))
+        raw_calls = getattr(ai_msg, "tool_calls", None) or []
+        pending = [normalize_tool_call(tc) for tc in raw_calls]
+
+        if tracer is not None:
+            tracer.record_span(
+                f"agent_step_{step}",
+                kind="llm",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                attributes={
+                    "step": step,
+                    "tool_calls": len(pending),
+                    "tokens": call_tokens,
+                },
+            )
+
+        return {
+            "messages": [ai_msg],
+            "step": step,
+            "draft_text": text_content or state.get("draft_text", ""),
+            "current_thought": text_content,
+            "pending_tool_calls": pending,
+            "token_budget_state": budget.to_dict(),
+        }
+
+    return agent_node
+
+
+def make_policy_gate_node(*, tool_defaults: dict[str, dict[str, Any]]):
+    async def policy_gate_node(state: AgentGraphState) -> dict[str, Any]:
+        pending = list(state.get("pending_tool_calls") or [])
+        step = int(state.get("step") or 1)
+        temp_seen = list(state.get("seen_calls") or [])
+        seen_interactive = list(state.get("seen_interactive_tools") or [])
+        temp_total = int(state.get("total_tool_calls") or 0)
+        max_tool_calls = int(state.get("max_tool_calls") or 6)
+        existing_loc = state.get("user_location")
+
+        ready_batch: list[dict[str, Any]] = []
+        synthetic_messages: list[ToolMessage] = []
+        new_trace_items: list[dict[str, Any]] = []
+
+        idx = 0
+        while idx < len(pending):
+            tc = pending[idx]
+            name = str(tc.get("name") or "")
+            args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            call_id = str(tc.get("id") or f"call_{step}_{idx}_{name}")
+
+            # Short-circuit location prompt if user already authorized a matching location
+            if (
+                name == "request_user_location"
+                and isinstance(existing_loc, dict)
+                and (existing_loc.get("district") or existing_loc.get("area"))
+            ):
+                req_city = str(args.get("city") or state.get("city") or "").strip()
+                loc_city = str(existing_loc.get("city") or "").strip()
+                if not loc_city or not req_city or loc_city == req_city:
+                    lbl = format_location_label(existing_loc) or str(
+                        existing_loc.get("district") or existing_loc.get("area") or ""
+                    )
+                    obs_summary = f"已复用已授权位置：{lbl}"
+                    obs_str = json.dumps(
+                        {"ok": True, "granted": True, "cached": True, **existing_loc},
+                        ensure_ascii=False,
+                    )
+                    step_rec = ReActStep(
+                        step=step,
+                        thought=state.get("current_thought") or "",
+                        tool_name=name,
+                        tool_args=args,
+                        observation_summary=obs_summary,
+                        ok=True,
+                        policy_action="allow",
+                        cache_hit=True,
+                    ).model_dump()
+                    emit_event(
+                        {
+                            "type": "tool_end",
+                            "step": step,
+                            "tool_name": name,
+                            "tool_args": args,
+                            "observation_summary": obs_summary,
+                            "ok": True,
+                            "policy_action": "allow",
+                            "cache_hit": True,
+                        }
+                    )
+                    new_trace_items.append(step_rec)
+                    synthetic_messages.append(
+                        ToolMessage(content=obs_str, tool_call_id=call_id, name=name)
+                    )
+                    if name not in seen_interactive:
+                        seen_interactive.append(name)
+                    idx += 1
+                    continue
+
+            decision = evaluate_tool_policy(
+                tool_name=name,
+                tool_args=args,
+                seen_calls=temp_seen,
+                total_calls=temp_total,
+                max_tool_calls=max_tool_calls,
+                tool_defaults=tool_defaults,
+                seen_interactive_tools=seen_interactive,
+            )
+
+            if decision.action == "deny":
+                obs_str = json.dumps(
+                    {
+                        "ok": False,
+                        "policy_denied": True,
+                        "error_code": "POLICY_DENIED",
+                        "tool_name": name,
+                        "reason": decision.reason,
+                    },
+                    ensure_ascii=False,
+                )
+                obs_summary = f"策略拦截：{decision.reason}"
+                step_rec = ReActStep(
+                    step=step,
+                    thought=state.get("current_thought") or "",
+                    tool_name=name,
+                    tool_args=args,
+                    observation_summary=obs_summary,
+                    ok=False,
+                    policy_action="deny",
+                    policy_reason=decision.reason,
+                    error_code="POLICY_DENIED",
+                ).model_dump()
+
+                emit_event(
+                    {
+                        "type": "guardrail",
+                        "stage": "tool",
+                        "action": "deny",
+                        "tool_name": name,
+                        "reason": decision.reason,
+                    }
+                )
+                emit_event(
+                    {
+                        "type": "tool_end",
+                        "step": step,
+                        "tool_name": name,
+                        "tool_args": args,
+                        "observation_summary": obs_summary,
+                        "ok": False,
+                        "policy_action": "deny",
+                        "policy_reason": decision.reason,
+                        "error_code": "POLICY_DENIED",
+                    }
+                )
+                new_trace_items.append(step_rec)
+                synthetic_messages.append(
+                    ToolMessage(content=obs_str, tool_call_id=call_id, name=name)
+                )
+                idx += 1
+                continue
+
+            if decision.action == "require_approval":
+                if ready_batch:
+                    break
+                run_id_str = str(state.get("run_id") or "")
+                if name in INTERACTIVE_TOOLS:
+                    payload = build_interactive_interrupt_payload(
+                        run_id=run_id_str,
+                        step=step,
+                        tool_name=name,
+                        args=args,
+                        city=str(state.get("city") or "北京"),
+                        reason=decision.reason,
+                    )
+                else:
+                    payload = InterruptPayload(
+                        run_id=run_id_str,
+                        step=step,
+                        kind="tool_approval",
+                        tool_name=name,
+                        tool_args=args,
+                        risk_level=decision.risk_level,
+                        reason=decision.reason,
+                        editable_fields=decision.editable_fields,
+                    ).model_dump()
+                trace = [*list(state.get("trace") or []), *new_trace_items]
+                out: dict[str, Any] = {
+                    "policy_action": "require_approval",
+                    "ready_batch": [],
+                    "pending_tool_calls": pending[idx:],
+                    "seen_interactive_tools": seen_interactive,
+                    "trace": trace,
+                    "interrupt_payload": payload,
+                    "approved_args": None,
+                    "approval_status": None,
+                }
+                if synthetic_messages:
+                    out["messages"] = synthetic_messages
+                return out
+
+            ready_batch.append(tc)
+            temp_seen.append(
+                canonical_tool_call_key(name, args, tool_defaults=tool_defaults)
+            )
+            temp_total += 1
+            idx += 1
+
+        remaining = pending[idx:]
+        trace = [*list(state.get("trace") or []), *new_trace_items]
+        out = {
+            "policy_action": "allow" if ready_batch else "deny",
+            "ready_batch": ready_batch,
+            "pending_tool_calls": remaining,
+            "seen_interactive_tools": seen_interactive,
+            "trace": trace,
+            "interrupt_payload": None,
+            "approved_args": None,
+            "approval_status": None,
+        }
+        if synthetic_messages:
+            out["messages"] = synthetic_messages
+        return out
+
+    return policy_gate_node
+
+
+def make_human_approval_node():
+    async def human_approval_node(state: AgentGraphState) -> dict[str, Any]:
+        # Keep everything before interrupt() pure and side-effect-free for deterministic resume.
+        intr_dict = state.get("interrupt_payload") or {}
+        resume_val = interrupt(intr_dict)
+        return handle_human_approval_resume(state, intr_dict, resume_val)
+
+    return human_approval_node
+
+
+def make_execute_tool_node(
+    *,
+    tool_map: dict[str, BaseTool],
+    tool_defaults: dict[str, dict[str, Any]],
+    active_cache: ReadOnlyToolCache,
+    idempotency_store: Optional[IdempotencyStore] = None,
+    tracer: Optional[RunTracer] = None,
+):
+    async def execute_tool_node(state: AgentGraphState) -> dict[str, Any]:
+        batch = list(state.get("ready_batch") or [])
+        if not batch:
+            return {"ready_batch": []}
+
+        run_id = str(state.get("run_id") or "")
+        step = int(state.get("step") or 1)
+        thought = state.get("current_thought") or ""
+        approved_args = state.get("approved_args")
+        approval_status = state.get("approval_status")
+        intr_dict = state.get("interrupt_payload") or {}
+        policy_action = "require_approval" if approval_status else "allow"
+        policy_reason = str(intr_dict.get("reason") or "") if approval_status else ""
+
+        prepared: list[tuple[str, dict[str, Any], str]] = []
+        for idx, tc in enumerate(batch):
+            name = str(tc.get("name") or "")
+            orig_args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            effective_args = (
+                dict(approved_args)
+                if (idx == 0 and isinstance(approved_args, dict))
+                else dict(orig_args)
+            )
+            call_id = str(tc.get("id") or f"call_{step}_{idx}_{name}")
+            prepared.append((name, effective_args, call_id))
+            emit_event(
+                {
+                    "type": "tool_start",
+                    "step": step,
+                    "tool_name": name,
+                    "tool_args": effective_args,
+                    "thought": thought,
+                }
+            )
+
+        async def _run_one(
+            name: str, effective_args: dict[str, Any], call_id: str
+        ) -> tuple[str, bool, bool, int, Optional[str], bool]:
+            t0 = time.monotonic()
+            if not approval_status and name in READ_ONLY_TOOLS:
+                cached = active_cache.get(name, effective_args, tool_defaults=tool_defaults)
+                if cached is not None:
+                    elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+                    return cached, True, True, elapsed_ms, None, False
+
+            is_guarded_write = bool(approval_status) or (name in APPROVAL_TOOLS)
+            exec_key = f"{run_id}:{step}:{call_id}" if run_id else ""
+            if is_guarded_write and idempotency_store is not None and exec_key:
+                idem_state, prev = idempotency_store.try_begin_tool(exec_key, run_id, name)
+                if idem_state == "completed" and prev is not None:
+                    elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+                    prev_json, prev_ok = prev
+                    prev_err = extract_tool_error(prev_json)
+                    return (
+                        prev_json,
+                        prev_ok,
+                        False,
+                        elapsed_ms,
+                        prev_err["error_code"] if prev_err else None,
+                        True,
+                    )
+                if idem_state == "in_progress":
+                    elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+                    busy_json = json.dumps(
+                        {
+                            "ok": False,
+                            "error": "该写操作正在执行中，已拦截并发重复触发。",
+                            "error_code": "CONFLICT_BUSY",
+                            "retryable": False,
+                        },
+                        ensure_ascii=False,
+                    )
+                    return busy_json, False, False, elapsed_ms, "CONFLICT_BUSY", False
+
+            obs_str, ok, err_code = await _execute_tool_call(tool_map, name, effective_args)
+            elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
+
+            if is_guarded_write and idempotency_store is not None and exec_key:
+                if ok or err_code in ("CONFLICT_BUSY", "AUTH_REQUIRED", "INVALID_ARGS"):
+                    idempotency_store.finish_tool(exec_key, obs_str, ok)
+                else:
+                    idempotency_store.fail_tool(exec_key)
+
+            if ok and not approval_status and name in READ_ONLY_TOOLS:
+                active_cache.set(name, effective_args, obs_str, tool_defaults=tool_defaults)
+            elif ok and name in ("trigger_city_crawl", "send_weekend_digest"):
+                active_cache.invalidate_city(str(effective_args.get("city") or ""))
+
+            return obs_str, ok, False, elapsed_ms, err_code, False
+
+        results = await asyncio.gather(
+            *(_run_one(name, args, call_id) for name, args, call_id in prepared)
+        )
+
+        seen_calls = list(state.get("seen_calls") or [])
+        total_tool_calls = int(state.get("total_tool_calls") or 0)
+        cache_hits = int(state.get("cache_hits") or 0)
+        observations = list(state.get("observations") or [])
+        trace = list(state.get("trace") or [])
+        tool_messages: list[ToolMessage] = []
+        step_obs_for_conv: list[tuple[str, str, bool]] = []
+
+        for (name, effective_args, call_id), (
+            obs_str,
+            ok,
+            cache_hit,
+            duration_ms,
+            err_code,
+            replayed,
+        ) in zip(prepared, results):
+            seen_calls.append(
+                canonical_tool_call_key(name, effective_args, tool_defaults=tool_defaults)
+            )
+            total_tool_calls += 1
+            if cache_hit:
+                cache_hits += 1
+            if ok:
+                observations.append(obs_str)
+            step_obs_for_conv.append((name, obs_str, ok))
+
+            obs_summary = summarize_tool_observation(name, obs_str)
+            if cache_hit:
+                obs_summary = f"{obs_summary}（命中缓存）"
+            elif replayed:
+                obs_summary = f"{obs_summary}（幂等回放）"
+
+            if tracer is not None:
+                tracer.record_span(
+                    f"tool:{name}",
+                    kind="tool",
+                    duration_ms=duration_ms,
+                    status="ok" if ok else "error",
+                    attributes={
+                        "step": step,
+                        "tool_name": name,
+                        "cache_hit": cache_hit,
+                        "replayed": replayed,
+                        "error_code": err_code or "",
+                    },
+                )
+
+            step_rec = ReActStep(
+                step=step,
+                thought=thought,
+                tool_name=name,
+                tool_args=effective_args,
+                observation_summary=obs_summary,
+                ok=ok,
+                policy_action=policy_action,
+                policy_reason=policy_reason,
+                approval_status=approval_status,
+                cache_hit=cache_hit,
+                duration_ms=duration_ms,
+                error_code=err_code,
+                replayed=replayed,
+            ).model_dump()
+            trace.append(step_rec)
+
+            emit_event(
+                {
+                    "type": "tool_end",
+                    "step": step,
+                    "tool_name": name,
+                    "tool_args": effective_args,
+                    "observation_summary": obs_summary,
+                    "ok": ok,
+                    "policy_action": policy_action,
+                    "policy_reason": policy_reason,
+                    "approval_status": approval_status,
+                    "cache_hit": cache_hit,
+                    "duration_ms": duration_ms,
+                    "error_code": err_code,
+                    "replayed": replayed,
+                }
+            )
+
+            ctx_obs = (
+                compress_observation(name, obs_str, max_chars=2400) if ok else obs_str
+            )
+            tool_messages.append(
+                ToolMessage(content=ctx_obs, tool_call_id=call_id, name=name)
+            )
+
+        tracker = ConvergenceTracker.from_dict(state.get("convergence_state"))
+        tracker.record_step(thought, step_obs_for_conv)
+        conv_res = is_converging(tracker)
+
+        stop_reason = str(state.get("stop_reason") or "")
+        early_stop_note = str(state.get("early_stop_note") or "")
+
+        started_at = float(state.get("started_at") or 0.0)
+        max_wall_time = float(state.get("max_wall_time") or 90.0)
+        budget = TokenBudget.from_dict(state.get("token_budget_state"))
+
+        if started_at > 0 and (time.monotonic() - started_at) > max_wall_time:
+            stop_reason = "wall_time_exceeded"
+            early_stop_note = "本次检索耗时已接近超时上限，已直接整理已有结果。"
+        elif not budget.can_continue_loop():
+            stop_reason = "token_budget_exceeded"
+            early_stop_note = "本轮 Token 预算已达上限，已停止继续检索并整理已有结果。"
+        elif not conv_res.is_converging and not state.get("pending_tool_calls"):
+            stop_reason = "converged_early"
+            early_stop_note = conv_res.reason
+            emit_event(
+                {
+                    "type": "guardrail",
+                    "stage": "loop",
+                    "action": "early_stop",
+                    "reason": conv_res.reason,
+                }
+            )
+
+        return {
+            "ready_batch": [],
+            "seen_calls": seen_calls,
+            "total_tool_calls": total_tool_calls,
+            "cache_hits": cache_hits,
+            "observations": observations,
+            "trace": trace,
+            "messages": tool_messages,
+            "convergence_state": tracker.to_dict(),
+            "stop_reason": stop_reason,
+            "early_stop_note": early_stop_note,
+            "interrupt_payload": None,
+            "approved_args": None,
+            "approval_status": None,
+            "approval_decision": None,
+        }
+
+    return execute_tool_node
+
+
+def make_finalize_node(
+    *,
+    llm: Any,
+    memory_backend: Optional[MemoryBackend] = None,
+    profile_store: Optional[UserProfileStore] = None,
+    tracer: Optional[RunTracer] = None,
+):
+    async def finalize_node(state: AgentGraphState) -> dict[str, Any]:
+        t0 = time.monotonic()
+        trace = list(state.get("trace") or [])
+        draft_text = str(state.get("draft_text") or "")
+        observations = list(state.get("observations") or [])
+        budget = TokenBudget.from_dict(state.get("token_budget_state"))
+        stop_reason = str(state.get("stop_reason") or "completed")
+        early_stop_note = str(state.get("early_stop_note") or "")
+        cache_hits = int(state.get("cache_hits") or 0)
+        started_at = float(state.get("started_at") or 0.0)
+        recalled_count = len(state.get("recalled_memories") or [])
+
+        final_status = "completed"
+
+        if stop_reason in ("wall_time_exceeded", "token_budget_exceeded") or (
+            trace and not budget.can_synthesize()
+        ):
+            if not budget.can_synthesize() and stop_reason == "completed":
+                stop_reason = "token_budget_exceeded"
+                early_stop_note = "本轮 Token 预算已耗尽，已零额外开销组装已有结果。"
+            answer = build_partial_result(
+                observations,
+                draft_text=draft_text,
+                reason=early_stop_note,
+            )
+            final_status = "partial"
+            emit_event(
+                {
+                    "type": "guardrail",
+                    "stage": "budget",
+                    "action": "partial_result",
+                    "reason": early_stop_note or "触发预算/超时降级，返回部分可用结果",
+                }
+            )
+        elif not trace and draft_text:
+            clean_summary, redacted = redact_secrets(draft_text)
+            if redacted:
+                emit_event(
+                    {
+                        "type": "guardrail",
+                        "stage": "output",
+                        "action": "redact",
+                        "reason": "已对输出中的疑似敏感凭据进行自动脱敏。",
+                    }
+                )
+            answer = AgentStructuredAnswer(
+                summary=clean_summary,
+                recommendations=[],
+                weather_tip=None,
+                follow_up_questions=[],
+            )
+        else:
+            if llm is None:
+                raise RuntimeError("LLM instance is required to run finalize_node.")
+            emit_event(
+                {
+                    "type": "status",
+                    "stage": "structuring",
+                    "step": len(trace) + 1,
+                    "node": "finalize_node",
+                }
+            )
+            ctx_limit = int(state.get("context_max_tokens") or 8000)
+            compacted_msgs, _ = compact_messages_for_llm(
+                list(state.get("messages") or []),
+                max_context_tokens=ctx_limit,
+            )
+            raw_answer = await synthesize_structured_answer(
+                llm,
+                compacted_msgs,
+                user_message=str(state.get("user_input") or ""),
+                draft_text=draft_text,
+                budget=budget,
+            )
+            answer, guard_meta = sanitize_structured_answer(raw_answer, observations)
+            if (
+                guard_meta["redacted_secrets"]
+                or guard_meta["cleared_urls"] > 0
+                or guard_meta["stripped_recs"] > 0
+            ):
+                reasons: list[str] = []
+                if guard_meta["redacted_secrets"]:
+                    reasons.append("敏感信息已脱敏")
+                if guard_meta["cleared_urls"] > 0:
+                    reasons.append(f"清理 {guard_meta['cleared_urls']} 条未核实链接")
+                if guard_meta["stripped_recs"] > 0:
+                    reasons.append(f"过滤 {guard_meta['stripped_recs']} 条未在工具结果中出现的活动")
+                emit_event(
+                    {
+                        "type": "guardrail",
+                        "stage": "output",
+                        "action": "sanitize",
+                        "reason": "；".join(reasons),
+                    }
+                )
+
+        if memory_backend is not None or profile_store is not None:
+            loc_dict = state.get("user_location") or {}
+            loc_dist = str(loc_dict.get("district") or "") if isinstance(loc_dict, dict) else ""
+            # 调度后台异步记忆提取与画像更新，不阻塞 SSE 首包与结束推送
+            task = asyncio.create_task(
+                _safe_retain_memories(
+                    memory_backend,
+                    profile_store,
+                    str(state.get("user_id") or "default"),
+                    str(state.get("user_input") or ""),
+                    str(state.get("city") or "北京"),
+                    loc_dist,
+                    trace,
+                )
+            )
+            _ = task
+
+        elapsed_ms = (
+            max(0, int((time.monotonic() - started_at) * 1000))
+            if started_at > 0
+            else 0
+        )
+        usage = budget.usage_summary()
+        usage["cache_hits"] = cache_hits
+        usage["elapsed_ms"] = elapsed_ms
+
+        if tracer is not None:
+            tracer.record_span(
+                "finalize",
+                kind="node",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                attributes={"status": final_status, "stop_reason": stop_reason},
+            )
+
+        ans_dict = answer.model_dump()
+        emit_event(
+            {
+                "type": "answer",
+                "data": ans_dict,
+                "trace": trace,
+                "status": final_status,
+                "stop_reason": stop_reason,
+                "token_usage": usage,
+                "elapsed_ms": elapsed_ms,
+                "cache_hits": cache_hits,
+                "run_id": str(state.get("run_id") or ""),
+                "trace_id": str(state.get("trace_id") or ""),
+                "recalled_memories": recalled_count,
+            }
+        )
+        return {
+            "answer": ans_dict,
+            "status": final_status,
+            "stop_reason": stop_reason,
+            "token_budget_state": budget.to_dict(),
+        }
+
+    return finalize_node

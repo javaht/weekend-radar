@@ -18,7 +18,7 @@ class IdempotencyStore:
         stale_in_progress_seconds: float = 120.0,
     ) -> None:
         if db_path is None:
-            root = Path(__file__).resolve().parent.parent
+            root = Path(__file__).resolve().parents[2]
             target = root / "data" / "agent_idempotency.sqlite"
             target.parent.mkdir(parents=True, exist_ok=True)
             self._db_path = str(target)
