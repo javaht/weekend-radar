@@ -7,7 +7,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -15,6 +15,7 @@ from langchain_openai import ChatOpenAI
 
 _VER_SUFFIX_RE = re.compile(r"/v\d+$")
 _PLACEHOLDER_SECRET_RE = re.compile(r"^(\{\{.*\}\}|\*+)$")
+_EMBEDDING_ENDPOINTS_RE = re.compile(r"/(?:embeddings?|chat/completions|models)$", re.IGNORECASE)
 
 PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
     "magic": {
@@ -84,6 +85,15 @@ def normalize_openai_base_url(base_url: str) -> str:
     if _VER_SUFFIX_RE.search(cleaned):
         return cleaned
     return f"{cleaned}/v1"
+
+
+def normalize_embedding_base_url(base_url: str) -> str:
+    """Normalize user-entered embedding URL (e.g. /v1/embedding or /v1/embeddings) to base /v<n>."""
+    cleaned = (base_url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    cleaned = _EMBEDDING_ENDPOINTS_RE.sub("", cleaned).rstrip("/")
+    return normalize_openai_base_url(cleaned)
 
 
 def is_local_or_private_host(url: str) -> bool:
@@ -259,3 +269,273 @@ def create_chat_model(settings: AgentSettings, temperature: float | None = None)
         kwargs["http_client"] = httpx.Client(trust_env=False, timeout=settings.timeout)
         kwargs["http_async_client"] = httpx.AsyncClient(trust_env=False, timeout=settings.timeout)
     return ChatOpenAI(**kwargs)
+
+
+LOCAL_INI_HEADER = (
+    "# ============================================================\n"
+    "#  本机私有配置覆盖（已被 .gitignore 忽略，绝不提交）\n"
+    "#  这里放真实 API Key、内网网关地址这类不能进公开仓库的值。\n"
+    "#  加载顺序: 内置默认值 → config.ini → config.local.ini（本文件最后覆盖）\n"
+    "# ============================================================\n\n"
+)
+
+
+@dataclass(frozen=True)
+class EmbeddingSettings:
+    base_url: str
+    model: str
+    api_key: str
+    dimension: Optional[int] = None
+    timeout: float = 20.0
+
+    @property
+    def key_configured(self) -> bool:
+        return bool(self.api_key)
+
+    def safe_summary(self) -> dict[str, Any]:
+        return {
+            "base_url": self.base_url,
+            "model": self.model,
+            "key": "***" if self.key_configured else "",
+            "key_configured": self.key_configured,
+            "dimension": self.dimension,
+        }
+
+
+def load_embedding_settings(project_root: Path | None = None) -> EmbeddingSettings:
+    """Load [embedding] settings from config.ini + config.local.ini + env overrides."""
+    root = project_root or Path(__file__).resolve().parent.parent
+    cp = configparser.ConfigParser(interpolation=None)
+    for fname in ("config.ini", "config.local.ini"):
+        cfg_path = root / fname
+        if cfg_path.is_file():
+            cp.read(cfg_path, encoding="utf-8")
+
+    emb_sec = cp["embedding"] if "embedding" in cp else {}
+    raw_base = (
+        os.environ.get("AGENT_EMBEDDING_BASE_URL")
+        or emb_sec.get("base_url", "")
+        or ""
+    ).strip()
+    base_url = normalize_embedding_base_url(raw_base)
+    model = (
+        os.environ.get("AGENT_EMBEDDING_MODEL")
+        or emb_sec.get("model", "")
+        or ""
+    ).strip()
+    api_key = _clean_secret(
+        os.environ.get("AGENT_EMBEDDING_API_KEY")
+        or emb_sec.get("key", "")
+        or ""
+    )
+    dim_raw = (
+        os.environ.get("AGENT_EMBEDDING_DIM")
+        or emb_sec.get("dimension", "")
+        or ""
+    ).strip()
+    dim = int(dim_raw) if dim_raw.isdigit() else None
+    return EmbeddingSettings(
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        dimension=dim,
+    )
+
+
+def _upsert_ini_section_keys(
+    path: Path,
+    section: str,
+    updates: dict[str, str],
+    *,
+    create_header: str = "",
+) -> None:
+    """Line-preserving INI updater that keeps unrelated comments and sections intact."""
+    if not updates:
+        return
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(create_header, encoding="utf-8")
+
+    raw_text = path.read_text(encoding="utf-8")
+    lines = raw_text.splitlines(keepends=True)
+    out: list[str] = []
+    cur_section: Optional[str] = None
+    seen_keys: set[str] = set()
+    section_found = False
+
+    def _flush_missing(target_list: list[str]) -> None:
+        for k, v in updates.items():
+            if k not in seen_keys:
+                rhs = f" {v}" if v != "" else ""
+                target_list.append(f"{k} ={rhs}\n")
+                seen_keys.add(k)
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if cur_section == section:
+                _flush_missing(out)
+            cur_section = stripped[1:-1].strip()
+            if cur_section == section:
+                section_found = True
+            out.append(line)
+            continue
+
+        if cur_section == section and "=" in line and not stripped.startswith(("#", ";")):
+            lhs, _ = line.split("=", 1)
+            k_name = lhs.strip()
+            if k_name in updates:
+                val = updates[k_name]
+                rhs = f" {val}" if val != "" else ""
+                out.append(f"{lhs.rstrip()} ={rhs}\n")
+                seen_keys.add(k_name)
+                continue
+
+        out.append(line)
+
+    if cur_section == section:
+        _flush_missing(out)
+    elif not section_found:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        if out and out[-1].strip():
+            out.append("\n")
+        out.append(f"[{section}]\n")
+        _flush_missing(out)
+
+    path.write_text("".join(out), encoding="utf-8")
+
+
+def save_embedding_settings(
+    *,
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    api_key: Optional[str] = None,
+    clear_key: bool = False,
+    project_root: Path | None = None,
+) -> EmbeddingSettings:
+    """Persist [embedding] config: base_url/model -> config.ini, key -> config.local.ini only."""
+    root = project_root or Path(__file__).resolve().parent.parent
+    ini_path = root / "config.ini"
+    local_path = root / "config.local.ini"
+
+    public_updates: dict[str, str] = {}
+    if base_url is not None:
+        clean_base = normalize_embedding_base_url(base_url) if base_url.strip() else ""
+        public_updates["base_url"] = clean_base
+    if model is not None:
+        public_updates["model"] = model.strip()
+
+    if public_updates:
+        _upsert_ini_section_keys(ini_path, "embedding", public_updates)
+        # If config.local.ini already overrides [embedding] base_url/model, update it there too
+        if local_path.is_file():
+            cp_local = configparser.ConfigParser(interpolation=None)
+            cp_local.read(local_path, encoding="utf-8")
+            if "embedding" in cp_local:
+                local_override = {
+                    k: v for k, v in public_updates.items() if k in cp_local["embedding"]
+                }
+                if local_override:
+                    _upsert_ini_section_keys(
+                        local_path, "embedding", local_override, create_header=LOCAL_INI_HEADER
+                    )
+
+    if clear_key:
+        _upsert_ini_section_keys(
+            local_path, "embedding", {"key": ""}, create_header=LOCAL_INI_HEADER
+        )
+    elif api_key is not None:
+        cleaned_key = _clean_secret(api_key)
+        if cleaned_key:
+            _upsert_ini_section_keys(
+                local_path, "embedding", {"key": cleaned_key}, create_header=LOCAL_INI_HEADER
+            )
+
+    return load_embedding_settings(project_root=root)
+
+
+def _is_embedding_model_id(model_id: str) -> bool:
+    low = model_id.lower()
+    return any(
+        kw in low
+        for kw in ("bge", "embed", "m3", "e5", "gte", "jina", "nomic", "vector")
+    )
+
+
+async def fetch_embedding_models(
+    *,
+    base_url: str = "",
+    api_key: str = "",
+    project_root: Path | None = None,
+    client: Optional[httpx.AsyncClient] = None,
+) -> dict[str, Any]:
+    """Fetch available models from /models and sort embedding-capable IDs to the top."""
+    saved = load_embedding_settings(project_root=project_root)
+    eff_base = normalize_embedding_base_url(base_url) if base_url.strip() else saved.base_url
+    submitted_key = _clean_secret(api_key)
+    eff_key = submitted_key or saved.api_key
+
+    if not eff_base:
+        return {
+            "ok": False,
+            "models": [],
+            "count": 0,
+            "current": saved.model,
+            "note": "请先填写向量模型接口地址 (base_url)",
+        }
+
+    url = f"{eff_base}/models"
+    headers = {"Content-Type": "application/json"}
+    if eff_key:
+        headers["Authorization"] = f"Bearer {eff_key}"
+
+    try:
+        if client is not None:
+            resp = await client.get(url, headers=headers)
+        else:
+            trust_env = not is_local_or_private_host(url)
+            async with httpx.AsyncClient(trust_env=trust_env, timeout=12.0) as local_client:
+                resp = await local_client.get(url, headers=headers)
+        if resp.status_code != 200:
+            return {
+                "ok": False,
+                "models": [],
+                "count": 0,
+                "current": saved.model,
+                "note": f"网关返回 HTTP {resp.status_code}：{resp.text[:160]}",
+            }
+        data = resp.json()
+        raw_ids: list[str] = []
+        seen: set[str] = set()
+        for item in data.get("data") or []:
+            if isinstance(item, dict) and item.get("id"):
+                mid = str(item["id"]).strip()
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    raw_ids.append(mid)
+
+        emb_first = [m for m in raw_ids if _is_embedding_model_id(m)]
+        others = [m for m in raw_ids if not _is_embedding_model_id(m)]
+        ordered = emb_first + others
+        note = (
+            f"其中 {len(emb_first)} 个向量相关模型已置顶"
+            if emb_first
+            else f"共返回 {len(ordered)} 个模型"
+        )
+        return {
+            "ok": bool(ordered),
+            "models": ordered,
+            "count": len(ordered),
+            "embedding_count": len(emb_first),
+            "current": saved.model,
+            "note": note if ordered else "接口返回为空模型列表",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "models": [],
+            "count": 0,
+            "current": saved.model,
+            "note": f"请求 /models 失败：{exc}",
+        }

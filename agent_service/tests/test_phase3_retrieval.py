@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 import math
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.checkpoint.memory import MemorySaver
+
+from agent_service.config import (
+    fetch_embedding_models,
+    load_embedding_settings,
+    normalize_embedding_base_url,
+    save_embedding_settings,
+)
 
 from agent_service.eval.retrieval_eval import (
     BENCHMARK_EVENTS,
@@ -373,6 +382,171 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
             prof_res = client.get("/api/agent/profile?user_id=smoke_profile")
             self.assertEqual(prof_res.status_code, 200)
             self.assertEqual(prof_res.json()["user_id"], "smoke_profile")
+
+    async def test_embedding_config_persistence_batching_dim_adapt_and_models_fetch(self) -> None:
+        self.assertEqual(
+            normalize_embedding_base_url("https://api.siliconflow.cn/v1/embedding"),
+            "https://api.siliconflow.cn/v1",
+        )
+        self.assertEqual(
+            normalize_embedding_base_url("http://100.89.91.18:3425"),
+            "http://100.89.91.18:3425/v1",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.ini").write_text(
+                "[llm]\nprovider = deepseek\n\n[embedding]\nbase_url =\nmodel =\nkey =\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                saved = save_embedding_settings(
+                    base_url="https://api.siliconflow.cn/v1/embedding",
+                    model="BAAI/bge-m3",
+                    api_key="sk-secret-emb-key",
+                    project_root=root,
+                )
+                self.assertEqual(saved.base_url, "https://api.siliconflow.cn/v1")
+                self.assertEqual(saved.model, "BAAI/bge-m3")
+                self.assertEqual(saved.api_key, "sk-secret-emb-key")
+                self.assertTrue(saved.key_configured)
+                self.assertNotIn("sk-secret-emb-key", (root / "config.ini").read_text(encoding="utf-8"))
+                self.assertIn("sk-secret-emb-key", (root / "config.local.ini").read_text(encoding="utf-8"))
+
+                # Mask *** must NOT overwrite real secret
+                after_mask = save_embedding_settings(api_key="***", project_root=root)
+                self.assertEqual(after_mask.api_key, "sk-secret-emb-key")
+
+                # clear_key removes secret cleanly
+                cleared = save_embedding_settings(clear_key=True, project_root=root)
+                self.assertEqual(cleared.api_key, "")
+                self.assertFalse(cleared.key_configured)
+
+            # Test batching (70 texts -> 32 + 32 + 6) + dynamic dim adaptation (256 -> 8)
+            batch_sizes: list[int] = []
+
+            def batch_handler(request: httpx.Request) -> httpx.Response:
+                if str(request.url).endswith("/models"):
+                    return httpx.Response(
+                        200,
+                        json={
+                            "data": [
+                                {"id": "deepseek-chat"},
+                                {"id": "BAAI/bge-m3"},
+                                {"id": "group/bge"},
+                            ]
+                        },
+                    )
+                body = request.content.decode("utf-8")
+                import json
+
+                payload = json.loads(body)
+                inp = payload["input"]
+                batch_sizes.append(len(inp))
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"index": idx, "embedding": [1.0 if j == (idx % 8) else 0.0 for j in range(8)]}
+                            for idx in range(len(inp))
+                        ]
+                    },
+                )
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(batch_handler)) as client:
+                with patch.dict(os.environ, {}, clear=True):
+                    models_res = await fetch_embedding_models(
+                        base_url="http://100.89.91.18:3425",
+                        api_key="k",
+                        project_root=root,
+                        client=client,
+                    )
+                    self.assertTrue(models_res["ok"])
+                    # Embedding models sorted ahead of chat models
+                    self.assertEqual(models_res["models"][:2], ["BAAI/bge-m3", "group/bge"])
+
+                provider = OpenAICompatibleEmbeddingProvider(
+                    "http://100.89.91.18:3425",
+                    "k",
+                    "group/bge",
+                    batch_size=32,
+                    client=client,
+                )
+                vecs = await provider.embed_texts([f"doc {i}" for i in range(70)])
+                self.assertEqual(batch_sizes, [32, 32, 6])
+                self.assertEqual(len(vecs), 70)
+                self.assertEqual(len(vecs[0]), 8)
+
+                # EventIndexStore dynamically adapts vec0 dimension from initial 1024 to actual 8
+                idx_store = EventIndexStore(
+                    db_path=root / "dyn_index.sqlite",
+                    embedding_provider=OpenAICompatibleEmbeddingProvider(
+                        "http://100.89.91.18:3425",
+                        "k",
+                        "group/bge",
+                        batch_size=32,
+                        client=client,
+                    ),
+                )
+                try:
+                    stats = await idx_store.sync_events(BENCHMARK_EVENTS[:3])
+                    self.assertEqual(stats["indexed"], 3)
+                    self.assertEqual(idx_store._vec_dim, 8)
+                    hits = await idx_store.vector_search("美术馆", city="北京", top_k=3)
+                    self.assertGreaterEqual(len(hits), 1)
+                finally:
+                    idx_store.close()
+
+    def test_fastapi_embedding_config_endpoints_isolated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.ini").write_text(
+                "[embedding]\nbase_url =\nmodel =\nkey =\n", encoding="utf-8"
+            )
+            (root / "data").mkdir(parents=True, exist_ok=True)
+            with TestClient(app) as client:
+                orig_root = app.state.project_root
+                orig_index = app.state.event_index
+                orig_prov = app.state.embedding_provider
+                try:
+                    app.state.project_root = root
+                    tmp_idx = EventIndexStore(
+                        db_path=root / "event_index.sqlite",
+                        embedding_provider=LocalHashEmbeddingProvider(dimension=256),
+                    )
+                    app.state.event_index = tmp_idx
+
+                    with patch.dict(os.environ, {}, clear=True):
+                        put_res = client.put(
+                            "/api/agent/embedding/config",
+                            json={
+                                "base_url": "https://api.siliconflow.cn/v1",
+                                "model": "BAAI/bge-m3",
+                                "key": "sk-api-test-key",
+                            },
+                        )
+                        self.assertEqual(put_res.status_code, 200)
+                        data = put_res.json()
+                        self.assertEqual(data["model"], "BAAI/bge-m3")
+                        self.assertEqual(data["key"], "***")
+                        self.assertTrue(data["key_configured"])
+                        self.assertEqual(data["provider_name"], "openai-compatible:BAAI/bge-m3")
+
+                        sec_res = client.get("/api/agent/embedding/secret")
+                        self.assertEqual(sec_res.status_code, 200)
+                        self.assertEqual(sec_res.json()["value"], "sk-api-test-key")
+
+                        get_res = client.get("/api/agent/embedding/config")
+                        self.assertEqual(get_res.status_code, 200)
+                        self.assertEqual(get_res.json()["key"], "***")
+                finally:
+                    if getattr(app.state, "event_index", None) is not None and app.state.event_index is not orig_index:
+                        app.state.event_index.close()
+                    app.state.project_root = orig_root
+                    app.state.event_index = orig_index
+                    app.state.embedding_provider = orig_prov
+                    if getattr(app.state, "hybrid_retriever", None) is not None:
+                        app.state.hybrid_retriever.index_store = orig_index
 
 
 if __name__ == "__main__":

@@ -39,6 +39,19 @@ class RetrievalSearchRequest(BaseModel):
     mode: Literal["agentic", "hybrid", "bm25", "vector"] = "agentic"
 
 
+class EmbeddingConfigUpdateRequest(BaseModel):
+    base_url: Optional[str] = None
+    model: Optional[str] = None
+    key: Optional[str] = None
+    clear_key: bool = False
+    resync: bool = False
+
+
+class EmbeddingModelsRequest(BaseModel):
+    base_url: Optional[str] = None
+    key: Optional[str] = None
+
+
 class ChatHistoryItem(BaseModel):
     role: Literal["user", "assistant"]
     content: str

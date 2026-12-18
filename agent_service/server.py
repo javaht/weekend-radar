@@ -11,7 +11,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from .config import AgentSettings, create_chat_model, load_agent_settings
+from .config import (
+    AgentSettings,
+    create_chat_model,
+    fetch_embedding_models,
+    load_agent_settings,
+    load_embedding_settings,
+    save_embedding_settings,
+)
 from .graph import (
     get_graph_mermaid,
     get_graph_run_state,
@@ -36,6 +43,8 @@ from .schemas import (
     AgentChatRequest,
     AgentResumeRequest,
     AgentSyncResponse,
+    EmbeddingConfigUpdateRequest,
+    EmbeddingModelsRequest,
     LocationResolveRequest,
     RetrievalSearchRequest,
 )
@@ -60,7 +69,8 @@ async def lifespan(app: FastAPI):
     app.state.idempotency_store = IdempotencyStore()
     app.state.trace_store = TraceStore()
     app.state.profile_store = UserProfileStore()
-    app.state.embedding_provider = create_embedding_provider()
+    app.state.project_root = root
+    app.state.embedding_provider = create_embedding_provider(project_root=root)
     app.state.event_index = EventIndexStore(embedding_provider=app.state.embedding_provider)
     app.state.hybrid_retriever = HybridRetriever(app.state.event_index)
     app.state.reranker = create_reranker()
@@ -221,6 +231,88 @@ async def search_retrieval_index(req: RetrievalSearchRequest, request: Request) 
         "returned": len(results),
         "items": [r.to_dict() for r in results],
     }
+
+
+@app.get("/api/agent/embedding/config")
+async def get_embedding_config(request: Request) -> dict:
+    root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
+    emb = load_embedding_settings(project_root=root)
+    provider = getattr(request.app.state, "embedding_provider", None)
+    index = getattr(request.app.state, "event_index", None)
+    return {
+        "ok": True,
+        **emb.safe_summary(),
+        "provider_name": getattr(provider, "provider_name", "local-hash"),
+        "active_dimension": int(getattr(provider, "dimension", 256) or 256),
+        "index_docs": index.count_docs() if index is not None else 0,
+    }
+
+
+@app.get("/api/agent/embedding/secret")
+async def reveal_embedding_secret(request: Request) -> dict:
+    root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
+    emb = load_embedding_settings(project_root=root)
+    return {
+        "value": emb.api_key,
+        "configured": emb.key_configured,
+    }
+
+
+@app.put("/api/agent/embedding/config")
+async def update_embedding_config(
+    req: EmbeddingConfigUpdateRequest, request: Request
+) -> dict:
+    import asyncio
+
+    root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
+    prev_provider = getattr(request.app.state, "embedding_provider", None)
+    prev_name = getattr(prev_provider, "provider_name", "")
+
+    emb = save_embedding_settings(
+        base_url=req.base_url,
+        model=req.model,
+        api_key=req.key,
+        clear_key=req.clear_key,
+        project_root=root,
+    )
+    new_provider = create_embedding_provider(project_root=root)
+    new_name = getattr(new_provider, "provider_name", "local-hash")
+
+    old_index = getattr(request.app.state, "event_index", None)
+    index_db_path = getattr(old_index, "_db_path", None)
+    if old_index is not None and hasattr(old_index, "close"):
+        old_index.close()
+    new_index = EventIndexStore(db_path=index_db_path, embedding_provider=new_provider)
+    request.app.state.embedding_provider = new_provider
+    request.app.state.event_index = new_index
+    if getattr(request.app.state, "hybrid_retriever", None) is not None:
+        request.app.state.hybrid_retriever.index_store = new_index
+
+    sync_stats: Optional[dict[str, int]] = None
+    radar_db = root / "data" / "radar.sqlite"
+    if req.resync:
+        sync_stats = await new_index.sync_from_radar_db(radar_db)
+    elif new_name != prev_name or req.key is not None or req.base_url is not None:
+        asyncio.create_task(new_index.sync_from_radar_db(radar_db))
+
+    return {
+        "ok": True,
+        **emb.safe_summary(),
+        "provider_name": new_name,
+        "active_dimension": int(getattr(new_provider, "dimension", 256) or 256),
+        "index_docs": new_index.count_docs(),
+        "sync_stats": sync_stats,
+    }
+
+
+@app.post("/api/agent/embedding/models")
+async def list_embedding_models(req: EmbeddingModelsRequest, request: Request) -> dict:
+    root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
+    return await fetch_embedding_models(
+        base_url=req.base_url or "",
+        api_key=req.key or "",
+        project_root=root,
+    )
 
 
 @app.get("/api/agent/location/districts")

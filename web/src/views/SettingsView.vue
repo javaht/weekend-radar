@@ -307,6 +307,137 @@
           </div>
         </div>
 
+        <!-- 2.5 [embedding] 向量模型配置 -->
+        <div class="border-t border-hairline pt-4">
+          <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h3 class="font-mono text-[11px] font-semibold uppercase tracking-wider text-muted">
+              [embedding] 向量模型（语义检索）
+            </h3>
+            <span
+              v-if="embOnline"
+              class="rounded-full border border-hairline bg-surface-soft px-2 py-0.5 font-mono text-[10px] text-muted"
+            >
+              当前引擎：{{ embConfig.provider_name }} · {{ embConfig.active_dimension }}d · 已索引 {{ embConfig.index_docs }} 条
+            </span>
+            <span
+              v-else
+              class="rounded-full border border-accent-amber/30 bg-accent-amber/10 px-2 py-0.5 text-[10px] text-accent-amber"
+            >
+              Agent 服务未连接（端口 8001）
+            </span>
+          </div>
+
+          <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label class="field-label">接口地址 (base_url)</label>
+              <input
+                v-model="embConfig.base_url"
+                @blur="saveEmbeddingPatch({ base_url: embConfig.base_url })"
+                type="text"
+                placeholder="例: https://api.siliconflow.cn/v1 或 http://100.89.91.18:3425"
+                class="field"
+              />
+            </div>
+            <div>
+              <label class="field-label">模型名称 (model)</label>
+              <div class="flex gap-2">
+                <select
+                  v-if="embModelOptions.length && !embModelManual"
+                  v-model="embConfig.model"
+                  @change="saveEmbeddingPatch({ model: embConfig.model })"
+                  class="field min-w-0"
+                >
+                  <option value="">留空（使用本地哈希向量）</option>
+                  <option v-for="m in embModelOptions" :key="m" :value="m">{{ m }}</option>
+                </select>
+                <input
+                  v-else
+                  v-model="embConfig.model"
+                  @blur="saveEmbeddingPatch({ model: embConfig.model })"
+                  type="text"
+                  class="field min-w-0"
+                  placeholder="例: BAAI/bge-m3 或 group/bge（留空走本地向量）"
+                />
+                <button
+                  type="button"
+                  @click="handleFetchEmbModels"
+                  :disabled="fetchingEmbModels"
+                  title="从向量网关 /models 接口拉取可用模型列表"
+                  class="tactile-button flex h-[34px] flex-shrink-0 items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-2.5 text-[11px] font-medium text-muted transition-colors hover:border-ink/30 hover:text-ink disabled:opacity-50"
+                >
+                  <span v-if="fetchingEmbModels" class="h-3 w-3 animate-spin rounded-full border-2 border-muted border-t-transparent"></span>
+                  <svg v-else class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 12a9 9 0 0 0-9-9 9 9 0 0 0-6.7 3M3 12a9 9 0 0 0 9 9 9 9 0 0 0 6.7-3" />
+                    <path d="M3 4v5h5M21 20v-5h-5" />
+                  </svg>
+                  <span>获取模型</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <span v-if="embModelNote" class="text-[11px]" :class="embModelFetchOk ? 'text-accent-green' : 'text-accent'">
+              {{ embModelNote }}
+            </span>
+            <button
+              v-if="embModelOptions.length"
+              type="button"
+              @click="embModelManual = !embModelManual"
+              class="text-[11px] text-muted underline-offset-2 hover:text-ink hover:underline"
+            >
+              {{ embModelManual ? '从列表选择' : '手动输入模型 id' }}
+            </button>
+          </div>
+
+          <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-4">
+            <div class="sm:col-span-3">
+              <label class="field-label">API 密钥 (key)</label>
+              <div class="flex items-center gap-2">
+                <div class="relative flex-1">
+                  <input
+                    v-model="embConfig.key"
+                    @blur="onEmbKeyBlur"
+                    :type="showEmbKey ? 'text' : 'password'"
+                    autocomplete="off"
+                    placeholder="输入向量接口密钥后移开焦点自动保存；留空读取环境变量"
+                    class="field pr-16"
+                  />
+                  <button
+                    type="button"
+                    @click="toggleShowEmbKey"
+                    :disabled="revealingEmbKey"
+                    class="absolute right-2 top-1/2 -translate-y-1/2 rounded-md px-2 py-1 text-[11px] text-muted hover:bg-surface-soft hover:text-ink disabled:opacity-50"
+                  >{{ revealingEmbKey ? '…' : (showEmbKey ? '隐藏' : '显示') }}</button>
+                </div>
+                <button
+                  v-if="embKeyConfigured"
+                  type="button"
+                  @click="clearEmbKey"
+                  class="tactile-button h-[36px] flex-shrink-0 rounded-xl border border-hairline bg-white px-2.5 text-[11px] text-muted hover:border-accent/40 hover:text-accent"
+                >
+                  清除密钥
+                </button>
+              </div>
+              <p class="mt-1 text-[11px] text-muted-soft">
+                {{ embKeyConfigured ? '已设置向量模型密钥（安全掩码展示，空输入不会误覆盖）。' : '尚未设置独立密钥（将尝试读取环境变量 AGENT_EMBEDDING_API_KEY）。' }}仅写入 git 忽略的 config.local.ini；留空模型名时自动使用本地 256 维向量。
+              </p>
+            </div>
+            <div class="flex flex-col">
+              <label class="field-label">向量索引操作</label>
+              <button
+                type="button"
+                @click="handleResyncEmbeddingIndex"
+                :disabled="syncingEmbIndex || !embOnline"
+                class="tactile-button flex h-[36px] items-center justify-center gap-1.5 rounded-xl border border-hairline bg-white px-3 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span v-if="syncingEmbIndex" class="h-3 w-3 animate-spin rounded-full border-2 border-ink border-t-transparent"></span>
+                <span>{{ syncingEmbIndex ? '同步重建中…' : '重建向量索引' }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
         <!-- 3. [push] 推送策略 -->
         <div class="border-t border-hairline pt-4">
           <h3 class="mb-3 font-mono text-[11px] font-semibold uppercase tracking-wider text-muted">
@@ -454,6 +585,13 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { api, type SourceHealthItem } from '../api/client'
+import {
+  fetchEmbeddingModels,
+  getEmbeddingConfig,
+  revealEmbeddingKey,
+  syncAgentRetrievalIndex,
+  updateEmbeddingConfig,
+} from '../api/agent'
 import GenrePrefs from '../components/GenrePrefs.vue'
 import SaveFlash from '../components/SaveFlash.vue'
 
@@ -675,6 +813,27 @@ const fetchingModels = ref(false)
 const modelNote = ref('')
 const modelFetchOk = ref(false)
 
+// [embedding] 向量模型配置状态
+const embOnline = ref(false)
+const embConfig = ref({
+  base_url: '',
+  model: '',
+  key: '',
+  provider_name: 'local-hash',
+  active_dimension: 256,
+  index_docs: 0,
+})
+const showEmbKey = ref(false)
+const revealingEmbKey = ref(false)
+const embKeyConfigured = ref(false)
+const revealedEmbKeyValue = ref('')
+const embModelOptions = ref<string[]>([])
+const embModelManual = ref(false)
+const fetchingEmbModels = ref(false)
+const embModelNote = ref('')
+const embModelFetchOk = ref(false)
+const syncingEmbIndex = ref(false)
+
 const saveFlash = ref<'' | 'ok' | 'error'>('')
 const saveMsg = ref('')
 let flashTimer: number | null = null
@@ -863,6 +1022,139 @@ async function handleFetchModels() {
   }
 }
 
+function applyEmbConfigResponse(res: any, submittedKey?: string) {
+  if (!res) return
+  embOnline.value = true
+  embConfig.value = {
+    base_url: res.base_url || '',
+    model: res.model || '',
+    key: res.key || '',
+    provider_name: res.provider_name || 'local-hash',
+    active_dimension: Number(res.active_dimension || 256),
+    index_docs: Number(res.index_docs || 0),
+  }
+  embKeyConfigured.value = Boolean(res.key_configured || res.key === '***')
+  if (submittedKey !== undefined) {
+    revealedEmbKeyValue.value = submittedKey
+    if (showEmbKey.value && submittedKey) {
+      embConfig.value.key = submittedKey
+    }
+  } else if (showEmbKey.value && revealedEmbKeyValue.value) {
+    embConfig.value.key = revealedEmbKeyValue.value
+  }
+}
+
+async function loadEmbeddingData() {
+  const res = await getEmbeddingConfig()
+  if (res) {
+    applyEmbConfigResponse(res)
+  } else {
+    embOnline.value = false
+  }
+}
+
+async function saveEmbeddingPatch(
+  patch: { base_url?: string; model?: string; key?: string; clear_key?: boolean; resync?: boolean },
+  submittedKey?: string
+) {
+  try {
+    const res = await updateEmbeddingConfig(patch)
+    applyEmbConfigResponse(res, submittedKey)
+    flash('ok', '已保存')
+    return true
+  } catch (e: any) {
+    flash('error', e.message || '保存向量模型配置失败')
+    return false
+  }
+}
+
+async function onEmbKeyBlur() {
+  const val = String(embConfig.value.key ?? '')
+  if (val === '***') return
+  if (showEmbKey.value && val === revealedEmbKeyValue.value) return
+  if (val.trim() === '') {
+    if (embKeyConfigured.value) {
+      embConfig.value.key = '***'
+      showEmbKey.value = false
+      flash('error', '留空不会清空已有密钥；如需删除请点「清除密钥」')
+    }
+    return
+  }
+  await saveEmbeddingPatch({ key: val.trim() }, val.trim())
+}
+
+async function clearEmbKey() {
+  if (!window.confirm('确认清除已保存的向量模型 API 密钥？')) return
+  const ok = await saveEmbeddingPatch({ clear_key: true }, '')
+  if (ok) {
+    embKeyConfigured.value = false
+    revealedEmbKeyValue.value = ''
+    showEmbKey.value = false
+    embConfig.value.key = ''
+  }
+}
+
+async function toggleShowEmbKey() {
+  if (showEmbKey.value) {
+    showEmbKey.value = false
+    if (embKeyConfigured.value) embConfig.value.key = '***'
+    return
+  }
+  revealingEmbKey.value = true
+  try {
+    const res = await revealEmbeddingKey()
+    embKeyConfigured.value = res.configured
+    revealedEmbKeyValue.value = res.value
+    if (res.configured) embConfig.value.key = res.value
+    showEmbKey.value = true
+  } catch (e: any) {
+    flash('error', e.message || '读取向量模型密钥失败')
+  } finally {
+    revealingEmbKey.value = false
+  }
+}
+
+async function handleFetchEmbModels() {
+  fetchingEmbModels.value = true
+  embModelNote.value = ''
+  try {
+    const res = await fetchEmbeddingModels({
+      base_url: embConfig.value.base_url,
+      key: embConfig.value.key,
+    })
+    embModelFetchOk.value = res.ok
+    if (res.ok) {
+      embModelOptions.value = res.models
+      embModelManual.value = false
+      if (res.current && !res.models.includes(res.current)) {
+        embModelNote.value = `已获取 ${res.count} 个模型（${res.note}）；当前「${res.current}」不在列表中，请重新选择`
+      } else {
+        embModelNote.value = `已获取 ${res.count} 个模型 · ${res.note}`
+      }
+    } else {
+      embModelNote.value = res.note || '获取失败，请检查接口地址与密钥'
+    }
+  } catch (e: any) {
+    embModelFetchOk.value = false
+    embModelNote.value = `获取失败: ${e.message}`
+  } finally {
+    fetchingEmbModels.value = false
+  }
+}
+
+async function handleResyncEmbeddingIndex() {
+  syncingEmbIndex.value = true
+  try {
+    const stats = await syncAgentRetrievalIndex()
+    await loadEmbeddingData()
+    flash('ok', `索引已同步：更新 ${stats.indexed} 条，共 ${stats.total} 条`)
+  } catch (e: any) {
+    flash('error', e.message || '重建向量索引失败')
+  } finally {
+    syncingEmbIndex.value = false
+  }
+}
+
 async function loadConfigData() {
   loadingConfig.value = true
   loadError.value = ''
@@ -1005,7 +1297,7 @@ async function toggleShowKey() {
 }
 
 onMounted(async () => {
-  await loadConfigData()
+  await Promise.all([loadConfigData(), loadEmbeddingData()])
   loadChannelValues()
 })
 

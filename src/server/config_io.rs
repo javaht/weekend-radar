@@ -10,6 +10,7 @@ pub const MASK: &str = "***";
 
 pub const SENSITIVE_KEYS: &[(&str, &str)] = &[
     ("llm", "key"),
+    ("embedding", "key"),
     ("push", "pushkey"),
     ("push", "secret"),
     ("push", "webhook"),

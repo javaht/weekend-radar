@@ -131,6 +131,7 @@ class EventIndexStore:
         )
         self._mem_conn: Optional[sqlite3.Connection] = None
         self._mem_lock = threading.RLock()
+        self._vec_dim = int(self.embedding_provider.dimension)
         if self._db_path == ":memory:":
             self._mem_conn = self._open_raw_connection()
         self._init_schema()
@@ -213,8 +214,15 @@ class EventIndexStore:
             row = conn.execute(
                 "SELECT value FROM index_meta WHERE key = 'embedding_dim'"
             ).fetchone()
+            prov_row = conn.execute(
+                "SELECT value FROM index_meta WHERE key = 'embedding_provider'"
+            ).fetchone()
             prev_dim = int(row[0]) if row and str(row[0]).isdigit() else None
-            if prev_dim is not None and prev_dim != dim:
+            prev_prov = str(prov_row[0]) if prov_row else None
+            cur_prov = getattr(self.embedding_provider, "provider_name", "local-hash")
+            if (prev_dim is not None and prev_dim != dim) or (
+                prev_prov is not None and prev_prov != cur_prov
+            ):
                 conn.execute("DROP TABLE IF EXISTS event_vec")
                 conn.execute("UPDATE event_docs SET content_hash = ''")
 
@@ -230,6 +238,11 @@ class EventIndexStore:
                 "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('embedding_dim', ?)",
                 (str(dim),),
             )
+            conn.execute(
+                "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('embedding_provider', ?)",
+                (cur_prov,),
+            )
+            self._vec_dim = dim
             conn.commit()
         finally:
             self._close_if_needed(conn)
@@ -287,6 +300,46 @@ class EventIndexStore:
         if to_upsert:
             texts = [item[2] for item in to_upsert]
             vectors = await self.embedding_provider.embed_texts(texts)
+
+            actual_dim = len(vectors[0]) if vectors and vectors[0] else self._vec_dim
+            if actual_dim != self._vec_dim:
+                conn_dim = self._connect()
+                try:
+                    with conn_dim:
+                        conn_dim.execute("DROP TABLE IF EXISTS event_vec")
+                        conn_dim.execute("UPDATE event_docs SET content_hash = ''")
+                        conn_dim.execute(
+                            f"""
+                            CREATE VIRTUAL TABLE IF NOT EXISTS event_vec USING vec0(
+                                event_id INTEGER PRIMARY KEY,
+                                embedding float[{actual_dim}]
+                            )
+                            """
+                        )
+                        conn_dim.execute(
+                            "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('embedding_dim', ?)",
+                            (str(actual_dim),),
+                        )
+                        self._vec_dim = actual_dim
+                finally:
+                    self._close_if_needed(conn_dim)
+
+                if skipped > 0:
+                    # Re-embed all incoming events so none remain missing from rebuilt vec0 table
+                    to_upsert = []
+                    skipped = 0
+                    for raw in events:
+                        raw_id = raw.get("id") if raw.get("id") is not None else raw.get("event_id")
+                        if raw_id is None:
+                            continue
+                        ev_id = int(raw_id)
+                        c_hash = compute_event_hash(raw)
+                        doc_text = build_event_document(raw)
+                        fts_text = tokenize_for_fts(doc_text)
+                        to_upsert.append((raw, ev_id, doc_text, fts_text, c_hash))
+                    vectors = await self.embedding_provider.embed_texts(
+                        [item[2] for item in to_upsert]
+                    )
 
         now = time.time()
         removed = 0

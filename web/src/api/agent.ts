@@ -434,6 +434,97 @@ export async function getAgentHealth(): Promise<AgentHealthResponse | null> {
   }
 }
 
+export interface AgentEmbeddingConfig {
+  ok: boolean
+  base_url: string
+  model: string
+  key: string
+  key_configured: boolean
+  provider_name: string
+  active_dimension: number
+  index_docs: number
+  sync_stats?: { indexed: number; skipped: number; removed: number; total: number } | null
+}
+
+export interface AgentEmbeddingModelsResponse {
+  ok: boolean
+  models: string[]
+  count: number
+  embedding_count?: number
+  current?: string
+  note: string
+}
+
+export async function getEmbeddingConfig(): Promise<AgentEmbeddingConfig | null> {
+  try {
+    const res = await fetch(resolveAgentUrl('/api/agent/embedding/config'), { cache: 'no-store' })
+    if (!res.ok) return null
+    return (await res.json()) as AgentEmbeddingConfig
+  } catch {
+    return null
+  }
+}
+
+export async function revealEmbeddingKey(): Promise<{ value: string; configured: boolean }> {
+  const res = await fetch(resolveAgentUrl('/api/agent/embedding/secret'), { cache: 'no-store' })
+  if (!res.ok) {
+    throw new Error(`读取向量模型密钥失败 (HTTP ${res.status})`)
+  }
+  return await res.json()
+}
+
+export async function updateEmbeddingConfig(patch: {
+  base_url?: string
+  model?: string
+  key?: string
+  clear_key?: boolean
+  resync?: boolean
+}): Promise<AgentEmbeddingConfig> {
+  const res = await fetch(resolveAgentUrl('/api/agent/embedding/config'), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  if (!res.ok) {
+    let msg = `保存向量模型配置失败 (HTTP ${res.status})`
+    try {
+      const err = await res.json()
+      if (err?.detail) msg = String(err.detail)
+    } catch {}
+    throw new Error(msg)
+  }
+  return await res.json()
+}
+
+export async function fetchEmbeddingModels(payload: {
+  base_url?: string
+  key?: string
+}): Promise<AgentEmbeddingModelsResponse> {
+  const res = await fetch(resolveAgentUrl('/api/agent/embedding/models'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) {
+    throw new Error(`获取模型列表失败 (HTTP ${res.status})`)
+  }
+  return await res.json()
+}
+
+export async function syncAgentRetrievalIndex(): Promise<{
+  ok: boolean
+  indexed: number
+  skipped: number
+  removed: number
+  total: number
+}> {
+  const res = await fetch(resolveAgentUrl('/api/agent/retrieval/sync'), { method: 'POST' })
+  if (!res.ok) {
+    throw new Error(`重建向量索引失败 (HTTP ${res.status})`)
+  }
+  return await res.json()
+}
+
 export function formatStructuredAnswerForCopy(
   structured?: AgentStructuredAnswer,
   fallbackText = ''

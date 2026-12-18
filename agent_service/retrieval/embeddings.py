@@ -4,12 +4,19 @@ import hashlib
 import math
 import os
 import re
+from pathlib import Path
 from typing import Any, Optional, Protocol
 
 import httpx
 import numpy as np
 
-from ..config import AgentSettings, is_local_or_private_host, load_agent_settings, normalize_openai_base_url
+from ..config import (
+    AgentSettings,
+    is_local_or_private_host,
+    load_agent_settings,
+    load_embedding_settings,
+    normalize_embedding_base_url,
+)
 
 _CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_+-]*", re.IGNORECASE)
@@ -191,8 +198,21 @@ class LocalHashEmbeddingProvider:
         return self._embed_one(text)
 
 
+def _infer_default_dim(model: str) -> int:
+    low = (model or "").lower()
+    if any(k in low for k in ("bge-m3", "group/bge", "bge-large", "text-embedding-v3")):
+        return 1024
+    if any(k in low for k in ("bge-base", "nomic")):
+        return 768
+    if "bge-small" in low:
+        return 512
+    if "text-embedding-3-large" in low:
+        return 3072
+    return 1536
+
+
 class OpenAICompatibleEmbeddingProvider:
-    """OpenAI-compatible /v1/embeddings provider with automatic LocalHash fallback."""
+    """OpenAI-compatible /v1/embeddings provider with batching and automatic LocalHash fallback."""
 
     def __init__(
         self,
@@ -201,16 +221,19 @@ class OpenAICompatibleEmbeddingProvider:
         model: str,
         *,
         dimension: Optional[int] = None,
-        timeout: float = 15.0,
+        timeout: float = 20.0,
+        batch_size: int = 32,
         client: Optional[httpx.AsyncClient] = None,
         fallback: Optional[LocalHashEmbeddingProvider] = None,
     ) -> None:
-        self._base_url = normalize_openai_base_url(base_url)
+        self._base_url = normalize_embedding_base_url(base_url)
         self._api_key = (api_key or "").strip()
         self._model = (model or "text-embedding-3-small").strip()
         self._client = client
         self._timeout = max(3.0, float(timeout))
-        self.dimension = int(dimension or 1536)
+        self._batch_size = max(1, min(64, int(batch_size)))
+        self._explicit_dimension = dimension
+        self.dimension = int(dimension or _infer_default_dim(self._model))
         self._fallback = fallback or LocalHashEmbeddingProvider(dimension=self.dimension)
         self.provider_name = f"openai-compatible:{self._model}"
 
@@ -220,27 +243,20 @@ class OpenAICompatibleEmbeddingProvider:
             hdrs["Authorization"] = f"Bearer {self._api_key}"
         return hdrs
 
-    async def _call_remote(self, texts: list[str]) -> list[list[float]]:
+    async def _call_batch(
+        self, local_or_injected: httpx.AsyncClient, batch: list[str]
+    ) -> list[list[float]]:
         url = f"{self._base_url}/embeddings"
-        body: dict[str, Any] = {"model": self._model, "input": texts}
-        if self.dimension and "text-embedding-3" in self._model:
-            body["dimensions"] = self.dimension
+        body: dict[str, Any] = {"model": self._model, "input": batch}
+        if self._explicit_dimension and "text-embedding-3" in self._model:
+            body["dimensions"] = self._explicit_dimension
 
-        if self._client is not None:
-            resp = await self._client.post(url, json=body, headers=self._headers())
-            resp.raise_for_status()
-            data = resp.json()
-        else:
-            trust_env = not is_local_or_private_host(self._base_url)
-            async with httpx.AsyncClient(
-                trust_env=trust_env, timeout=self._timeout
-            ) as local_client:
-                resp = await local_client.post(url, json=body, headers=self._headers())
-                resp.raise_for_status()
-                data = resp.json()
+        resp = await local_or_injected.post(url, json=body, headers=self._headers())
+        resp.raise_for_status()
+        data = resp.json()
 
         rows = sorted(data.get("data") or [], key=lambda r: int(r.get("index", 0)))
-        if len(rows) != len(texts):
+        if len(rows) != len(batch):
             raise ValueError("Embedding response count mismatch")
 
         vectors: list[list[float]] = []
@@ -249,6 +265,25 @@ class OpenAICompatibleEmbeddingProvider:
             self.dimension = int(arr.shape[0])
             vectors.append(_l2_normalize(arr))
         return vectors
+
+    async def _call_remote(self, texts: list[str]) -> list[list[float]]:
+        all_vectors: list[list[float]] = []
+        if self._client is not None:
+            for i in range(0, len(texts), self._batch_size):
+                all_vectors.extend(
+                    await self._call_batch(self._client, texts[i : i + self._batch_size])
+                )
+            return all_vectors
+
+        trust_env = not is_local_or_private_host(self._base_url)
+        async with httpx.AsyncClient(
+            trust_env=trust_env, timeout=self._timeout
+        ) as local_client:
+            for i in range(0, len(texts), self._batch_size):
+                all_vectors.extend(
+                    await self._call_batch(local_client, texts[i : i + self._batch_size])
+                )
+        return all_vectors
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -264,22 +299,28 @@ class OpenAICompatibleEmbeddingProvider:
         return vecs[0] if vecs else [0.0] * self.dimension
 
 
-def create_embedding_provider(settings: Optional[AgentSettings] = None) -> EmbeddingProvider:
-    """Create remote OpenAI-compatible provider when configured, else LocalHashEmbeddingProvider."""
-    emb_model = os.environ.get("AGENT_EMBEDDING_MODEL", "").strip()
-    dim_raw = os.environ.get("AGENT_EMBEDDING_DIM", "").strip()
-    if emb_model:
-        cfg = settings or load_agent_settings()
-        base_url = os.environ.get("AGENT_EMBEDDING_BASE_URL", "").strip() or cfg.base_url
-        api_key = os.environ.get("AGENT_EMBEDDING_API_KEY", "").strip() or cfg.api_key
-        dim = int(dim_raw) if dim_raw.isdigit() else 1536
+def create_embedding_provider(
+    settings: Optional[AgentSettings] = None,
+    *,
+    project_root: Optional[Path] = None,
+) -> EmbeddingProvider:
+    """Create remote OpenAI-compatible provider from [embedding] config/env, else LocalHashEmbeddingProvider."""
+    emb = load_embedding_settings(project_root=project_root)
+    if emb.model:
+        base_url = emb.base_url
+        api_key = emb.api_key
+        if not base_url:
+            cfg = settings or load_agent_settings(project_root=project_root)
+            base_url = cfg.base_url
+            api_key = api_key or cfg.api_key
         if base_url:
             return OpenAICompatibleEmbeddingProvider(
                 base_url=base_url,
                 api_key=api_key,
-                model=emb_model,
-                dimension=dim,
+                model=emb.model,
+                dimension=emb.dimension,
+                timeout=emb.timeout,
             )
 
-    local_dim = int(dim_raw) if dim_raw.isdigit() else 256
+    local_dim = int(emb.dimension) if emb.dimension else 256
     return LocalHashEmbeddingProvider(dimension=local_dim)
