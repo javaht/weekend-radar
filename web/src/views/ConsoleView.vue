@@ -6,7 +6,7 @@
         <div>
           <h2 class="text-[16px] font-semibold tracking-tight text-ink">采集与定时任务</h2>
           <p class="mt-1 text-[12px] text-muted">
-            选一次城市与推送范围，可直接立即执行或保存为定时任务（连通性探测跟随顶部城市 <strong class="text-ink">{{ city }}</strong>）
+            选一次城市与推送范围，可直接立即执行或保存为定时任务（依赖本服务常驻运行）
           </p>
         </div>
         <span class="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface-soft px-2.5 py-1">
@@ -109,99 +109,85 @@
         </div>
       </div>
 
-      <!-- 上次执行结果摘要条 -->
-      <div
-        v-if="props.taskStatus.last_result"
-        class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-hairline bg-surface-soft px-3 py-2 text-[12px]"
-      >
-        <span>
-          最近一次任务结果：
-          <strong :class="props.taskStatus.last_result.success ? 'text-accent-green' : (props.taskStatus.last_result.stopped ? 'text-accent-amber' : 'text-accent')">
-            {{ props.taskStatus.last_result.success ? '执行成功' : (props.taskStatus.last_result.stopped ? '已手动中止' : `退出码 ${props.taskStatus.last_result.exit_code}`) }}
-          </strong>
-          <span v-if="props.taskStatus.last_result.cities_total > 1" class="ml-1.5 text-muted">
-            （成功 {{ props.taskStatus.last_result.cities_ok }}/{{ props.taskStatus.last_result.cities_total }} 城）
-          </span>
-        </span>
-        <button
-          v-if="props.taskStatus.last_result.success"
-          @click="$emit('navigate', 'intel')"
-          class="text-[11px] font-medium text-accent-blue hover:underline"
-        >
-          查看最新活动情报 →
-        </button>
-      </div>
-
-      <!-- 底部动作栏：左探测，右执行 -->
-      <div class="mt-4 flex flex-wrap items-center justify-between gap-2">
-        <button
-          @click="handleProbe"
-          :disabled="probing || isBusy || props.taskStatus.running"
-          class="tactile-button flex h-[38px] items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3.5 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:opacity-50"
-        >
-          <span v-if="probing" class="h-3 w-3 animate-spin rounded-full border-2 border-ink border-t-transparent"></span>
-          <span>{{ probing ? '探测中…' : '连通性探测 (Probe)' }}</span>
-        </button>
-        <button
-          @click="handleRun"
-          :disabled="isBusy || props.taskStatus.running"
-          class="btn-primary tactile-button flex h-[38px] items-center disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <span v-if="isBusy || props.taskStatus.running" class="mr-2 inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent align-middle"></span>
-          立即执行 · {{ runButtonCityLabel }}
-        </button>
-      </div>
-
-      <!-- Probe 结果展示面板 -->
-      <div v-if="probeResult" class="mt-4 rounded-xl border border-hairline bg-surface-soft p-3.5 text-[12px]">
-        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-hairline pb-2">
-          <div class="font-medium text-ink">
-            {{ probeResult.city }} 探测完成：✅ {{ probeResult.ok_count }} / ❌ {{ probeResult.fail_count }}
+      <!-- 定时策略参数 -->
+      <div class="mt-4">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-muted">任务类型</label>
+            <select v-model="schedule.task_type" class="field">
+              <option value="run">日常采集 + 差分推送</option>
+              <option value="digest">本周末精选速览</option>
+            </select>
           </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <span
-              v-for="lp in probeResult.llm_probe"
-              :key="lp.protocol"
-              class="rounded-md px-2 py-0.5 text-[11px]"
-              :class="lp.ok ? 'bg-accent-green/10 text-accent-green' : 'bg-accent-soft text-accent'"
-            >
-              LLM {{ lp.protocol }}: {{ lp.ok ? '通' : lp.note }}
-            </span>
-            <button @click="probeResult = null" class="text-[11px] text-muted hover:text-ink">收起</button>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-muted">频率</label>
+            <select v-model="schedule.mode" class="field">
+              <option value="daily">每天</option>
+              <option value="weekly">每周指定星期</option>
+            </select>
+          </div>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-muted">时间</label>
+            <input v-model="schedule.time" type="time" class="field" />
           </div>
         </div>
-        <div class="mt-2 max-h-48 overflow-y-auto">
-          <div
-            v-for="s in probeResult.sources"
-            :key="s.name"
-            class="flex items-center justify-between gap-2 border-b border-hairline/60 py-1.5 text-[11px] last:border-none"
+
+        <div v-if="schedule.mode === 'weekly'" class="mt-2.5 flex flex-wrap gap-1.5">
+          <button
+            v-for="d in 7"
+            :key="d"
+            type="button"
+            @click="toggleWeekday(d)"
+            class="tactile-button rounded-lg border px-2.5 py-1 text-[11px] transition-colors"
+            :class="schedule.weekdays.includes(d)
+              ? 'border-ink bg-ink text-white'
+              : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
           >
-            <div class="flex items-center gap-2">
-              <span :class="s.ok ? 'text-accent-green' : 'text-accent'">{{ s.ok ? '✅' : '❌' }}</span>
-              <span class="font-mono font-medium text-ink">{{ s.name }}</span>
-              <span v-if="!s.enabled" class="rounded bg-white px-1 text-[10px] text-muted-soft">已停用</span>
-            </div>
-            <span class="truncate text-muted" :title="s.note">{{ s.note }}</span>
-          </div>
+            周{{ '一二三四五六日'[d - 1] }}
+          </button>
+        </div>
+
+        <label
+          v-if="schedule.task_type === 'digest'"
+          class="mt-2.5 inline-flex cursor-pointer items-center gap-2 text-[12px] text-muted"
+        >
+          <input v-model="schedule.refresh" type="checkbox" class="h-3.5 w-3.5 accent-ink" />
+          <span>推送精选前先刷新抓取一次该城市活动（推荐勾选）</span>
+        </label>
+      </div>
+
+      <!-- 动作栏：左生效摘要，右保存定时任务 + 立即执行 -->
+      <div class="mt-4 flex flex-wrap items-center justify-between gap-2">
+        <span class="rounded-full border border-hairline bg-surface-soft px-2.5 py-1 text-[11px] text-muted">
+          {{ scheduleScopeSummary }}
+        </span>
+        <div class="ml-auto flex flex-wrap items-center gap-2">
+          <button
+            @click="saveSchedule"
+            :disabled="scheduleLoading || scheduleSaving"
+            class="tactile-button flex h-[38px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-white px-4 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:opacity-50"
+          >
+            <span v-if="scheduleSaving" class="h-3 w-3 animate-spin rounded-full border-2 border-muted border-t-transparent"></span>
+            <span>{{ scheduleSaving ? '保存中…' : (scheduleSaved ? '已保存' : '保存定时任务') }}</span>
+          </button>
+          <button
+            @click="handleRun"
+            :disabled="isBusy || props.taskStatus.running"
+            class="btn-primary tactile-button flex h-[38px] items-center whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <span v-if="isBusy || props.taskStatus.running" class="mr-2 inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent align-middle"></span>
+            立即执行 · {{ runButtonCityLabel }}
+          </button>
         </div>
       </div>
 
-      <!-- 定时任务（复用上方采集城市与推送范围） -->
-      <div class="mt-5 border-t border-hairline pt-4">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-baseline gap-2">
-            <h3 class="text-[13px] font-semibold text-ink">定时任务</h3>
-            <span class="text-[11px] text-muted-soft">
-              使用上方所选城市与推送策略 · 依赖本服务常驻运行
-            </span>
-          </div>
-          <span class="rounded-full border border-hairline bg-surface-soft px-2 py-0.5 text-[10px] text-muted">
-            {{ scheduleScopeSummary }}
-          </span>
+      <!-- 已有定时任务列表 -->
+      <div class="mt-4 border-t border-hairline pt-3.5">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-[12px] font-semibold text-ink">已配置的定时任务</h3>
+          <span class="text-[11px] text-muted-soft">{{ schedules.length }} 条</span>
         </div>
-
-        <!-- 已有定时 -->
-        <div v-if="schedules.length" class="mt-3 space-y-2">
+        <div v-if="schedules.length" class="mt-2.5 space-y-2">
           <div
             v-for="s in schedules"
             :key="s.id"
@@ -253,59 +239,7 @@
             </div>
           </div>
         </div>
-        <p v-else class="mt-2.5 text-[12px] text-muted-soft">还没有定时任务，保存后立即生效</p>
-
-        <div class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-[1.25fr_1fr_0.85fr_auto] sm:items-end">
-          <div>
-            <label class="mb-1 block text-[11px] font-medium text-muted">任务类型</label>
-            <select v-model="schedule.task_type" class="field">
-              <option value="run">日常采集 + 差分推送</option>
-              <option value="digest">本周末精选速览</option>
-            </select>
-          </div>
-          <div>
-            <label class="mb-1 block text-[11px] font-medium text-muted">频率</label>
-            <select v-model="schedule.mode" class="field">
-              <option value="daily">每天</option>
-              <option value="weekly">每周指定星期</option>
-            </select>
-          </div>
-          <div>
-            <label class="mb-1 block text-[11px] font-medium text-muted">时间</label>
-            <input v-model="schedule.time" type="time" class="field" />
-          </div>
-          <button
-            @click="saveSchedule"
-            :disabled="scheduleLoading || scheduleSaving"
-            class="tactile-button flex h-[34px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-white px-4 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:opacity-50"
-          >
-            <span v-if="scheduleSaving" class="h-3 w-3 animate-spin rounded-full border-2 border-muted border-t-transparent"></span>
-            <span>{{ scheduleSaving ? '保存中…' : (scheduleSaved ? '已保存' : '保存定时任务') }}</span>
-          </button>
-        </div>
-
-        <div v-if="schedule.mode === 'weekly'" class="mt-2.5 flex flex-wrap gap-1.5">
-          <button
-            v-for="d in 7"
-            :key="d"
-            type="button"
-            @click="toggleWeekday(d)"
-            class="tactile-button rounded-lg border px-2.5 py-1 text-[11px] transition-colors"
-            :class="schedule.weekdays.includes(d)
-              ? 'border-ink bg-ink text-white'
-              : 'border-hairline bg-white text-muted hover:border-ink/30 hover:text-ink'"
-          >
-            周{{ '一二三四五六日'[d - 1] }}
-          </button>
-        </div>
-
-        <label
-          v-if="schedule.task_type === 'digest'"
-          class="mt-2.5 inline-flex cursor-pointer items-center gap-2 text-[12px] text-muted"
-        >
-          <input v-model="schedule.refresh" type="checkbox" class="h-3.5 w-3.5 accent-ink" />
-          <span>推送精选前先刷新抓取一次该城市活动（推荐勾选）</span>
-        </label>
+        <p v-else class="mt-2 text-[12px] text-muted-soft">还没有定时任务，保存后立即生效</p>
       </div>
     </section>
 
@@ -350,7 +284,7 @@
         class="h-96 select-text space-y-0.5 overflow-y-auto bg-surface-soft p-4 font-mono text-[12px] leading-relaxed"
       >
         <div v-if="logs.length === 0" class="py-8 text-center italic text-muted-soft">
-          暂无日志输出。点击「立即执行 · {{ city }}」或「连通性探测」开始。
+          暂无日志输出。点击「立即执行 · {{ city }}」开始。
         </div>
         <div
           v-for="(log, idx) in logs"
@@ -367,7 +301,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted, nextTick } from 'vue'
-import { api, type ScheduleItem, type ProbeResponse } from '../api/client'
+import { api, type ScheduleItem } from '../api/client'
 
 const props = defineProps<{
   city: string
@@ -382,8 +316,6 @@ const emit = defineEmits<{
 }>()
 
 const isBusy = ref(false)
-const probing = ref(false)
-const probeResult = ref<ProbeResponse | null>(null)
 const stopping = ref(false)
 let statusTimer: number | null = null
 const logs = ref<string[]>([])
@@ -596,18 +528,6 @@ function startFastStatusPoll() {
       }
     } catch {}
   }, 500)
-}
-
-async function handleProbe() {
-  probing.value = true
-  try {
-    probeResult.value = await api.triggerProbe({ city: props.city })
-    emit('toast', `探测完成：${probeResult.value.ok_count} 源正常，${probeResult.value.fail_count} 源异常`, 'info')
-  } catch (e: any) {
-    notifyErr(e.message || '探测失败')
-  } finally {
-    probing.value = false
-  }
 }
 
 async function deleteSchedule(item: ScheduleItem) {
