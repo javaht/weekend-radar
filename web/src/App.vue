@@ -44,21 +44,10 @@
 
     <AgentChatWidget :city="currentCity" :active-tab="activeTab" />
 
-    <!-- 底部版权与架构声明 -->
+    <!-- 底部版权声明 -->
     <footer class="border-t border-hairline py-6 text-center text-[11px] text-muted">
-      <div class="mx-auto flex max-w-[880px] flex-col items-center justify-between gap-2 px-4 sm:flex-row sm:px-6">
-        <div class="flex items-center gap-2">
-          <span>Weekend Radar 周末活动雷达</span>
-          <span>·</span>
-          <span>Vue 3 + Rust 全栈架构</span>
-        </div>
-        <div class="flex items-center gap-3 font-mono text-[11px] text-muted-soft">
-          <span>零重型爬虫框架</span>
-          <span>·</span>
-          <span>13 城预设联动</span>
-          <span>·</span>
-          <span>SQLite 状态差分</span>
-        </div>
+      <div class="mx-auto flex max-w-[880px] items-center justify-center px-4 sm:px-6">
+        <span>Weekend Radar 周末活动雷达</span>
       </div>
     </footer>
   </div>

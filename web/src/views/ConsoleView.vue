@@ -2,13 +2,8 @@
   <div class="mx-auto max-w-[880px] space-y-5 px-4 pb-20 pt-5 sm:px-6">
     <!-- 采集与定时任务（共用城市与推送策略） -->
     <section class="panel p-5">
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 class="text-[16px] font-semibold tracking-tight text-ink">采集与定时任务</h2>
-          <p class="mt-1 text-[12px] text-muted">
-            选一次城市与推送范围，可直接立即执行或保存为定时任务（依赖本服务常驻运行）
-          </p>
-        </div>
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h2 class="text-[16px] font-semibold tracking-tight text-ink">采集与定时任务</h2>
         <span class="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface-soft px-2.5 py-1">
           <span class="relative flex h-1.5 w-1.5">
             <span v-if="props.taskStatus.running" class="absolute inline-flex h-full w-full animate-ping rounded-full opacity-60" :class="props.taskStatus.stopping ? 'bg-accent-amber' : 'bg-accent-green'"></span>
@@ -28,28 +23,19 @@
             <span class="font-medium text-ink">
               采集城市（已选 {{ selectedRunCities.length }} / {{ cityOptions.length }} 城）
             </span>
-            <div class="flex flex-wrap items-center gap-2 text-[11px]">
-              <select
-                v-if="selectedRunCities.length > 1"
-                v-model.number="runConcurrency"
-                aria-label="并发上限"
-                class="rounded-lg border border-hairline bg-white px-2 py-0.5 text-[11px] text-ink outline-none"
-                title="同时采集的城市数量（按域名自动限频，防反爬与网关 429）"
-              >
-                <option :value="1">1 (串行)</option>
-                <option :value="2">2 城并发</option>
-                <option :value="3">3 城并发 (推荐)</option>
-                <option :value="4">4 城并发</option>
-                <option :value="6">6 城并发</option>
-              </select>
-              <button
-                type="button"
-                @click="selectSingleRunCity(props.city)"
-                class="text-muted hover:text-ink hover:underline"
-              >
-                仅当前城 ({{ props.city }})
-              </button>
-            </div>
+            <select
+              v-if="selectedRunCities.length > 1"
+              v-model.number="runConcurrency"
+              aria-label="并发上限"
+              class="rounded-lg border border-hairline bg-white px-2 py-0.5 text-[11px] text-ink outline-none"
+              title="同时采集的城市数量（按域名自动限频，防反爬与网关 429）"
+            >
+              <option :value="1">1 (串行)</option>
+              <option :value="2">2 城并发</option>
+              <option :value="3">3 城并发 (推荐)</option>
+              <option :value="4">4 城并发</option>
+              <option :value="6">6 城并发</option>
+            </select>
           </div>
           <div class="mt-2 flex flex-wrap gap-1.5">
             <button
