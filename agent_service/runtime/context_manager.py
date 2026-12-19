@@ -149,7 +149,7 @@ def build_initial_messages(
 
 def compact_messages_for_llm(
     messages: list[BaseMessage],
-    max_context_tokens: int = 8000,
+    max_context_tokens: int = 262144,
     stale_tool_max_chars: int = 600,
 ) -> tuple[list[BaseMessage], dict[str, int]]:
     """Non-destructively compact older ToolMessages/history when approaching context token limit."""

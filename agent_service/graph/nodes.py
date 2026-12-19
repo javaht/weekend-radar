@@ -259,8 +259,8 @@ def make_input_guard_node(
 
         raw_history = state.get("history") or []
         history_items = [ChatHistoryItem.model_validate(h) for h in raw_history]
-        ctx_limit = int(state.get("context_max_tokens") or 8000)
-        history_budget = max(600, min(2600, int(ctx_limit * 0.28)))
+        ctx_limit = int(state.get("context_max_tokens") or 262144)
+        history_budget = max(600, min(65536, int(ctx_limit * 0.28)))
 
         init_msgs = build_initial_messages(
             user_input=user_input,
@@ -331,7 +331,7 @@ def make_agent_node(
             }
         )
 
-        ctx_limit = int(state.get("context_max_tokens") or 8000)
+        ctx_limit = int(state.get("context_max_tokens") or 262144)
         compacted_msgs, ctx_meta = compact_messages_for_llm(
             list(state.get("messages") or []),
             max_context_tokens=ctx_limit,
@@ -897,7 +897,7 @@ def make_finalize_node(
                     "node": "finalize_node",
                 }
             )
-            ctx_limit = int(state.get("context_max_tokens") or 8000)
+            ctx_limit = int(state.get("context_max_tokens") or 262144)
             compacted_msgs, _ = compact_messages_for_llm(
                 list(state.get("messages") or []),
                 max_context_tokens=ctx_limit,

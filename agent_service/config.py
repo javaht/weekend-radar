@@ -148,9 +148,9 @@ class AgentSettings:
     max_tokens: int
     radar_api_base: str
     max_steps: int
-    token_budget: int = 24000
+    token_budget: int = 524288
     max_wall_time: float = 90.0
-    context_max_tokens: int = 8000
+    context_max_tokens: int = 262144
 
     @property
     def needs_api_key(self) -> bool:
@@ -232,10 +232,10 @@ def load_agent_settings(project_root: Path | None = None) -> AgentSettings:
         os.environ.get("RADAR_API_BASE") or "http://127.0.0.1:8000"
     ).strip().rstrip("/")
     max_steps = max(1, min(10, _int_cfg("AGENT_MAX_STEPS", "max_steps", 5)))
-    token_budget = max(2000, _int_cfg("AGENT_TOKEN_BUDGET", "token_budget", 24000))
+    token_budget = max(2000, _int_cfg("AGENT_TOKEN_BUDGET", "token_budget", 524288))
     max_wall_time = max(10.0, _float_cfg("AGENT_MAX_WALL_TIME", "max_wall_time", 90.0))
     context_max_tokens = max(
-        2000, _int_cfg("AGENT_CONTEXT_MAX_TOKENS", "context_max_tokens", 8000)
+        2000, _int_cfg("AGENT_CONTEXT_MAX_TOKENS", "context_max_tokens", 262144)
     )
 
     return AgentSettings(

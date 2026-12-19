@@ -239,7 +239,7 @@ def estimate_tokens(text_or_messages: Any) -> int:
 class TokenBudget:
     """Run 级程序化 token 成本控制器，防止长循环或重试导致账单失控。"""
 
-    max_total_tokens: int = 24000
+    max_total_tokens: int = 524288
     reserve_for_synthesis: int = 3000
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -323,7 +323,7 @@ class TokenBudget:
         cls,
         data: dict[str, Any] | None,
         *,
-        default_max_total_tokens: int = 24000,
+        default_max_total_tokens: int = 524288,
     ) -> "TokenBudget":
         if not isinstance(data, dict) or not data:
             return cls(max_total_tokens=default_max_total_tokens)
