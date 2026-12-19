@@ -72,6 +72,7 @@ def build_runtime_context_text(
     page_summary: str | None = None,
     filters: dict[str, Any] | None = None,
     user_location: dict[str, Any] | None = None,
+    reasoning_plan_text: str = "",
 ) -> str:
     """Build dynamic per-turn context injected after the static prefix to preserve KV cache."""
     lines = [
@@ -116,6 +117,8 @@ def build_runtime_context_text(
         lines.append(f"- 用户画像摘要：{profile_summary.strip()}")
     if history_summary and history_summary.strip():
         lines.append(f"- {history_summary.strip()}")
+    if reasoning_plan_text and reasoning_plan_text.strip():
+        lines.append(reasoning_plan_text.strip())
     return "\n".join(lines)
 
 

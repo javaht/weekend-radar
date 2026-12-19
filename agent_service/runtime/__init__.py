@@ -32,12 +32,20 @@ from .rbac import (
     parse_token_role_map,
     resolve_request_role,
 )
+from .reasoning import (
+    ReasoningMode,
+    ReasoningStreamParser,
+    classify_reasoning_mode,
+    extract_chunk_reasoning_delta,
+    strip_think_tags,
+)
 from .resilience import (
     CircuitBreaker,
     ResilienceRegistry,
     TokenBucketRateLimiter,
     get_resilience_registry,
 )
+from .tot_planner import plan_tot_itinerary_from_events
 from .tracing import RunTracer, TraceStore
 
 __all__ = [
@@ -49,6 +57,8 @@ __all__ = [
     "IdempotencyStore",
     "RBACDecision",
     "READ_ONLY_TOOLS",
+    "ReasoningMode",
+    "ReasoningStreamParser",
     "ResilienceRegistry",
     "RunTracer",
     "TokenBucketRateLimiter",
@@ -61,17 +71,21 @@ __all__ = [
     "check_input_guardrail",
     "check_tool_permission",
     "check_user_scope",
+    "classify_reasoning_mode",
     "compact_messages_for_llm",
     "compress_observation",
     "estimate_tokens",
     "evaluate_tool_policy",
+    "extract_chunk_reasoning_delta",
     "extract_tool_defaults",
     "get_resilience_registry",
     "hash_tool_call",
     "is_converging",
     "normalize_role",
     "parse_token_role_map",
+    "plan_tot_itinerary_from_events",
     "redact_secrets",
     "resolve_request_role",
     "sanitize_structured_answer",
+    "strip_think_tags",
 ]

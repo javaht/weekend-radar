@@ -37,6 +37,12 @@ from ..runtime.loop_controls import (
     compress_observation,
     is_converging,
 )
+from ..runtime.reasoning import (
+    ReasoningStreamParser,
+    classify_reasoning_mode,
+    extract_chunk_reasoning_delta,
+    strip_think_tags,
+)
 from ..runtime.tracing import RunTracer
 from ..schemas import (
     AgentStructuredAnswer,
@@ -109,32 +115,65 @@ async def _execute_tool_call(
 async def _invoke_agent_model(
     llm_with_tools: Any,
     input_msgs: list[BaseMessage],
-) -> AIMessage:
-    """Stream text tokens in real time while still detecting tool calls cleanly."""
+) -> tuple[AIMessage, str]:
+    """Stream visible tokens and reasoning deltas separately while stripping <think> tags."""
     if not hasattr(llm_with_tools, "astream"):
         raw = await llm_with_tools.ainvoke(input_msgs)
-        return to_serializable_ai_message(raw)
+        msg = to_serializable_ai_message(raw)
+        clean_txt, r_txt = strip_think_tags(extract_raw_text(msg.content))
+        extra_r = extract_chunk_reasoning_delta(raw)
+        merged_r = "\n".join(p for p in (extra_r, r_txt) if p).strip()
+        if merged_r:
+            emit_event({"type": "reasoning", "delta": merged_r})
+        if r_txt and isinstance(msg.content, str):
+            msg = msg.model_copy(update={"content": clean_txt})
+        return msg, merged_r
 
     agg: Any = None
     saw_tool_chunk = False
+    parser = ReasoningStreamParser()
+    reasoning_buf: list[str] = []
     try:
         async for chunk in llm_with_tools.astream(input_msgs):
             agg = chunk if agg is None else (agg + chunk)
             if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
                 saw_tool_chunk = True
-            if not saw_tool_chunk:
-                delta = extract_raw_text(getattr(chunk, "content", ""))
-                if delta:
-                    emit_event({"type": "token", "delta": delta})
+            r_in = extract_chunk_reasoning_delta(chunk)
+            c_in = extract_raw_text(getattr(chunk, "content", ""))
+            clean_delta, r_delta = parser.feed(c_in, r_in)
+            if r_delta:
+                reasoning_buf.append(r_delta)
+                emit_event({"type": "reasoning", "delta": r_delta})
+            if not saw_tool_chunk and clean_delta:
+                emit_event({"type": "token", "delta": clean_delta})
+        tail_c, tail_r = parser.flush()
+        if tail_r:
+            reasoning_buf.append(tail_r)
+            emit_event({"type": "reasoning", "delta": tail_r})
+        if not saw_tool_chunk and tail_c:
+            emit_event({"type": "token", "delta": tail_c})
     except Exception:
         if agg is None:
             raw = await llm_with_tools.ainvoke(input_msgs)
-            return to_serializable_ai_message(raw)
+            msg = to_serializable_ai_message(raw)
+            clean_txt, r_txt = strip_think_tags(extract_raw_text(msg.content))
+            extra_r = extract_chunk_reasoning_delta(raw)
+            merged_r = "\n".join(p for p in (extra_r, r_txt) if p).strip()
+            if merged_r:
+                emit_event({"type": "reasoning", "delta": merged_r})
+            if r_txt and isinstance(msg.content, str):
+                msg = msg.model_copy(update={"content": clean_txt})
+            return msg, merged_r
         raise
 
     if agg is None:
-        return AIMessage(content="")
-    return to_serializable_ai_message(agg)
+        return AIMessage(content=""), ""
+    msg = to_serializable_ai_message(agg)
+    clean_txt, r_txt = strip_think_tags(extract_raw_text(msg.content))
+    if r_txt and isinstance(msg.content, str):
+        msg = msg.model_copy(update={"content": clean_txt})
+    merged_reasoning = "".join(reasoning_buf).strip() or r_txt
+    return msg, merged_reasoning
 
 
 async def _safe_retain_memories(
@@ -257,6 +296,24 @@ def make_input_guard_node(
             except Exception:
                 profile_summary = ""
 
+        plan_info = classify_reasoning_mode(
+            user_input,
+            city=city,
+            filters=state.get("filters"),
+            user_location=state.get("user_location"),
+        )
+        reasoning_mode = str(plan_info["mode"])
+        execution_plan = list(plan_info["plan_steps"])
+        if reasoning_mode != "direct":
+            emit_event(
+                {
+                    "type": "plan",
+                    "mode": reasoning_mode,
+                    "reason": str(plan_info["reason"]),
+                    "steps": execution_plan,
+                }
+            )
+
         raw_history = state.get("history") or []
         history_items = [ChatHistoryItem.model_validate(h) for h in raw_history]
         ctx_limit = int(state.get("context_max_tokens") or 262144)
@@ -275,19 +332,27 @@ def make_input_guard_node(
             filters=state.get("filters"),
             user_location=state.get("user_location"),
             max_history_tokens=history_budget,
+            reasoning_plan_text=str(plan_info.get("prompt_hint") or ""),
         )
         if tracer is not None:
             tracer.record_span(
                 "input_guard",
                 kind="node",
                 duration_ms=int((time.monotonic() - t0) * 1000),
-                attributes={"recalled_memories": len(recalled_dicts)},
+                attributes={
+                    "recalled_memories": len(recalled_dicts),
+                    "reasoning_mode": reasoning_mode,
+                },
             )
         return {
             "blocked": False,
             "messages": init_msgs,
             "step": 0,
             "recalled_memories": recalled_dicts,
+            "reasoning_mode": reasoning_mode,
+            "execution_plan": execution_plan,
+            "reasoning_text": "",
+            "tot_plan": None,
         }
 
     return input_guard_node
@@ -350,12 +415,18 @@ def make_agent_node(
             )
 
         llm_with_tools = llm.bind_tools(tool_list)
-        ai_msg = await _invoke_agent_model(llm_with_tools, compacted_msgs)
+        ai_msg, step_reasoning = await _invoke_agent_model(llm_with_tools, compacted_msgs)
         call_tokens = budget.record_llm_call(ai_msg, compacted_msgs)
 
         text_content = extract_text(getattr(ai_msg, "content", ""))
         raw_calls = getattr(ai_msg, "tool_calls", None) or []
         pending = [normalize_tool_call(tc) for tc in raw_calls]
+        prev_reasoning = str(state.get("reasoning_text") or "")
+        merged_reasoning = (
+            f"{prev_reasoning}\n{step_reasoning}".strip()
+            if (prev_reasoning and step_reasoning)
+            else (step_reasoning or prev_reasoning)
+        )
 
         if tracer is not None:
             tracer.record_span(
@@ -366,6 +437,7 @@ def make_agent_node(
                     "step": step,
                     "tool_calls": len(pending),
                     "tokens": call_tokens,
+                    "has_reasoning": bool(step_reasoning),
                 },
             )
 
@@ -376,6 +448,7 @@ def make_agent_node(
             "current_thought": text_content,
             "pending_tool_calls": pending,
             "token_budget_state": budget.to_dict(),
+            "reasoning_text": merged_reasoning[:2000],
         }
 
     return agent_node
@@ -698,6 +771,7 @@ def make_execute_tool_node(
         trace = list(state.get("trace") or [])
         tool_messages: list[ToolMessage] = []
         step_obs_for_conv: list[tuple[str, str, bool]] = []
+        tot_plan_update: Optional[dict[str, Any]] = state.get("tot_plan")
 
         for (name, effective_args, call_id), (
             obs_str,
@@ -715,6 +789,14 @@ def make_execute_tool_node(
                 cache_hits += 1
             if ok:
                 observations.append(obs_str)
+                if name == "plan_tot_itinerary":
+                    try:
+                        parsed_tot = json.loads(obs_str)
+                        if isinstance(parsed_tot, dict) and parsed_tot.get("best_branch"):
+                            tot_plan_update = parsed_tot
+                            emit_event({"type": "tot_plan", "data": parsed_tot})
+                    except Exception:
+                        pass
             step_obs_for_conv.append((name, obs_str, ok))
 
             obs_summary = summarize_tool_observation(name, obs_str)
@@ -824,6 +906,7 @@ def make_execute_tool_node(
             "approved_args": None,
             "approval_status": None,
             "approval_decision": None,
+            "tot_plan": tot_plan_update,
         }
 
     return execute_tool_node
@@ -967,6 +1050,13 @@ def make_finalize_node(
             )
 
         ans_dict = answer.model_dump()
+        reasoning_mode = str(state.get("reasoning_mode") or "direct")
+        raw_plan = list(state.get("execution_plan") or [])
+        completed_plan = [
+            {**st, "status": "done"} if isinstance(st, dict) else st for st in raw_plan
+        ]
+        reasoning_text = str(state.get("reasoning_text") or "")[:2000]
+        tot_plan_data = state.get("tot_plan")
         emit_event(
             {
                 "type": "answer",
@@ -980,6 +1070,10 @@ def make_finalize_node(
                 "run_id": str(state.get("run_id") or ""),
                 "trace_id": str(state.get("trace_id") or ""),
                 "recalled_memories": recalled_count,
+                "reasoning_mode": reasoning_mode,
+                "execution_plan": completed_plan,
+                "reasoning_text": reasoning_text,
+                "tot_plan": tot_plan_data,
             }
         )
         return {
@@ -987,6 +1081,7 @@ def make_finalize_node(
             "status": final_status,
             "stop_reason": stop_reason,
             "token_budget_state": budget.to_dict(),
+            "execution_plan": completed_plan,
         }
 
     return finalize_node

@@ -196,6 +196,10 @@ async def run_graph_stream(
         "stop_reason": "",
         "early_stop_note": "",
         "status": "completed",
+        "reasoning_mode": "direct",
+        "execution_plan": [],
+        "reasoning_text": "",
+        "tot_plan": None,
     }
 
     async for ev in _stream_graph_execution(

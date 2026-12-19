@@ -49,6 +49,10 @@ class AgentGraphState(TypedDict, total=False):
     early_stop_note: str
     status: str
     answer: Optional[dict[str, Any]]
+    reasoning_mode: str
+    execution_plan: list[dict[str, Any]]
+    reasoning_text: str
+    tot_plan: Optional[dict[str, Any]]
 
 
 def emit_event(payload: dict[str, Any]) -> None:

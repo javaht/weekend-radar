@@ -8,6 +8,7 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 
 from .errors import ToolExecutionError, request_with_retry
+from ..runtime.tot_planner import plan_tot_itinerary_from_events
 
 
 class SearchEventsInput(BaseModel):
@@ -46,6 +47,20 @@ class PlanWeekendComboInput(BaseModel):
     )
     district: Optional[str] = Field(default=None, description="优先城区，不指定则自动同区优先")
     genre: Optional[str] = Field(default=None, description="偏好品类标签，不指定则综合推荐")
+
+
+class PlanToTItineraryInput(BaseModel):
+    city: str = Field(default="北京", description="目标城市名称，例如：北京、上海、深圳")
+    days: int = Field(
+        default=1,
+        ge=1,
+        le=3,
+        description="规划天数：1=半日/单日（周六），2=周六+周日，3=周五晚+周六+周日",
+    )
+    district: Optional[str] = Field(default=None, description="优先城区，不指定则自动同区优先")
+    is_free: Optional[bool] = Field(default=None, description="是否偏好免费活动")
+    prefer_indoor: bool = Field(default=False, description="是否优先室内活动（如雨雪/寒冷天气）")
+    theme: Optional[str] = Field(default=None, description="可选主题偏好，如：看展、市集、AI沙龙、亲子")
 
 
 class TriggerCityCrawlInput(BaseModel):
@@ -180,6 +195,16 @@ def summarize_tool_observation(tool_name: str, raw_output: str) -> str:
         date_label = data.get("date_label") or ""
         budget = data.get("budget_hint") or ""
         return f"生成 {len(items)} 站顺路行程（{date_label} {budget}）".strip()
+
+    if tool_name == "plan_tot_itinerary":
+        stats = data.get("tree_stats") or {}
+        best = data.get("best_branch") or {}
+        alts = data.get("alternatives") or []
+        return (
+            f"ToT 束搜索探索 {stats.get('explored_nodes', 0)} 节点，"
+            f"选出最优方案「{best.get('label', '最优路线')}」({best.get('total_score', 0)}分)，"
+            f"对比 {len(alts)} 条备选/剪枝路线"
+        )
 
     if tool_name == "trigger_city_crawl":
         city = data.get("city") or ""
@@ -550,12 +575,79 @@ def build_radar_tools(
             }
         )
 
+    @tool(args_schema=PlanToTItineraryInput)
+    async def plan_tot_itinerary(
+        city: str = "北京",
+        days: int = 1,
+        district: Optional[str] = None,
+        is_free: Optional[bool] = None,
+        prefer_indoor: bool = False,
+        theme: Optional[str] = None,
+    ) -> str:
+        """【Plan-and-Execute + 轻量 ToT 束搜索】展开多条周末行程候选路径（同区极近顺路 / 全室内避雨 / 高性价比多元），结合天气与 GraphRAG 顺路边评分剪枝，输出最优方案与备选对比。"""
+        weather_summary = ""
+        try:
+            w_data = await _request(
+                "GET", "/api/weather", tool_name="plan_tot_itinerary", params={"city": city}
+            )
+            tw = w_data.get("this_weekend") or {}
+            if isinstance(tw, dict):
+                weather_summary = str(tw.get("summary") or "")
+        except ToolExecutionError:
+            pass
+
+        events: list[dict[str, Any]] = []
+        graph_store = getattr(rag_pipeline, "graph_store", None) if rag_pipeline is not None else None
+        if rag_pipeline is not None and rag_pipeline.retriever.index_store.count_docs() > 0:
+            try:
+                rag_res = await rag_pipeline.search(
+                    query=theme or f"{city} 周末 展览 市集 演出 沙龙 活动",
+                    city=city,
+                    district=district,
+                    is_free=is_free,
+                    user_id=user_id,
+                    top_k=18,
+                    use_personalization=True,
+                )
+                events = list(rag_res.get("items") or [])
+            except Exception:
+                events = []
+
+        if not events:
+            params: dict[str, Any] = {"city": city, "status": "active", "limit": 24}
+            if district:
+                params["district"] = district
+            if is_free is not None:
+                params["is_free"] = "true" if is_free else "false"
+            if theme:
+                params["keyword"] = theme
+            try:
+                ev_data = await _request(
+                    "GET", "/api/events", tool_name="plan_tot_itinerary", params=params
+                )
+                events = list(ev_data.get("items") or [])
+            except ToolExecutionError as err:
+                return err.to_json()
+
+        plan = plan_tot_itinerary_from_events(
+            events,
+            city=city,
+            days=days,
+            prefer_district=district or "",
+            prefer_free=bool(is_free is True),
+            prefer_indoor=prefer_indoor,
+            weather_summary=weather_summary,
+            graph_store=graph_store,
+        )
+        return _dump_json(plan)
+
     return [
         search_events,
         semantic_search_events,
         get_city_overview,
         get_weekend_weather,
         plan_weekend_combo,
+        plan_tot_itinerary,
         trigger_city_crawl,
         send_weekend_digest,
         request_user_location,

@@ -7,6 +7,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from ..prompts import build_structured_synthesis_instruction
 from ..runtime.loop_controls import TokenBudget
+from ..runtime.reasoning import strip_think_tags
 from ..schemas import AgentStructuredAnswer
 from .state import emit_event, extract_text
 
@@ -14,7 +15,8 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 
 def parse_json_answer(raw_text: str) -> AgentStructuredAnswer:
-    text = raw_text.strip()
+    cleaned, _ = strip_think_tags(raw_text)
+    text = cleaned.strip()
     fence_match = _JSON_FENCE_RE.search(text)
     if fence_match:
         text = fence_match.group(1).strip()

@@ -151,6 +151,7 @@ class AgentSettings:
     token_budget: int = 524288
     max_wall_time: float = 90.0
     context_max_tokens: int = 262144
+    reasoning_effort: str = "auto"
 
     @property
     def needs_api_key(self) -> bool:
@@ -167,6 +168,7 @@ class AgentSettings:
             "token_budget": self.token_budget,
             "max_wall_time": self.max_wall_time,
             "context_max_tokens": self.context_max_tokens,
+            "reasoning_effort": self.reasoning_effort,
         }
 
 
@@ -237,6 +239,12 @@ def load_agent_settings(project_root: Path | None = None) -> AgentSettings:
     context_max_tokens = max(
         2000, _int_cfg("AGENT_CONTEXT_MAX_TOKENS", "context_max_tokens", 262144)
     )
+    raw_effort = (
+        os.environ.get("AGENT_REASONING_EFFORT") or llm_sec.get("reasoning_effort", "")
+    ).strip().lower()
+    reasoning_effort = (
+        raw_effort if raw_effort in ("auto", "off", "low", "medium", "high") else "auto"
+    )
 
     return AgentSettings(
         provider=provider,
@@ -251,6 +259,7 @@ def load_agent_settings(project_root: Path | None = None) -> AgentSettings:
         token_budget=token_budget,
         max_wall_time=max_wall_time,
         context_max_tokens=context_max_tokens,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -267,6 +276,8 @@ def create_chat_model(settings: AgentSettings, temperature: float | None = None)
     }
     if settings.base_url:
         kwargs["base_url"] = settings.base_url
+    if settings.reasoning_effort in ("low", "medium", "high"):
+        kwargs["model_kwargs"] = {"reasoning_effort": settings.reasoning_effort}
     if settings.base_url and is_local_or_private_host(settings.base_url):
         kwargs["http_client"] = httpx.Client(trust_env=False, timeout=settings.timeout)
         kwargs["http_async_client"] = httpx.AsyncClient(trust_env=False, timeout=settings.timeout)

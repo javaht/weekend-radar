@@ -19,6 +19,7 @@ _VIEWER_TOOLS = frozenset(
         "get_city_overview",
         "get_weekend_weather",
         "plan_weekend_combo",
+        "plan_tot_itinerary",
         "request_user_location",
         "ask_user_clarification",
     }

@@ -29,6 +29,59 @@ export interface AgentTokenUsage {
   elapsed_ms?: number
 }
 
+export interface AgentPlanStep {
+  id: number
+  title: string
+  status: 'pending' | 'done' | string
+}
+
+export interface AgentToTSlot {
+  slot: string
+  event_id: number
+  name: string
+  district: string
+  venue: string
+  date: string
+  price: string
+  category: string
+  indoor: boolean
+  url: string
+}
+
+export interface AgentToTBestBranch {
+  id: string
+  label: string
+  total_score: number
+  breakdown: Record<string, number>
+  highlights: string[]
+  slots: AgentToTSlot[]
+}
+
+export interface AgentToTAlternativeBranch {
+  id: string
+  label: string
+  total_score: number
+  status: 'alternative' | 'pruned' | string
+  reason: string
+  events: string[]
+}
+
+export interface AgentToTPlan {
+  ok: boolean
+  city: string
+  days: number
+  weather_summary?: string
+  strategy: string
+  best_branch?: AgentToTBestBranch | null
+  alternatives: AgentToTAlternativeBranch[]
+  tree_stats?: {
+    explored_nodes: number
+    surviving_branches: number
+    pruned_branches: number
+    best_score: number
+  }
+}
+
 export interface AgentAnswerMeta {
   status?: string
   stop_reason?: string
@@ -38,6 +91,10 @@ export interface AgentAnswerMeta {
   run_id?: string
   trace_id?: string
   recalled_memories?: number
+  reasoning_mode?: 'direct' | 'cot' | 'tot' | string
+  execution_plan?: AgentPlanStep[]
+  reasoning_text?: string
+  tot_plan?: AgentToTPlan | null
 }
 
 export interface AgentRecommendedEvent {
@@ -142,6 +199,10 @@ export interface AgentMessage {
   elapsedMs?: number
   cacheHits?: number
   recalledMemories?: number
+  reasoningMode?: 'direct' | 'cot' | 'tot' | string
+  executionPlan?: AgentPlanStep[]
+  reasoningText?: string
+  totPlan?: AgentToTPlan | null
 }
 
 export interface AgentChatContext {
@@ -173,6 +234,9 @@ export interface AgentResumeRequest {
 export interface AgentStreamCallbacks {
   onStatus?: (payload: { stage: string; step: number; node?: string }) => void
   onToken?: (delta: string) => void
+  onReasoning?: (delta: string) => void
+  onPlan?: (payload: { mode: string; reason: string; steps: AgentPlanStep[] }) => void
+  onTotPlan?: (plan: AgentToTPlan) => void
   onToolStart?: (payload: {
     step: number
     tool_name: string
@@ -630,6 +694,20 @@ async function _consumeAgentSse(
         if (typeof payload?.delta === 'string' && payload.delta.length > 0) {
           callbacks.onToken?.(payload.delta)
         }
+      } else if (evType === 'reasoning') {
+        if (typeof payload?.delta === 'string' && payload.delta.length > 0) {
+          callbacks.onReasoning?.(payload.delta)
+        }
+      } else if (evType === 'plan') {
+        callbacks.onPlan?.({
+          mode: String(payload?.mode || 'cot'),
+          reason: String(payload?.reason || ''),
+          steps: Array.isArray(payload?.steps) ? (payload.steps as AgentPlanStep[]) : [],
+        })
+      } else if (evType === 'tot_plan') {
+        if (payload?.data && typeof payload.data === 'object') {
+          callbacks.onTotPlan?.(payload.data as AgentToTPlan)
+        }
       } else if (evType === 'tool_start') {
         callbacks.onToolStart?.({
           step: Number(payload?.step || 1),
@@ -678,6 +756,16 @@ async function _consumeAgentSse(
             trace_id: payload?.trace_id ? String(payload.trace_id) : undefined,
             recalled_memories:
               typeof payload?.recalled_memories === 'number' ? payload.recalled_memories : undefined,
+            reasoning_mode: payload?.reasoning_mode ? String(payload.reasoning_mode) : undefined,
+            execution_plan: Array.isArray(payload?.execution_plan)
+              ? (payload.execution_plan as AgentPlanStep[])
+              : undefined,
+            reasoning_text:
+              typeof payload?.reasoning_text === 'string' ? payload.reasoning_text : undefined,
+            tot_plan:
+              payload?.tot_plan && typeof payload.tot_plan === 'object'
+                ? (payload.tot_plan as AgentToTPlan)
+                : undefined,
           }
         )
       } else if (evType === 'error') {

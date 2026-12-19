@@ -163,6 +163,33 @@
                       <span>{{ msg.stageLabel || '正在思考...' }}</span>
                     </div>
 
+                    <div
+                      v-if="msg.executionPlan && msg.executionPlan.length > 0"
+                      class="rounded-xl border border-hairline bg-white px-2.5 py-2 text-[11px]"
+                    >
+                      <div class="mb-1 flex items-center justify-between text-[10px] font-medium text-muted">
+                        <span>执行计划 · {{ msg.reasoningMode === 'tot' ? 'ToT 多路径规划' : '自适应 CoT' }}</span>
+                        <span>{{ msg.executionPlan.length }} 步</span>
+                      </div>
+                      <ul class="space-y-0.5 text-[11px] text-ink-soft">
+                        <li
+                          v-for="ps in msg.executionPlan"
+                          :key="`${msg.id}-live-plan-${ps.id}`"
+                          class="flex items-center gap-1.5"
+                        >
+                          <span class="h-1.5 w-1.5 rounded-full bg-accent-blue/70"></span>
+                          <span>{{ ps.title }}</span>
+                        </li>
+                      </ul>
+                    </div>
+
+                    <div
+                      v-if="msg.reasoningText"
+                      class="max-h-24 overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-hairline/80 bg-white/80 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted"
+                    >
+                      <span class="mr-1 font-medium text-ink-soft">思考：</span>{{ msg.reasoningText }}
+                    </div>
+
                     <div v-if="msg.trace && msg.trace.length > 0" class="space-y-1">
                       <div
                         v-for="(step, idx) in msg.trace"
@@ -352,8 +379,55 @@
                     </template>
                   </div>
 
+                  <!-- 已完成：可折叠 思考过程 / 执行计划 -->
+                  <div
+                    v-if="msg.status !== 'streaming' && (msg.reasoningText || (msg.executionPlan && msg.executionPlan.length > 0))"
+                    class="border-b border-hairline pb-2"
+                  >
+                    <button
+                      type="button"
+                      @click="toggleReasoning(msg.id)"
+                      class="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted transition-colors hover:text-ink"
+                    >
+                      <Sparkles :size="11" />
+                      <span>
+                        思考过程
+                        <template v-if="msg.reasoningMode === 'tot'"> · ToT 规划</template>
+                        <template v-else-if="msg.reasoningMode === 'cot'"> · CoT 拆解</template>
+                        <template v-if="msg.executionPlan && msg.executionPlan.length > 0">
+                          （{{ msg.executionPlan.length }} 步）
+                        </template>
+                      </span>
+                      <ChevronDown
+                        :size="12"
+                        class="transition-transform"
+                        :class="expandedReasoningIds[msg.id] ? 'rotate-180' : ''"
+                      />
+                    </button>
+
+                    <div v-if="expandedReasoningIds[msg.id]" class="mt-2 space-y-2">
+                      <ul
+                        v-if="msg.executionPlan && msg.executionPlan.length > 0"
+                        class="space-y-1 rounded-xl border border-hairline bg-white p-2 text-[11px] text-ink-soft"
+                      >
+                        <li
+                          v-for="ps in msg.executionPlan"
+                          :key="`${msg.id}-plan-${ps.id}`"
+                          class="flex items-center gap-1.5"
+                        >
+                          <span class="text-accent-green">✓</span>
+                          <span>{{ ps.title }}</span>
+                        </li>
+                      </ul>
+                      <div
+                        v-if="msg.reasoningText"
+                        class="max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-hairline bg-white p-2 text-[11px] leading-relaxed text-muted"
+                      >{{ msg.reasoningText }}</div>
+                    </div>
+                  </div>
+
                   <!-- 已完成：可折叠 ReAct 轨迹 -->
-                  <div v-else-if="msg.trace && msg.trace.length > 0" class="border-b border-hairline pb-2">
+                  <div v-if="msg.status !== 'streaming' && msg.status !== 'paused' && msg.trace && msg.trace.length > 0" class="border-b border-hairline pb-2">
                     <button
                       type="button"
                       @click="toggleTrace(msg.id)"
@@ -466,6 +540,58 @@
                     >
                       <CloudSun :size="13" class="mt-0.5 flex-shrink-0 text-accent-blue" />
                       <span>{{ msg.structured.weather_tip }}</span>
+                    </div>
+
+                    <!-- ToT 多路径路线对比卡片 -->
+                    <div
+                      v-if="msg.totPlan && msg.totPlan.best_branch"
+                      class="space-y-2 rounded-xl border border-hairline bg-white p-2.5 text-[11px]"
+                    >
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="font-semibold text-ink">
+                          ToT 最优路线 · {{ msg.totPlan.best_branch.label }}
+                        </span>
+                        <span class="rounded-full bg-accent-green/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-accent-green">
+                          {{ msg.totPlan.best_branch.total_score }} 分
+                        </span>
+                      </div>
+                      <div v-if="msg.totPlan.best_branch.slots?.length" class="space-y-1">
+                        <div
+                          v-for="(slot, si) in msg.totPlan.best_branch.slots"
+                          :key="`${msg.id}-tot-slot-${si}`"
+                          class="flex items-center justify-between gap-2 rounded-lg bg-surface-soft px-2 py-1"
+                        >
+                          <div class="min-w-0">
+                            <span class="mr-1.5 font-mono text-[10px] text-muted">{{ slot.slot }}</span>
+                            <span class="font-medium text-ink">{{ slot.name }}</span>
+                          </div>
+                          <span class="flex-shrink-0 text-[10px] text-muted">
+                            {{ slot.district || slot.price }}
+                          </span>
+                        </div>
+                      </div>
+                      <div
+                        v-if="msg.totPlan.alternatives && msg.totPlan.alternatives.length > 0"
+                        class="space-y-1 border-t border-hairline/70 pt-1.5"
+                      >
+                        <div
+                          v-for="(alt, ai) in msg.totPlan.alternatives"
+                          :key="`${msg.id}-tot-alt-${ai}`"
+                          class="flex flex-wrap items-center justify-between gap-1.5 text-[10px]"
+                        >
+                          <div class="flex items-center gap-1.5 text-muted">
+                            <span
+                              class="rounded px-1.5 py-0.5 font-medium"
+                              :class="alt.status === 'pruned' ? 'bg-accent-soft text-accent' : 'bg-surface-soft text-muted'"
+                            >
+                              {{ alt.status === 'pruned' ? '已剪枝' : '备选' }}
+                            </span>
+                            <span class="text-ink-soft">{{ alt.label }}</span>
+                            <span class="font-mono text-muted-soft">{{ alt.total_score }}分</span>
+                          </div>
+                          <span class="truncate text-muted-soft">{{ alt.reason }}</span>
+                        </div>
+                      </div>
                     </div>
 
                     <div
@@ -911,6 +1037,7 @@ const generating = ref(false)
 const messages = ref<AgentMessage[]>(loadPersistedMessages())
 const copiedId = ref('')
 const expandedTraceIds = ref<Record<string, boolean>>({})
+const expandedReasoningIds = ref<Record<string, boolean>>({})
 const pendingEditArgs = ref<Record<string, Record<string, any>>>({})
 const agentHealth = ref<AgentHealthResponse | null>(null)
 
@@ -1075,6 +1202,10 @@ function formatStopTag(reason?: string): string {
 
 function toggleTrace(msgId: string) {
   expandedTraceIds.value[msgId] = !expandedTraceIds.value[msgId]
+}
+
+function toggleReasoning(msgId: string) {
+  expandedReasoningIds.value[msgId] = !expandedReasoningIds.value[msgId]
 }
 
 async function refreshHealth() {
@@ -1259,6 +1390,7 @@ function resetConversation() {
   clearPersistedMessages()
   messages.value = []
   expandedTraceIds.value = {}
+  expandedReasoningIds.value = {}
   pendingEditArgs.value = {}
   copiedId.value = ''
   clarificationModalOpen.value = false
@@ -1303,6 +1435,19 @@ function buildStreamCallbacks(
     },
     onToken: (delta) => {
       targetMsg.streamedText = (targetMsg.streamedText || '') + delta
+      scrollToBottom(false)
+    },
+    onReasoning: (delta) => {
+      targetMsg.reasoningText = ((targetMsg.reasoningText || '') + delta).slice(0, 2000)
+      scrollToBottom(false)
+    },
+    onPlan: ({ mode, steps }) => {
+      targetMsg.reasoningMode = mode
+      targetMsg.executionPlan = steps
+      scrollToBottom(false)
+    },
+    onTotPlan: (plan) => {
+      targetMsg.totPlan = plan
       scrollToBottom(false)
     },
     onToolStart: ({ step, tool_name, tool_args, thought }) => {
@@ -1408,6 +1553,12 @@ function buildStreamCallbacks(
         targetMsg.elapsedMs = meta.elapsed_ms
         targetMsg.cacheHits = meta.cache_hits
         targetMsg.recalledMemories = meta.recalled_memories
+        if (meta.reasoning_mode) targetMsg.reasoningMode = meta.reasoning_mode
+        if (Array.isArray(meta.execution_plan) && meta.execution_plan.length > 0) {
+          targetMsg.executionPlan = meta.execution_plan
+        }
+        if (meta.reasoning_text) targetMsg.reasoningText = meta.reasoning_text
+        if (meta.tot_plan) targetMsg.totPlan = meta.tot_plan
       }
       targetMsg.status = 'done'
       savePersistedMessages()

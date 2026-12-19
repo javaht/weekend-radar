@@ -8,7 +8,7 @@ from typing import AsyncGenerator, Optional
 import aiosqlite
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from .config import (
@@ -37,6 +37,7 @@ from .runtime.rbac import (
 )
 from .runtime.resilience import ResilienceRegistry
 from .location import get_suggested_districts, resolve_location, resolve_location_by_ip
+from .mcp_server import WeekendRadarMCPServer
 from .memory import create_memory_backend
 from .retrieval import (
     AgenticRAGPipeline,
@@ -109,6 +110,13 @@ async def lifespan(app: FastAPI):
         app.state.profile_store,
         hyde_generator=app.state.hyde_generator,
         graph_store=app.state.graph_store,
+    )
+    app.state.mcp_server = WeekendRadarMCPServer(
+        event_index=app.state.event_index,
+        graph_store=app.state.graph_store,
+        rag_pipeline=app.state.rag_pipeline,
+        radar_api_base=load_agent_settings(project_root=root).radar_api_base,
+        project_root=root,
     )
     try:
         await app.state.event_index.sync_from_radar_db(root / "data" / "radar.sqlite")
@@ -248,6 +256,10 @@ async def health(request: Request) -> dict:
             "rate_limit_circuit_breaker",
             "ragas_evaluation",
             "trace_replay_harness",
+            "mcp_server",
+            "adaptive_cot_reasoning",
+            "tot_itinerary_planner",
+            "plan_and_execute",
         ],
         "memory_backend": mem_backend.backend_name() if mem_backend else "sqlite",
         "index_docs": event_index.count_docs() if event_index else 0,
@@ -438,6 +450,10 @@ async def update_embedding_config(
             request.app.state.hybrid_retriever.index_store = active_index
         if getattr(request.app.state, "rag_pipeline", None) is not None:
             request.app.state.rag_pipeline.graph_store = new_graph
+        if getattr(request.app.state, "mcp_server", None) is not None:
+            request.app.state.mcp_server.event_index = active_index
+            request.app.state.mcp_server.graph_store = new_graph
+            request.app.state.mcp_server.rag_pipeline = request.app.state.rag_pipeline
         if req.resync:
             sync_stats = await active_index.sync_from_radar_db(radar_db)
             if active_index.count_docs() > 0 and new_graph.stats().get("nodes", 0) == 0:
@@ -504,6 +520,41 @@ async def graph_topology() -> dict:
         "engine": "langgraph-react",
         "mermaid": get_graph_mermaid(),
     }
+
+
+@app.get("/api/agent/mcp/info")
+async def mcp_info(request: Request) -> dict:
+    mcp_srv: WeekendRadarMCPServer = request.app.state.mcp_server
+    base_url = str(request.base_url).rstrip("/")
+    from .mcp_server import MCP_PROMPTS, MCP_RESOURCES, MCP_RESOURCE_TEMPLATES, MCP_TOOLS, PROTOCOL_VERSION, SERVER_INFO
+
+    return {
+        "ok": True,
+        "protocol_version": PROTOCOL_VERSION,
+        "server": SERVER_INFO,
+        "tools": [t["name"] for t in MCP_TOOLS],
+        "resources": [r["uri"] for r in MCP_RESOURCES],
+        "resource_templates": [t["uriTemplate"] for t in MCP_RESOURCE_TEMPLATES],
+        "prompts": [p["name"] for p in MCP_PROMPTS],
+        "client_configs": mcp_srv.client_config_examples(http_url=f"{base_url}/mcp"),
+    }
+
+
+@app.post("/mcp")
+async def mcp_http_endpoint(request: Request) -> Response:
+    _require_permission(request, "retrieval:read")
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+        )
+    mcp_srv: WeekendRadarMCPServer = request.app.state.mcp_server
+    resp = await mcp_srv.handle_jsonrpc(body)
+    if resp is None:
+        return Response(status_code=204)
+    return JSONResponse(content=resp)
 
 
 @app.get("/api/agent/runs/{run_id}")
