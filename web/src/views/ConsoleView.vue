@@ -101,34 +101,48 @@
             >
               推送采集所选城市
             </button>
-            <span class="text-[11px] text-muted-soft">
-              <template v-if="pushMode === 'none'">所有选中城市只抓活动入库，不发任何推送</template>
-              <template v-else>采集完成后向当前选中的采集城市发送推送</template>
-            </span>
           </div>
         </div>
       </div>
 
-      <!-- 定时策略参数 -->
+      <!-- 定时策略参数与操作按钮（桌面端一行对齐） -->
       <div class="mt-4">
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-[1.3fr_0.85fr_0.75fr_auto] sm:items-end">
           <div>
             <label class="mb-1 block text-[11px] font-medium text-muted">任务类型</label>
-            <select v-model="schedule.task_type" class="field">
+            <select v-model="schedule.task_type" class="field h-[34px]">
               <option value="run">日常采集 + 差分推送</option>
               <option value="digest">本周末精选速览</option>
             </select>
           </div>
           <div>
             <label class="mb-1 block text-[11px] font-medium text-muted">频率</label>
-            <select v-model="schedule.mode" class="field">
+            <select v-model="schedule.mode" class="field h-[34px]">
               <option value="daily">每天</option>
               <option value="weekly">每周指定星期</option>
             </select>
           </div>
           <div>
             <label class="mb-1 block text-[11px] font-medium text-muted">时间</label>
-            <input v-model="schedule.time" type="time" class="field" />
+            <input v-model="schedule.time" type="time" class="field h-[34px]" />
+          </div>
+          <div class="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+            <button
+              @click="saveSchedule"
+              :disabled="scheduleLoading || scheduleSaving"
+              class="tactile-button flex h-[34px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-white px-3.5 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:opacity-50"
+            >
+              <span v-if="scheduleSaving" class="h-3 w-3 animate-spin rounded-full border-2 border-muted border-t-transparent"></span>
+              <span>{{ scheduleSaving ? '保存中…' : (scheduleSaved ? '已保存' : '保存定时任务') }}</span>
+            </button>
+            <button
+              @click="handleRun"
+              :disabled="isBusy || props.taskStatus.running"
+              class="btn-primary tactile-button flex h-[34px] items-center whitespace-nowrap px-4 py-0 text-[12px] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span v-if="isBusy || props.taskStatus.running" class="mr-1.5 inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent align-middle"></span>
+              立即执行 · {{ runButtonCityLabel }}
+            </button>
           </div>
         </div>
 
@@ -154,31 +168,6 @@
           <input v-model="schedule.refresh" type="checkbox" class="h-3.5 w-3.5 accent-ink" />
           <span>推送精选前先刷新抓取一次该城市活动（推荐勾选）</span>
         </label>
-      </div>
-
-      <!-- 动作栏：左生效摘要，右保存定时任务 + 立即执行 -->
-      <div class="mt-4 flex flex-wrap items-center justify-between gap-2">
-        <span class="rounded-full border border-hairline bg-surface-soft px-2.5 py-1 text-[11px] text-muted">
-          {{ scheduleScopeSummary }}
-        </span>
-        <div class="ml-auto flex flex-wrap items-center gap-2">
-          <button
-            @click="saveSchedule"
-            :disabled="scheduleLoading || scheduleSaving"
-            class="tactile-button flex h-[38px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-hairline bg-white px-4 text-[12px] font-medium text-ink transition-colors hover:border-ink/30 disabled:opacity-50"
-          >
-            <span v-if="scheduleSaving" class="h-3 w-3 animate-spin rounded-full border-2 border-muted border-t-transparent"></span>
-            <span>{{ scheduleSaving ? '保存中…' : (scheduleSaved ? '已保存' : '保存定时任务') }}</span>
-          </button>
-          <button
-            @click="handleRun"
-            :disabled="isBusy || props.taskStatus.running"
-            class="btn-primary tactile-button flex h-[38px] items-center whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <span v-if="isBusy || props.taskStatus.running" class="mr-2 inline-block h-3 w-3 animate-spin rounded-full border-2 border-white border-t-transparent align-middle"></span>
-            立即执行 · {{ runButtonCityLabel }}
-          </button>
-        </div>
       </div>
 
       <!-- 已有定时任务列表 -->
@@ -342,29 +331,16 @@ const scheduleSaving = ref(false)
 const scheduleSaved = ref(false)
 let scheduleSavedTimer: number | null = null
 
-const selectedCitiesLabel = computed(() => {
+const runButtonCityLabel = computed(() => {
+  if (props.taskStatus.running && props.taskStatus.city) {
+    return props.taskStatus.city
+  }
   const n = selectedRunCities.value.length
   const total = cityOptions.value.length
   if (n >= total && total > 1) return `全部 ${n} 城`
   if (n <= 1) return selectedRunCities.value[0] || props.city
   if (n === 2) return selectedRunCities.value.join('、')
   return `${n} 城`
-})
-
-const runButtonCityLabel = computed(() => {
-  if (props.taskStatus.running && props.taskStatus.city) {
-    return props.taskStatus.city
-  }
-  return selectedCitiesLabel.value
-})
-
-const scheduleScopeSummary = computed(() => {
-  if (schedule.value.task_type === 'digest') {
-    return `精选推送：${selectedCitiesLabel.value}`
-  }
-  return pushMode.value === 'none'
-    ? `${selectedCitiesLabel.value} · 仅入库不推`
-    : `${selectedCitiesLabel.value} · 推送所选`
 })
 
 const isAllRunCitiesSelected = computed(() =>
