@@ -36,7 +36,9 @@ class RetrievalSearchRequest(BaseModel):
     is_free: Optional[bool] = None
     user_id: Optional[str] = None
     top_k: int = Field(default=6, ge=1, le=20)
-    mode: Literal["agentic", "hybrid", "bm25", "vector"] = "agentic"
+    mode: Literal[
+        "agentic", "hybrid", "bm25", "vector", "hybrid_hyde", "hybrid_hyde_graph"
+    ] = "agentic"
 
 
 class EmbeddingConfigUpdateRequest(BaseModel):

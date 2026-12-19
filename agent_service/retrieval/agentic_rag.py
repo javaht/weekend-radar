@@ -3,10 +3,14 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ..location import CITY_DISTRICTS, resolve_location
-from .hybrid import HybridRetriever
+from .graph_rag import EventGraphStore
+from .hybrid import HybridRetriever, rrf_merge_results
+from .hyde import HyDEGenerator, hyde_vector_recall
 from .personalization import UserProfileStore, apply_personalization
 from .reranker import Reranker
 from .vector_store import RetrievedEvent
+
+_OVERVIEW_CUES = ("概览", "分布", "有哪些区", "商圈", "全城")
 
 _INTENT_EXPANSIONS: tuple[tuple[tuple[str, ...], str, dict[str, Any]], ...] = (
     (
@@ -140,17 +144,22 @@ def grade_retrieval(
 
 
 class AgenticRAGPipeline:
-    """Self-corrective Agentic RAG: Query Rewrite -> Hybrid Search -> Rerank -> Grade/Retry -> Personalize."""
+    """Self-corrective Agentic RAG: Query Rewrite -> Hybrid Search -> Rerank -> HyDE (on weak) -> GraphRAG -> Retry -> Personalize."""
 
     def __init__(
         self,
         retriever: HybridRetriever,
         reranker: Reranker,
         profile_store: Optional[UserProfileStore] = None,
+        *,
+        hyde_generator: Optional[HyDEGenerator] = None,
+        graph_store: Optional[EventGraphStore] = None,
     ) -> None:
         self.retriever = retriever
         self.reranker = reranker
         self.profile_store = profile_store
+        self.hyde_generator = hyde_generator
+        self.graph_store = graph_store
 
     async def search(
         self,
@@ -163,6 +172,9 @@ class AgenticRAGPipeline:
         top_k: int = 6,
         use_personalization: bool = True,
         max_retries: int = 2,
+        enable_hyde: bool = True,
+        enable_graph_rag: bool = True,
+        include_graph_summary: bool = False,
     ) -> dict[str, Any]:
         target_city = (city or "北京").strip() or "北京"
         rw = rewrite_query(query, city=target_city, district=district, is_free=is_free)
@@ -176,6 +188,11 @@ class AgenticRAGPipeline:
         relaxed_filters: list[str] = []
         grade_history: list[str] = []
         used_fallback = False
+        hyde_used = False
+        hyde_source = ""
+        hyde_doc = ""
+        graph_rag_used = False
+        graph_added_count = 0
 
         cand_k = max(int(top_k) * 3, 15)
         raw = await self.retriever.search(
@@ -191,6 +208,67 @@ class AgenticRAGPipeline:
         )
         grade_info = grade_retrieval(active_query, ranked)
         grade_history.append(grade_info["grade"])
+
+        # HyDE: strictly triggered only when initial retrieval grade is weak or empty
+        if (
+            enable_hyde
+            and self.hyde_generator is not None
+            and grade_info["grade"] in ("weak", "empty")
+        ):
+            hyde_hits, hyde_meta = await hyde_vector_recall(
+                self.hyde_generator,
+                self.retriever.index_store,
+                rw["original_query"],
+                city=target_city,
+                district=eff_district,
+                is_free=eff_is_free,
+                top_k=cand_k,
+            )
+            hyde_used = True
+            hyde_source = str(hyde_meta.get("source") or "")
+            hyde_doc = str(hyde_meta.get("hypothetical_doc") or "")
+            if hyde_doc:
+                queries_tried.append(f"[HyDE] {hyde_doc}")
+            if hyde_hits:
+                fused = rrf_merge_results(
+                    [("hybrid", raw, 1.0), ("hyde", hyde_hits, 0.7)],
+                    top_k=cand_k,
+                )
+                ranked = await self.reranker.rerank(
+                    active_query, fused, top_k=cand_k, hints=hints
+                )
+                raw = fused
+                grade_info = grade_retrieval(active_query, ranked)
+                grade_history.append(grade_info["grade"])
+
+        # Lightweight GraphRAG: local 1-2 hop expansion + query-entity lookup
+        if enable_graph_rag and self.graph_store is not None:
+            graph_hits = self.graph_store.expand_candidates(
+                ranked[:5],
+                city=target_city,
+                district=eff_district,
+                is_free=eff_is_free,
+                query=rw["original_query"],
+                hints=hints,
+                top_k=cand_k,
+            )
+            if graph_hits:
+                graph_rag_used = True
+                prev_ids = {ev.event_id for ev in raw}
+                graph_added_count = sum(
+                    1 for ev in graph_hits if ev.event_id not in prev_ids
+                )
+                fused_graph = rrf_merge_results(
+                    [("base", raw, 1.0), ("graph", graph_hits, 0.45)],
+                    top_k=cand_k,
+                )
+                ranked = await self.reranker.rerank(
+                    active_query, fused_graph, top_k=cand_k, hints=hints
+                )
+                raw = fused_graph
+                if grade_info["grade"] in ("weak", "empty"):
+                    grade_info = grade_retrieval(active_query, ranked)
+                    grade_history.append(grade_info["grade"])
 
         # Self-correction step 1: relax strict district / free filter if results are weak or empty
         if grade_info["grade"] in ("empty", "weak") and max_retries >= 1:
@@ -243,7 +321,7 @@ class AgenticRAGPipeline:
                 personalized = True
 
         final_items = ranked[: max(1, int(top_k))]
-        return {
+        response: dict[str, Any] = {
             "ok": True,
             "city": target_city,
             "query": rw["original_query"],
@@ -256,7 +334,20 @@ class AgenticRAGPipeline:
                 "relaxed_filters": relaxed_filters,
                 "grade_history": grade_history,
                 "used_fallback": used_fallback,
+                "hyde_used": hyde_used,
+                "hyde_source": hyde_source,
+                "hyde_doc": hyde_doc,
+                "graph_rag_used": graph_rag_used,
+                "graph_added_count": graph_added_count,
                 "personalized": personalized,
                 "reranker": self.reranker.reranker_name,
             },
         }
+        want_summary = include_graph_summary or any(
+            cue in rw["original_query"] for cue in _OVERVIEW_CUES
+        )
+        if want_summary and self.graph_store is not None:
+            response["graph_summary"] = self.graph_store.get_community_summary(
+                target_city, district=eff_district
+            )
+        return response

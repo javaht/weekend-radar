@@ -11,10 +11,15 @@ from typing import Any
 
 from ..retrieval import (
     AgenticRAGPipeline,
+    EventGraphStore,
     EventIndexStore,
     HeuristicMultiFactorReranker,
+    HyDEGenerator,
     HybridRetriever,
     LocalHashEmbeddingProvider,
+    grade_retrieval,
+    hyde_vector_recall,
+    rrf_merge_results,
 )
 from .run_eval import load_jsonl
 
@@ -398,14 +403,30 @@ async def evaluate_retrieval_pipelines_async(
         db_path=":memory:",
         embedding_provider=LocalHashEmbeddingProvider(dimension=256),
     )
+    graph_store = EventGraphStore(index_store=index_store)
+    hyde_gen = HyDEGenerator(llm=None)
     try:
         await index_store.sync_events(BENCHMARK_EVENTS)
         retriever = HybridRetriever(index_store)
         reranker = HeuristicMultiFactorReranker()
-        agentic = AgenticRAGPipeline(retriever, reranker)
+        agentic = AgenticRAGPipeline(
+            retriever,
+            reranker,
+            hyde_generator=hyde_gen,
+            graph_store=graph_store,
+        )
 
-        modes = ("bm25", "vector", "hybrid", "hybrid_rerank", "agentic_rag")
+        modes = (
+            "bm25",
+            "vector",
+            "hybrid",
+            "hybrid_rerank",
+            "hybrid_rerank + hyde",
+            "hybrid_rerank + hyde + graph_rag",
+            "agentic_rag",
+        )
         metrics_by_mode: dict[str, dict[str, float]] = {}
+        hyde_triggers: dict[str, int] = {}
 
         for mode in modes:
             r5_list: list[float] = []
@@ -414,6 +435,7 @@ async def evaluate_retrieval_pipelines_async(
             ndcg5_list: list[float] = []
             ndcg10_list: list[float] = []
             lat_list: list[float] = []
+            mode_hyde_triggers = 0
 
             for q_row in queries:
                 query = str(q_row["query"])
@@ -429,10 +451,53 @@ async def evaluate_retrieval_pipelines_async(
                     hits = await retriever.search(query, city=city, top_k=12, mode="hybrid")
                     hits = await reranker.rerank(query, hits, top_k=10)
                     ranked_ids = [h.event_id for h in hits]
+                elif mode == "hybrid_rerank + hyde":
+                    base_hits = await retriever.search(query, city=city, top_k=12, mode="hybrid")
+                    hits = await reranker.rerank(query, base_hits, top_k=12)
+                    grade_info = grade_retrieval(query, hits)
+                    if grade_info["grade"] in ("weak", "empty"):
+                        mode_hyde_triggers += 1
+                        hyde_hits, _ = await hyde_vector_recall(
+                            hyde_gen, index_store, query, city=city, top_k=12
+                        )
+                        if hyde_hits:
+                            fused = rrf_merge_results(
+                                [("hybrid", base_hits, 1.0), ("hyde", hyde_hits, 0.7)],
+                                top_k=12,
+                            )
+                            hits = await reranker.rerank(query, fused, top_k=10)
+                    ranked_ids = [h.event_id for h in hits[:10]]
+                elif mode == "hybrid_rerank + hyde + graph_rag":
+                    base_hits = await retriever.search(query, city=city, top_k=12, mode="hybrid")
+                    hits = await reranker.rerank(query, base_hits, top_k=12)
+                    grade_info = grade_retrieval(query, hits)
+                    if grade_info["grade"] in ("weak", "empty"):
+                        mode_hyde_triggers += 1
+                        hyde_hits, _ = await hyde_vector_recall(
+                            hyde_gen, index_store, query, city=city, top_k=12
+                        )
+                        if hyde_hits:
+                            base_hits = rrf_merge_results(
+                                [("hybrid", base_hits, 1.0), ("hyde", hyde_hits, 0.7)],
+                                top_k=12,
+                            )
+                            hits = await reranker.rerank(query, base_hits, top_k=12)
+                    graph_hits = graph_store.expand_candidates(
+                        hits[:5], city=city, query=query, top_k=12
+                    )
+                    if graph_hits:
+                        fused_g = rrf_merge_results(
+                            [("base", base_hits, 1.0), ("graph", graph_hits, 0.45)],
+                            top_k=15,
+                        )
+                        hits = await reranker.rerank(query, fused_g, top_k=10)
+                    ranked_ids = [h.event_id for h in hits[:10]]
                 else:
                     rag_res = await agentic.search(
                         query, city=city, top_k=10, use_personalization=False
                     )
+                    if (rag_res.get("rag_trace") or {}).get("hyde_used"):
+                        mode_hyde_triggers += 1
                     ranked_ids = [int(it["id"]) for it in (rag_res.get("items") or [])]
 
                 lat_list.append((time.monotonic() - t0) * 1000.0)
@@ -450,11 +515,16 @@ async def evaluate_retrieval_pipelines_async(
                 "ndcg@5": round(sum(ndcg5_list) / n, 4),
                 "ndcg@10": round(sum(ndcg10_list) / n, 4),
                 "avg_latency_ms": round(sum(lat_list) / n, 2),
+                "hyde_triggers": mode_hyde_triggers,
             }
+            if mode_hyde_triggers > 0 or "hyde" in mode or mode == "agentic_rag":
+                hyde_triggers[mode] = mode_hyde_triggers
 
         return {
             "corpus_size": len(BENCHMARK_EVENTS),
             "query_count": len(queries),
+            "graph_stats": graph_store.stats(),
+            "hyde_triggers": hyde_triggers,
             "pipelines": metrics_by_mode,
         }
     finally:
@@ -469,13 +539,21 @@ def render_retrieval_eval_markdown(report: dict[str, Any]) -> str:
     lines = [
         f"# Weekend Radar 智能检索质量消融评测（语料={report['corpus_size']}条, 查询={report['query_count']}条）",
         "",
-        "| 检索管线 | Recall@5 | Recall@10 | MRR | NDCG@5 | NDCG@10 | 平均耗时 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 检索管线 | Recall@5 | Recall@10 | MRR | NDCG@5 | NDCG@10 | 平均耗时 | HyDE触发 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for mode, m in report.get("pipelines", {}).items():
+        ht = int(m.get("hyde_triggers", 0))
         lines.append(
             f"| {mode} | {m['recall@5']:.3f} | {m['recall@10']:.3f} | {m['mrr']:.3f} | "
-            f"{m['ndcg@5']:.3f} | {m['ndcg@10']:.3f} | {m['avg_latency_ms']:.2f}ms |"
+            f"{m['ndcg@5']:.3f} | {m['ndcg@10']:.3f} | {m['avg_latency_ms']:.2f}ms | {ht} |"
+        )
+    gs = report.get("graph_stats") or {}
+    if gs:
+        lines.append("")
+        lines.append(
+            f"图谱规模：{gs.get('nodes', 0)} 个节点 / {gs.get('edges', 0)} 条边"
+            f"（节点分布：{gs.get('by_node_type', {})}；边分布：{gs.get('by_rel_type', {})}）"
         )
     return "\n".join(lines)
 

@@ -11,7 +11,9 @@ from .embeddings import (
     tokenize_chinese_and_english,
     tokenize_for_fts,
 )
-from .hybrid import HybridRetriever
+from .graph_rag import EventGraphStore
+from .hybrid import HybridRetriever, rrf_merge_results
+from .hyde import HyDEGenerator, hyde_vector_recall
 from .personalization import UserProfile, UserProfileStore, apply_personalization
 from .reranker import (
     CrossEncoderAPIReranker,
@@ -25,8 +27,10 @@ __all__ = [
     "AgenticRAGPipeline",
     "CrossEncoderAPIReranker",
     "EmbeddingProvider",
+    "EventGraphStore",
     "EventIndexStore",
     "HeuristicMultiFactorReranker",
+    "HyDEGenerator",
     "HybridRetriever",
     "LocalHashEmbeddingProvider",
     "OpenAICompatibleEmbeddingProvider",
@@ -40,7 +44,9 @@ __all__ = [
     "create_embedding_provider",
     "create_reranker",
     "grade_retrieval",
+    "hyde_vector_recall",
     "rewrite_query",
+    "rrf_merge_results",
     "tokenize_chinese_and_english",
     "tokenize_for_fts",
 ]

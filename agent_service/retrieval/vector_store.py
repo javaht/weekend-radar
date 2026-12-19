@@ -115,6 +115,7 @@ class EventIndexStore:
         self,
         db_path: str | Path | None = None,
         embedding_provider: Optional[EmbeddingProvider] = None,
+        graph_store: Optional[Any] = None,
     ) -> None:
         if db_path is None:
             root = Path(__file__).resolve().parent.parent.parent
@@ -129,6 +130,7 @@ class EventIndexStore:
         self.embedding_provider: EmbeddingProvider = (
             embedding_provider or LocalHashEmbeddingProvider()
         )
+        self.graph_store: Optional[Any] = graph_store
         self._mem_conn: Optional[sqlite3.Connection] = None
         self._mem_lock = threading.RLock()
         self._vec_dim = int(self.embedding_provider.dimension)
@@ -343,6 +345,7 @@ class EventIndexStore:
 
         now = time.time()
         removed = 0
+        removed_ids: list[int] = []
         conn = self._connect()
         try:
             with conn:
@@ -353,6 +356,7 @@ class EventIndexStore:
                         conn.execute("DELETE FROM event_fts WHERE event_id = ?", (eid,))
                         conn.execute("DELETE FROM event_vec WHERE event_id = ?", (eid,))
                         removed += 1
+                        removed_ids.append(eid)
 
                 for (raw, ev_id, doc_text, fts_text, c_hash), vec in zip(to_upsert, vectors):
                     is_free_raw = raw.get("is_free")
@@ -428,6 +432,15 @@ class EventIndexStore:
         finally:
             self._close_if_needed(conn)
 
+        if self.graph_store is not None:
+            upserted_raws = [item[0] for item in to_upsert]
+            if upserted_raws or removed_ids:
+                self.graph_store.sync_events(
+                    upserted_raws, removed_event_ids=removed_ids
+                )
+            elif int(total) > 0 and self.graph_store.stats().get("nodes", 0) == 0:
+                self.graph_store.rebuild_from_index()
+
         return {
             "indexed": len(to_upsert),
             "skipped": skipped,
@@ -466,6 +479,33 @@ class EventIndexStore:
             src.close()
 
         return await self.sync_events(events, prune_missing=True)
+
+    def get_events_by_ids(self, event_ids: list[int]) -> dict[int, RetrievedEvent]:
+        """Hydrate RetrievedEvent objects from event_docs for a list of event IDs."""
+        clean_ids = [int(eid) for eid in dict.fromkeys(event_ids)]
+        if not clean_ids:
+            return {}
+        with self._mem_lock:
+            conn = self._connect()
+            try:
+                placeholders = ",".join("?" for _ in clean_ids)
+                rows = conn.execute(
+                    f"""
+                    SELECT event_id, name, city, district, venue,
+                           start_date, end_date, price_text, is_free,
+                           category, url, ai_comment, vibe_tags, doc_text
+                    FROM event_docs
+                    WHERE event_id IN ({placeholders})
+                    """,
+                    tuple(clean_ids),
+                ).fetchall()
+            finally:
+                self._close_if_needed(conn)
+        out: dict[int, RetrievedEvent] = {}
+        for row in rows:
+            ev = self._row_to_event(row)
+            out[ev.event_id] = ev
+        return out
 
     @staticmethod
     def _row_to_event(row: tuple[Any, ...]) -> RetrievedEvent:

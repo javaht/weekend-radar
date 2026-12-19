@@ -32,7 +32,9 @@ from .location import get_suggested_districts, resolve_location, resolve_locatio
 from .memory import create_memory_backend
 from .retrieval import (
     AgenticRAGPipeline,
+    EventGraphStore,
     EventIndexStore,
+    HyDEGenerator,
     HybridRetriever,
     UserProfileStore,
     apply_personalization,
@@ -51,6 +53,16 @@ from .schemas import (
 from .runtime.tracing import TraceStore
 from .tools.cache import ReadOnlyToolCache
 from .tools.registry import build_radar_tools
+
+
+def _build_hyde_llm_factory(root: Path):
+    def _factory():
+        settings = load_agent_settings(project_root=root)
+        if not settings.api_key_configured:
+            return None
+        return create_chat_model(settings, temperature=0.3)
+
+    return _factory
 
 
 @asynccontextmanager
@@ -72,15 +84,24 @@ async def lifespan(app: FastAPI):
     app.state.project_root = root
     app.state.embedding_provider = create_embedding_provider(project_root=root)
     app.state.event_index = EventIndexStore(embedding_provider=app.state.embedding_provider)
+    app.state.graph_store = EventGraphStore(index_store=app.state.event_index)
+    app.state.hyde_generator = HyDEGenerator(llm_factory=_build_hyde_llm_factory(root))
     app.state.hybrid_retriever = HybridRetriever(app.state.event_index)
     app.state.reranker = create_reranker(project_root=root)
     app.state.rag_pipeline = AgenticRAGPipeline(
         app.state.hybrid_retriever,
         app.state.reranker,
         app.state.profile_store,
+        hyde_generator=app.state.hyde_generator,
+        graph_store=app.state.graph_store,
     )
     try:
         await app.state.event_index.sync_from_radar_db(root / "data" / "radar.sqlite")
+        if (
+            app.state.event_index.count_docs() > 0
+            and app.state.graph_store.stats().get("nodes", 0) == 0
+        ):
+            app.state.graph_store.rebuild_from_index()
     except Exception:
         pass
     try:
@@ -150,6 +171,7 @@ async def health(request: Request) -> dict:
     tools = build_radar_tools(settings.radar_api_base)
     mem_backend = getattr(request.app.state, "memory_backend", None)
     event_index = getattr(request.app.state, "event_index", None)
+    graph_store = getattr(request.app.state, "graph_store", None)
     return {
         "ok": True,
         "engine": "langgraph-react",
@@ -168,10 +190,13 @@ async def health(request: Request) -> dict:
             "location_permission",
             "evaluation_suite",
             "hybrid_rag_search",
+            "hyde_retrieval",
+            "lightweight_graph_rag",
             "user_profile_personalization",
         ],
         "memory_backend": mem_backend.backend_name() if mem_backend else "sqlite",
         "index_docs": event_index.count_docs() if event_index else 0,
+        "graph_stats": graph_store.stats() if graph_store is not None else {"nodes": 0, "edges": 0},
         "llm": settings.safe_summary(),
         "tools": [t.name for t in tools],
     }
@@ -194,13 +219,40 @@ async def delete_user_profile(request: Request, user_id: str = "default") -> dic
 async def sync_retrieval_index(request: Request) -> dict:
     root = Path(__file__).resolve().parent.parent
     index: EventIndexStore = request.app.state.event_index
+    graph_store: Optional[EventGraphStore] = getattr(request.app.state, "graph_store", None)
     stats = await index.sync_from_radar_db(root / "data" / "radar.sqlite")
-    return {"ok": True, **stats}
+    if graph_store is not None and index.count_docs() > 0 and graph_store.stats().get("nodes", 0) == 0:
+        graph_store.rebuild_from_index()
+    return {
+        "ok": True,
+        **stats,
+        "graph_stats": graph_store.stats() if graph_store is not None else {"nodes": 0, "edges": 0},
+    }
+
+
+@app.get("/api/agent/retrieval/graph/summary")
+async def get_retrieval_graph_summary(
+    request: Request, city: str = "北京", district: str = ""
+) -> dict:
+    graph_store: Optional[EventGraphStore] = getattr(request.app.state, "graph_store", None)
+    if graph_store is None:
+        return {
+            "ok": False,
+            "city": city,
+            "district": district,
+            "total_events": 0,
+            "nearby_pairs": 0,
+            "communities": [],
+            "summary_text": "图谱存储未初始化。",
+            "stats": {"nodes": 0, "edges": 0},
+        }
+    summary = graph_store.get_community_summary(city=city, district=district)
+    return {"ok": True, **summary, "stats": graph_store.stats()}
 
 
 @app.post("/api/agent/retrieval/search")
 async def search_retrieval_index(req: RetrievalSearchRequest, request: Request) -> dict:
-    if req.mode == "agentic":
+    if req.mode in ("agentic", "hybrid_hyde", "hybrid_hyde_graph"):
         rag: AgenticRAGPipeline = request.app.state.rag_pipeline
         return await rag.search(
             query=req.query,
@@ -210,6 +262,8 @@ async def search_retrieval_index(req: RetrievalSearchRequest, request: Request) 
             user_id=req.user_id,
             top_k=req.top_k,
             use_personalization=bool(req.user_id),
+            enable_hyde=True,
+            enable_graph_rag=(req.mode != "hybrid_hyde"),
         )
     retriever: HybridRetriever = request.app.state.hybrid_retriever
     results = await retriever.search(
@@ -301,12 +355,18 @@ async def update_embedding_config(
         if old_index is not None and hasattr(old_index, "close"):
             old_index.close()
         active_index = EventIndexStore(db_path=index_db_path, embedding_provider=new_provider)
+        new_graph = EventGraphStore(index_store=active_index)
         request.app.state.embedding_provider = new_provider
         request.app.state.event_index = active_index
+        request.app.state.graph_store = new_graph
         if getattr(request.app.state, "hybrid_retriever", None) is not None:
             request.app.state.hybrid_retriever.index_store = active_index
+        if getattr(request.app.state, "rag_pipeline", None) is not None:
+            request.app.state.rag_pipeline.graph_store = new_graph
         if req.resync:
             sync_stats = await active_index.sync_from_radar_db(radar_db)
+            if active_index.count_docs() > 0 and new_graph.stats().get("nodes", 0) == 0:
+                new_graph.rebuild_from_index()
         else:
             asyncio.create_task(active_index.sync_from_radar_db(radar_db))
     else:
