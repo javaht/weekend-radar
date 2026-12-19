@@ -809,7 +809,7 @@ pub fn load_config(path: Option<&Path>) -> RadarConfig {
                 for (k, v) in kv {
                     if sec_map.contains_key(&k) {
                         let val = v.trim();
-                        if !val.is_empty() {
+                        if !val.is_empty() || matches!(k.as_str(), "disabled_genres" | "push_cities") {
                             sec_map.insert(k, val.to_string());
                         }
                     }

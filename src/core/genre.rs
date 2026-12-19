@@ -36,9 +36,9 @@ fn rules() -> &'static Vec<(&'static str, Regex)> {
             ("market", Regex::new(r"市集|快闪|手作|摆摊|文创|集市|美食节|美食嘉年华|小吃节|咖啡节|酒节|面包节|精酿|夜市").unwrap()),
             ("festival", Regex::new(r"红叶|银杏|菊花|赏花|樱花|梅花|潮玩节|庙会|灯会|冰雪节|文化节|旅游节|采摘|露营").unwrap()),
             ("sports", Regex::new(r"马拉松|赛事|运动会|骑行|徒步|球赛|电竞|比赛|越野|跑步").unwrap()),
+            ("tech", Regex::new(r"(?i)开发者|开源|技术沙龙|技术大会|黑客松|软件|算力|芯片|集成电路|数字基础设施|云计算|大模型|人工智能|具身智能|机器人大会|编程|代码|\b(?:meetup|hackathon|devfest|agentic|ai|aigc|llm|demo)\b").unwrap()),
             ("expo", Regex::new(r"博览会|博会|展会|会展|交易会|展览会|峰会|论坛|大会|产业展").unwrap()),
             ("museum", Regex::new(r"博物馆|美术馆|画展|艺术展|特展|文博|故宫|国博|艺术馆|影像展|摄影展|大展|作品展|邀请展|文献展|科普展|油画|绘画|雕塑|文物展|书画展").unwrap()),
-            ("tech", Regex::new(r"(?i)开发者|开源|技术沙龙|黑客松|\b(?:meetup|hackathon|ai|aigc|llm|demo)\b|编程|代码|大模型|具身智能|机器人大会").unwrap()),
         ]
     })
 }
@@ -120,4 +120,25 @@ pub fn dump_genres(disabled: &HashSet<String>) -> String {
         .map(|(g, _)| format!("{g}=off"))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// 判断某数据源是否可能产出当前已启用品类的活动（用于降噪屏蔽无关品类源的健康告警与统计）。
+pub fn source_relevant_to_enabled_genres(source_name: &str, disabled: &HashSet<String>) -> bool {
+    if disabled.is_empty() {
+        return true;
+    }
+    let name = source_name.trim().to_ascii_lowercase();
+    let genres: &[&str] = match name.as_str() {
+        "oschina" | "csdn" | "csdnfeed" | "csdncalendar" | "segmentfault" | "openatom" | "cncc" => &["tech"],
+        "bili" | "cpp" | "manzhan" | "expo090" => &["anime", "concert", "expo"],
+        "artron" | "chnmuseum" | "zhandaren" => &["museum"],
+        "chncpa" | "xiudong" | "damai" => &["concert", "theater", "dance", "opera", "comedy"],
+        "datexpo" | "onezh" | "cnena" => &["expo", "tech"],
+        "indienova" => &["anime", "tech"],
+        "bendibao" | "douban" => &[
+            "museum", "concert", "festival", "market", "family", "theater", "comedy", "sports", "expo",
+        ],
+        _ => return true,
+    };
+    genres.iter().any(|g| !disabled.contains(*g))
 }

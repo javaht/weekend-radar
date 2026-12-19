@@ -37,6 +37,7 @@ fn filter_feed_events(
     events: Vec<Event>,
     city_name: &str,
     genre: Option<&str>,
+    disabled: &HashSet<String>,
     district: Option<&str>,
     weekend_only: bool,
     event_ids: Option<&str>,
@@ -51,6 +52,7 @@ fn filter_feed_events(
             .filter_map(|p| p.trim().parse::<i64>().ok())
             .collect()
     });
+    let explicit_genre = genre.map(str::trim).filter(|s| !s.is_empty() && *s != "ALL");
 
     let mut out = Vec::new();
     for mut ev in events {
@@ -61,10 +63,12 @@ fn filter_feed_events(
             }
         }
         let g = genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category);
-        if let Some(gf) = genre {
-            if !gf.is_empty() && gf != "ALL" && g != gf {
+        if let Some(gf) = explicit_genre {
+            if g != gf {
                 continue;
             }
+        } else if id_set.is_none() && !disabled.is_empty() && disabled.contains(g) {
+            continue;
         }
         let dist = if !ev.district.trim().is_empty() {
             ev.district.trim().to_string()
@@ -123,10 +127,19 @@ pub async fn get_calendar_ics(State(st): State<AppState>, Query(q): Query<FeedQu
         (act, gone)
     };
 
+    let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
+    let explicit_genre = q
+        .genre
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "ALL");
+    let has_explicit_ids = q.event_ids.as_deref().is_some_and(|s| !s.trim().is_empty());
+
     let picked = filter_feed_events(
         events,
         &city_name,
         q.genre.as_deref(),
+        &disabled,
         q.district.as_deref(),
         q.weekend_only.unwrap_or(false),
         q.event_ids.as_deref(),
@@ -134,6 +147,19 @@ pub async fn get_calendar_ics(State(st): State<AppState>, Query(q): Query<FeedQu
         q.free_only.unwrap_or(false),
         q.indoor,
     );
+    let cancelled: Vec<Event> = cancelled
+        .into_iter()
+        .filter(|ev| {
+            let g = genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category);
+            if let Some(gf) = explicit_genre {
+                g == gf
+            } else if has_explicit_ids || disabled.is_empty() {
+                true
+            } else {
+                !disabled.contains(g)
+            }
+        })
+        .collect();
     let excl_long = q
         .exclude_longrun
         .unwrap_or_else(|| q.event_ids.as_deref().is_none_or(|s| s.trim().is_empty()));
@@ -373,10 +399,12 @@ pub async fn get_rss_feed(
         store.get_active_events_as_objects(Some(&city_name))
     };
 
+    let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
     let picked = filter_feed_events(
         events,
         &city_name,
         q.genre.as_deref(),
+        &disabled,
         q.district.as_deref(),
         q.weekend_only.unwrap_or(false),
         q.event_ids.as_deref(),

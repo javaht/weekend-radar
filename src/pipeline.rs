@@ -13,7 +13,7 @@ use crate::core::config::{
     abspath, is_city_push_allowed, is_known_city, normalize_city_name, project_root, RadarConfig,
 };
 use crate::core::fetch::{Fetcher, LogFn};
-use crate::core::genre::{genre_of_rich, parse_disabled};
+use crate::core::genre::{genre_of_rich, parse_disabled, source_relevant_to_enabled_genres};
 use crate::core::geo::extract_district;
 use crate::core::llm::LLM;
 use crate::core::models::{
@@ -468,7 +468,10 @@ pub fn decide_push(
         .filter(|e| event_allowed_by_genre(e, &disabled))
         .collect();
 
-    let all_ok = stats.iter().all(|s| s.ok);
+    let relevant_all_ok = stats
+        .iter()
+        .filter(|s| source_relevant_to_enabled_genres(&s.name, &disabled))
+        .all(|s| s.ok);
     let min_new = cfg.as_int("push", "min_new_changes", 3).max(0) as usize;
     let n_new = f_diff.new.len();
     let n_gone = f_diff.gone.len();
@@ -506,7 +509,7 @@ pub fn decide_push(
     let notify_no_change = cfg.as_bool("push", "notify_on_no_change", false);
     let notify_fail = cfg.as_bool("push", "notify_on_source_failure", true);
 
-    if !all_ok && notify_fail {
+    if !relevant_all_ok && notify_fail {
         return (true, "健康告警：有源采集失败".into());
     }
     if n_gone > 0 {
@@ -808,8 +811,17 @@ pub async fn do_run_unlocked(
     let stable_confirm = cfg.as_int("radar", "stable_confirm_runs", 1);
     let confirm = cfg.as_int("radar", "confirm_runs", 2);
     let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
+    let push_stats: Vec<SourceStat> = if disabled.is_empty() {
+        stats.clone()
+    } else {
+        stats
+            .iter()
+            .filter(|s| source_relevant_to_enabled_genres(&s.name, &disabled))
+            .cloned()
+            .collect()
+    };
 
-    let (diff, text, push_content, health_report, unenriched) = {
+    let (diff, text, push_content, push_evs, push_diff, health_report, unenriched) = {
         let mut store = match Store::open(&db_path, log.clone(), gone_after, &stable, confirm, &city) {
             Ok(s) => s.with_stable_confirm(stable_confirm),
             Err(e) => {
@@ -844,13 +856,23 @@ pub async fn do_run_unlocked(
             .cloned()
             .collect();
         let push_diff = genre_filtered_diff(&diff, &disabled);
+        if !disabled.is_empty() {
+            log(&format!(
+                "品类过滤: 推送保留 {}/{} 条（新增 {} / 变化 {} / 取消 {}）",
+                push_evs.len(),
+                final_evs.len(),
+                push_diff.new.len(),
+                push_diff.changed.len(),
+                push_diff.gone.len(),
+            ));
+        }
         let push_fmt = cfg.get("push", "format").trim().to_lowercase();
         let push_content = if push_fmt == "text" {
-            render_text(&push_evs, &groups, today, days, &push_diff, &stats, &meta)
+            render_text(&push_evs, &groups, today, days, &push_diff, &push_stats, &meta)
         } else {
-            render_push_markdown(&push_evs, &groups, today, days, &push_diff, &stats, &meta)
+            render_push_markdown(&push_evs, &groups, today, days, &push_diff, &push_stats, &meta)
         };
-        (diff, text, push_content, health_report, unenriched)
+        (diff, text, push_content, push_evs, push_diff, health_report, unenriched)
     };
 
     if !unenriched.is_empty() {
@@ -879,14 +901,14 @@ pub async fn do_run_unlocked(
     let mut final_push_body = push_content;
     if should && reason.starts_with("健康告警") {
         let (allow_alert, alert_reason) = should_send_health_alert(
-            &stats,
+            &push_stats,
             Some(&health_report),
             &abspath("data/alert_cooldown.json"),
             today,
         );
         if allow_alert {
             reason = alert_reason;
-            final_push_body = render_health_alert(&city, &stats, Some(&health_report), today);
+            final_push_body = render_health_alert(&city, &push_stats, Some(&health_report), today);
         } else {
             log(&format!("健康告警降噪跳过：{alert_reason}"));
             let fake_ok: Vec<SourceStat> = stats
@@ -901,6 +923,17 @@ pub async fn do_run_unlocked(
     if !should {
         log(&format!("推送跳过：{reason}"));
         return EXIT_OK;
+    }
+    if !disabled.is_empty() && !reason.starts_with("健康告警") {
+        let has_allowed = !push_evs.is_empty()
+            || !push_diff.new.is_empty()
+            || !push_diff.changed.is_empty()
+            || !push_diff.gone.is_empty()
+            || !push_diff.pending_urgent.is_empty();
+        if !has_allowed {
+            log("推送跳过：按已选品类偏好过滤后无匹配活动，不推送");
+            return EXIT_OK;
+        }
     }
     if dry_run {
         log(&format!("dry-run：本应推送（{reason}），已跳过"));
@@ -1004,6 +1037,10 @@ pub async fn do_weekend_digest_unlocked(
     let disabled = parse_disabled(cfg.get("push", "disabled_genres"));
     if !disabled.is_empty() {
         events.retain(|e| !disabled.contains(genre_of_rich(&e.name, &e.venue, &e.note, &e.category)));
+        if events.is_empty() {
+            log(&format!("[!] 按品类偏好过滤后「{city}」暂无可推送活动，跳过本周末精选推送"));
+            return EXIT_OK;
+        }
     }
 
     let groups = weekend_groups(today, days);

@@ -1156,6 +1156,54 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
             && genre_of_rich("当代新展", "上海当代美术馆", "", "A") == "museum",
         "",
     );
+    check(
+        "技术大会/峰会优先归为 tech，泛商业大会仍归 expo",
+        genre_of_rich("2026 非凡大赏 · AI 创造者大会", "", "", "B") == "tech"
+            && genre_of_rich("第十五届全球软件案例研究峰会", "", "", "B") == "tech"
+            && genre_of_rich("2026 YSS 国际青年创新大会", "", "", "B") == "expo",
+        "",
+    );
+    let mut tech_only_cfg = RadarConfig::default();
+    tech_only_cfg.set("push", "min_new_changes", "3");
+    tech_only_cfg.set("push", "notify_on_no_change", "false");
+    tech_only_cfg.set("push", "notify_on_source_failure", "true");
+    tech_only_cfg.set(
+        "push",
+        "disabled_genres",
+        "expo=off,anime=off,museum=off,concert=off,dance=off,theater=off,opera=off,comedy=off,market=off,family=off,festival=off,sports=off,other=off",
+    );
+    let anime_diff = DiffReport {
+        new: vec![
+            Event { name: "北京·蔚蓝档案only".into(), start_date: "2026-12-12".into(), category: "A".into(), source: "cpp".into(), ..Default::default() }.finalize(),
+            Event { name: "北京·型月Only".into(), start_date: "2026-12-12".into(), category: "A".into(), source: "cpp".into(), ..Default::default() }.finalize(),
+            Event { name: "北京·米家同人only".into(), start_date: "2026-12-12".into(), category: "A".into(), source: "cpp".into(), ..Default::default() }.finalize(),
+        ],
+        ..Default::default()
+    };
+    let artron_fail_stats = vec![
+        SourceStat { name: "oschina".into(), ok: true, count: 1, err: String::new(), note: String::new(), used_llm: false },
+        SourceStat { name: "artron".into(), ok: false, count: 0, err: "timeout".into(), note: String::new(), used_llm: false },
+    ];
+    let oschina_fail_stats = vec![
+        SourceStat { name: "oschina".into(), ok: false, count: 0, err: "timeout".into(), note: String::new(), used_llm: false },
+        SourceStat { name: "artron".into(), ok: true, count: 5, err: String::new(), note: String::new(), used_llm: false },
+    ];
+    let tech_diff = DiffReport {
+        new: vec![
+            Event { name: "北京 DevFest".into(), start_date: "2026-12-12".into(), category: "B".into(), source: "lianpu".into(), ..Default::default() }.finalize(),
+            Event { name: "开源黑客松".into(), start_date: "2026-12-12".into(), category: "B".into(), source: "oschina".into(), ..Default::default() }.finalize(),
+            Event { name: "AI 开发者沙龙".into(), start_date: "2026-12-12".into(), category: "B".into(), source: "csdn".into(), ..Default::default() }.finalize(),
+        ],
+        ..Default::default()
+    };
+    check(
+        "仅启用 tech 时：非技术新增与非技术源失败均不触发推送，仅 tech 源/活动触发",
+        !decide_push(&tech_only_cfg, &ok_stats, &anime_diff, &[], today, false).0
+            && !decide_push(&tech_only_cfg, &artron_fail_stats, &empty_diff, &[], today, false).0
+            && decide_push(&tech_only_cfg, &oschina_fail_stats, &empty_diff, &[], today, false).0
+            && decide_push(&tech_only_cfg, &ok_stats, &tech_diff, &[], today, false).0,
+        "",
+    );
     check("品类目录包含 family", GENRES.iter().any(|(k, _)| *k == "family"), "");
     check(
         "票价锚点排除天数与满减数字",
