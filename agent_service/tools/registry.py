@@ -214,6 +214,7 @@ def build_radar_tools(
     write_token: str | None = None,
     rag_pipeline: Optional[Any] = None,
     user_id: str = "default",
+    circuit_breaker: Optional[Any] = None,
 ) -> list[BaseTool]:
     """Build LangChain @tool functions backed by the local Weekend Radar HTTP API."""
     base = radar_api_base.rstrip("/")
@@ -253,6 +254,7 @@ def build_radar_tools(
             base_delay=0.25,
             allow_retry=not is_write,
             tool_name=tool_name,
+            circuit_breaker=circuit_breaker,
         )
 
     @tool(args_schema=SearchEventsInput)

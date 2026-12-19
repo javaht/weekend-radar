@@ -66,6 +66,7 @@ class AgentChatContext(BaseModel):
     pageSummary: Optional[str] = None
     filters: Optional[dict[str, Any]] = None
     userId: Optional[str] = None
+    userRole: Optional[Literal["viewer", "operator", "admin"]] = None
     sessionId: Optional[str] = None
     userLocation: Optional[UserLocation] = None
 

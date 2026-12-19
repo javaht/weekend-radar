@@ -562,6 +562,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run retrieval quality ablation evaluation")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--output", type=str, default="")
+    parser.add_argument("--min-recall5", type=float, default=0.0)
+    parser.add_argument("--min-ndcg5", type=float, default=0.0)
     args = parser.parse_args(argv)
 
     report = evaluate_retrieval_pipelines()
@@ -573,6 +575,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.output:
         Path(args.output).write_text(text, encoding="utf-8")
     print(text)
+    target = (
+        report.get("pipelines", {}).get("hybrid_rerank + hyde + graph_rag")
+        or report.get("pipelines", {}).get("hybrid_rerank")
+        or {}
+    )
+    if args.min_recall5 > 0 and float(target.get("recall@5", 0.0)) < args.min_recall5:
+        return 1
+    if args.min_ndcg5 > 0 and float(target.get("ndcg@5", 0.0)) < args.min_ndcg5:
+        return 1
     return 0
 
 

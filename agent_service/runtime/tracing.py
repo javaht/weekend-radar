@@ -53,6 +53,8 @@ class TraceRecord:
     token_usage: dict[str, int] = field(default_factory=dict)
     cache_hits: int = 0
     spans: list[TraceSpan] = field(default_factory=list)
+    tool_trace: list[dict[str, Any]] = field(default_factory=list)
+    final_answer: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +70,8 @@ class TraceRecord:
             "token_usage": self.token_usage,
             "cache_hits": self.cache_hits,
             "spans": [s.to_dict() for s in self.spans],
+            "tool_trace": list(self.tool_trace),
+            "final_answer": self.final_answer,
         }
 
 
@@ -159,6 +163,9 @@ class TraceStore:
         sanitized["user_input"] = _sanitize_value(record.user_input)
         for sp in sanitized.get("spans", []):
             sp["attributes"] = _sanitize_value(sp.get("attributes") or {})
+        sanitized["tool_trace"] = _sanitize_value(record.tool_trace or [])
+        if record.final_answer is not None:
+            sanitized["final_answer"] = _sanitize_value(record.final_answer)
         payload_json = json.dumps(sanitized, ensure_ascii=False)
         total_tokens = int(record.token_usage.get("total_tokens") or 0)
 
@@ -382,6 +389,8 @@ class RunTracer:
         stop_reason: str,
         token_usage: dict[str, int] | None = None,
         cache_hits: int = 0,
+        tool_trace: list[dict[str, Any]] | None = None,
+        final_answer: Optional[dict[str, Any]] = None,
     ) -> TraceRecord:
         return TraceRecord(
             trace_id=self.trace_id,
@@ -396,4 +405,6 @@ class RunTracer:
             token_usage=dict(token_usage or {}),
             cache_hits=cache_hits,
             spans=list(self.spans),
+            tool_trace=list(tool_trace or []),
+            final_answer=dict(final_answer) if isinstance(final_answer, dict) else None,
         )

@@ -28,6 +28,14 @@ from .graph import (
     run_graph_sync,
 )
 from .runtime.idempotency import IdempotencyStore
+from .runtime.rbac import (
+    AgentRole,
+    check_endpoint_permission,
+    check_user_scope,
+    parse_token_role_map,
+    resolve_request_role,
+)
+from .runtime.resilience import ResilienceRegistry
 from .location import get_suggested_districts, resolve_location, resolve_location_by_ip
 from .memory import create_memory_backend
 from .retrieval import (
@@ -81,13 +89,20 @@ async def lifespan(app: FastAPI):
     app.state.idempotency_store = IdempotencyStore()
     app.state.trace_store = TraceStore()
     app.state.profile_store = UserProfileStore()
+    app.state.resilience = ResilienceRegistry()
     app.state.project_root = root
-    app.state.embedding_provider = create_embedding_provider(project_root=root)
+    app.state.embedding_provider = create_embedding_provider(
+        project_root=root,
+        circuit_breaker=app.state.resilience.get_breaker("embedding_api"),
+    )
     app.state.event_index = EventIndexStore(embedding_provider=app.state.embedding_provider)
     app.state.graph_store = EventGraphStore(index_store=app.state.event_index)
     app.state.hyde_generator = HyDEGenerator(llm_factory=_build_hyde_llm_factory(root))
     app.state.hybrid_retriever = HybridRetriever(app.state.event_index)
-    app.state.reranker = create_reranker(project_root=root)
+    app.state.reranker = create_reranker(
+        project_root=root,
+        circuit_breaker=app.state.resilience.get_breaker("rerank_api"),
+    )
     app.state.rag_pipeline = AgenticRAGPipeline(
         app.state.hybrid_retriever,
         app.state.reranker,
@@ -165,6 +180,42 @@ def _extract_write_token(request: Request) -> str | None:
     return token or None
 
 
+def _get_role(request: Request, context_role: Optional[str] = None) -> AgentRole:
+    role = resolve_request_role(request.headers)
+    if (
+        context_role
+        and not parse_token_role_map()
+        and not (request.headers.get("x-agent-role") or "").strip()
+    ):
+        c_low = context_role.strip().lower()
+        if c_low in ("viewer", "operator", "admin"):
+            return c_low  # type: ignore[return-value]
+    return role
+
+
+def _require_permission(request: Request, permission: str) -> AgentRole:
+    role = resolve_request_role(request.headers)
+    dec = check_endpoint_permission(role, permission)
+    if not dec.allowed:
+        raise HTTPException(status_code=403, detail=dec.reason)
+    return role
+
+
+def _enforce_rate_limit(request: Request, user_id: str = "") -> None:
+    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
+    if resilience is None:
+        return
+    client_host = request.client.host if request.client else "unknown"
+    rate_key = (user_id or "").strip() or client_host
+    allowed, retry_after = resilience.check_chat_rate_limit(rate_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"请求过于频繁，已触发限流保护，请在 {retry_after:.1f} 秒后重试。",
+            headers={"Retry-After": str(max(1, int(retry_after + 0.99)))},
+        )
+
+
 @app.get("/api/agent/health")
 async def health(request: Request) -> dict:
     settings = load_agent_settings()
@@ -193,10 +244,19 @@ async def health(request: Request) -> dict:
             "hyde_retrieval",
             "lightweight_graph_rag",
             "user_profile_personalization",
+            "rbac_permissions",
+            "rate_limit_circuit_breaker",
+            "ragas_evaluation",
+            "trace_replay_harness",
         ],
         "memory_backend": mem_backend.backend_name() if mem_backend else "sqlite",
         "index_docs": event_index.count_docs() if event_index else 0,
         "graph_stats": graph_store.stats() if graph_store is not None else {"nodes": 0, "edges": 0},
+        "resilience": (
+            request.app.state.resilience.snapshot()
+            if getattr(request.app.state, "resilience", None) is not None
+            else {}
+        ),
         "llm": settings.safe_summary(),
         "tools": [t.name for t in tools],
     }
@@ -210,6 +270,11 @@ async def get_user_profile(request: Request, user_id: str = "default") -> dict:
 
 @app.delete("/api/agent/profile")
 async def delete_user_profile(request: Request, user_id: str = "default") -> dict:
+    role = resolve_request_role(request.headers)
+    actor_uid = (request.headers.get("x-agent-user") or "").strip()
+    scope_dec = check_user_scope(role, actor_uid, user_id)
+    if not scope_dec.allowed:
+        raise HTTPException(status_code=403, detail=scope_dec.reason)
     store: UserProfileStore = request.app.state.profile_store
     deleted = store.delete_profile(user_id)
     return {"ok": True, "user_id": user_id, "deleted": deleted}
@@ -217,6 +282,7 @@ async def delete_user_profile(request: Request, user_id: str = "default") -> dic
 
 @app.post("/api/agent/retrieval/sync")
 async def sync_retrieval_index(request: Request) -> dict:
+    _require_permission(request, "retrieval:sync")
     root = Path(__file__).resolve().parent.parent
     index: EventIndexStore = request.app.state.event_index
     graph_store: Optional[EventGraphStore] = getattr(request.app.state, "graph_store", None)
@@ -306,6 +372,7 @@ async def get_embedding_config(request: Request) -> dict:
 
 @app.get("/api/agent/embedding/secret")
 async def reveal_embedding_secret(request: Request) -> dict:
+    _require_permission(request, "embedding:secret")
     root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
     emb = load_embedding_settings(project_root=root)
     return {
@@ -320,6 +387,7 @@ async def update_embedding_config(
 ) -> dict:
     import asyncio
 
+    _require_permission(request, "embedding:write")
     root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
     prev_provider = getattr(request.app.state, "embedding_provider", None)
     prev_name = getattr(prev_provider, "provider_name", "")
@@ -332,9 +400,16 @@ async def update_embedding_config(
         clear_key=req.clear_key,
         project_root=root,
     )
-    new_provider = create_embedding_provider(project_root=root)
+    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
+    new_provider = create_embedding_provider(
+        project_root=root,
+        circuit_breaker=resilience.get_breaker("embedding_api") if resilience else None,
+    )
     new_name = getattr(new_provider, "provider_name", "local-hash")
-    new_reranker = create_reranker(project_root=root)
+    new_reranker = create_reranker(
+        project_root=root,
+        circuit_breaker=resilience.get_breaker("rerank_api") if resilience else None,
+    )
     request.app.state.reranker = new_reranker
     if getattr(request.app.state, "rag_pipeline", None) is not None:
         request.app.state.rag_pipeline.reranker = new_reranker
@@ -456,6 +531,11 @@ async def list_user_memories(
 async def delete_user_memory(
     memory_id: str, request: Request, user_id: str = "default"
 ) -> dict:
+    role = resolve_request_role(request.headers)
+    actor_uid = (request.headers.get("x-agent-user") or "").strip()
+    scope_dec = check_user_scope(role, actor_uid, user_id)
+    if not scope_dec.allowed:
+        raise HTTPException(status_code=403, detail=scope_dec.reason)
     backend = request.app.state.memory_backend
     deleted = await backend.delete_memory(user_id, memory_id)
     if not deleted:
@@ -467,6 +547,7 @@ async def delete_user_memory(
 async def list_agent_traces(
     request: Request, limit: int = 20, user_id: Optional[str] = None
 ) -> dict:
+    _require_permission(request, "traces:read")
     trace_store: TraceStore = request.app.state.trace_store
     items = trace_store.list_traces(limit=max(1, min(100, limit)), user_id=user_id)
     return {"items": items}
@@ -474,6 +555,7 @@ async def list_agent_traces(
 
 @app.get("/api/agent/traces/{trace_id}")
 async def get_agent_trace(trace_id: str, request: Request) -> dict:
+    _require_permission(request, "traces:read")
     trace_store: TraceStore = request.app.state.trace_store
     item = trace_store.get_trace(trace_id)
     if item is None:
@@ -483,6 +565,11 @@ async def get_agent_trace(trace_id: str, request: Request) -> dict:
 
 @app.post("/api/agent/chat")
 async def chat_stream(req: AgentChatRequest, request: Request) -> StreamingResponse:
+    _enforce_rate_limit(request, req.context.userId or "")
+    role = _get_role(request, req.context.userRole)
+    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
+    radar_breaker = resilience.get_breaker("radar_api") if resilience else None
+
     settings = load_agent_settings()
     write_token = _extract_write_token(request)
     checkpointer = request.app.state.checkpointer
@@ -505,6 +592,7 @@ async def chat_stream(req: AgentChatRequest, request: Request) -> StreamingRespo
             write_token=write_token,
             rag_pipeline=rag_pipeline,
             user_id=req.context.userId or "default",
+            circuit_breaker=radar_breaker,
         )
         try:
             async for ev in run_graph_stream(
@@ -521,6 +609,7 @@ async def chat_stream(req: AgentChatRequest, request: Request) -> StreamingRespo
                 idempotency_store=idempotency_store,
                 trace_store=trace_store,
                 profile_store=profile_store,
+                user_role=role,
             ):
                 ev_type = str(ev.get("type") or "message")
                 yield _format_sse(ev_type, ev)
@@ -541,6 +630,10 @@ async def chat_stream(req: AgentChatRequest, request: Request) -> StreamingRespo
 
 @app.post("/api/agent/chat/sync", response_model=AgentSyncResponse)
 async def chat_sync(req: AgentChatRequest, request: Request) -> AgentSyncResponse:
+    _enforce_rate_limit(request, req.context.userId or "")
+    role = _get_role(request, req.context.userRole)
+    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
+    radar_breaker = resilience.get_breaker("radar_api") if resilience else None
     settings = load_agent_settings()
     if settings.needs_api_key:
         raise HTTPException(status_code=400, detail=_missing_key_message(settings))
@@ -550,6 +643,7 @@ async def chat_sync(req: AgentChatRequest, request: Request) -> AgentSyncRespons
         write_token=_extract_write_token(request),
         rag_pipeline=request.app.state.rag_pipeline,
         user_id=req.context.userId or "default",
+        circuit_breaker=radar_breaker,
     )
     try:
         return await run_graph_sync(
@@ -566,6 +660,7 @@ async def chat_sync(req: AgentChatRequest, request: Request) -> AgentSyncRespons
             idempotency_store=request.app.state.idempotency_store,
             trace_store=request.app.state.trace_store,
             profile_store=request.app.state.profile_store,
+            user_role=role,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=_format_agent_error(exc))
@@ -573,6 +668,9 @@ async def chat_sync(req: AgentChatRequest, request: Request) -> AgentSyncRespons
 
 @app.post("/api/agent/resume")
 async def resume_stream(resume_req: AgentResumeRequest, request: Request) -> StreamingResponse:
+    _enforce_rate_limit(request, "")
+    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
+    radar_breaker = resilience.get_breaker("radar_api") if resilience else None
     settings = load_agent_settings()
     write_token = _extract_write_token(request)
     if not resume_req.idempotencyKey:
@@ -599,6 +697,7 @@ async def resume_stream(resume_req: AgentResumeRequest, request: Request) -> Str
             settings.radar_api_base,
             write_token=write_token,
             rag_pipeline=rag_pipeline,
+            circuit_breaker=radar_breaker,
         )
         try:
             async for ev in resume_graph_stream(
@@ -631,6 +730,9 @@ async def resume_stream(resume_req: AgentResumeRequest, request: Request) -> Str
 
 @app.post("/api/agent/resume/sync", response_model=AgentSyncResponse)
 async def resume_sync(resume_req: AgentResumeRequest, request: Request) -> AgentSyncResponse:
+    _enforce_rate_limit(request, "")
+    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
+    radar_breaker = resilience.get_breaker("radar_api") if resilience else None
     settings = load_agent_settings()
     if settings.needs_api_key:
         raise HTTPException(status_code=400, detail=_missing_key_message(settings))
@@ -643,6 +745,7 @@ async def resume_sync(resume_req: AgentResumeRequest, request: Request) -> Agent
         settings.radar_api_base,
         write_token=_extract_write_token(request),
         rag_pipeline=request.app.state.rag_pipeline,
+        circuit_breaker=radar_breaker,
     )
     try:
         return await resume_graph_sync(

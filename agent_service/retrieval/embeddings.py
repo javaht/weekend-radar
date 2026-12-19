@@ -225,6 +225,7 @@ class OpenAICompatibleEmbeddingProvider:
         batch_size: int = 32,
         client: Optional[httpx.AsyncClient] = None,
         fallback: Optional[LocalHashEmbeddingProvider] = None,
+        circuit_breaker: Optional[Any] = None,
     ) -> None:
         self._base_url = normalize_embedding_base_url(base_url)
         self._api_key = (api_key or "").strip()
@@ -235,6 +236,7 @@ class OpenAICompatibleEmbeddingProvider:
         self._explicit_dimension = dimension
         self.dimension = int(dimension or _infer_default_dim(self._model))
         self._fallback = fallback or LocalHashEmbeddingProvider(dimension=self.dimension)
+        self._circuit_breaker = circuit_breaker
         self.provider_name = f"openai-compatible:{self._model}"
 
     def _headers(self) -> dict[str, str]:
@@ -288,9 +290,17 @@ class OpenAICompatibleEmbeddingProvider:
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        if self._circuit_breaker is not None and not self._circuit_breaker.allow_request():
+            self._fallback = LocalHashEmbeddingProvider(dimension=self.dimension)
+            return await self._fallback.embed_texts(texts)
         try:
-            return await self._call_remote(texts)
+            vectors = await self._call_remote(texts)
+            if self._circuit_breaker is not None:
+                self._circuit_breaker.record_success()
+            return vectors
         except Exception:
+            if self._circuit_breaker is not None:
+                self._circuit_breaker.record_failure()
             self._fallback = LocalHashEmbeddingProvider(dimension=self.dimension)
             return await self._fallback.embed_texts(texts)
 
@@ -303,6 +313,7 @@ def create_embedding_provider(
     settings: Optional[AgentSettings] = None,
     *,
     project_root: Optional[Path] = None,
+    circuit_breaker: Optional[Any] = None,
 ) -> EmbeddingProvider:
     """Create remote OpenAI-compatible provider from [embedding] config/env, else LocalHashEmbeddingProvider."""
     emb = load_embedding_settings(project_root=project_root)
@@ -320,6 +331,7 @@ def create_embedding_provider(
                 model=emb.model,
                 dimension=emb.dimension,
                 timeout=emb.timeout,
+                circuit_breaker=circuit_breaker,
             )
 
     local_dim = int(emb.dimension) if emb.dimension else 256

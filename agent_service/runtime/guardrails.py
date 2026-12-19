@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .loop_controls import hash_tool_call
+from .rbac import check_tool_permission, normalize_role
 from ..schemas import AgentStructuredAnswer, PolicyAction, RiskLevel
 
 MAX_INPUT_CHARS = 2000
@@ -116,6 +117,7 @@ def evaluate_tool_policy(
     max_tool_calls: int = 6,
     tool_defaults: dict[str, dict[str, Any]] | None = None,
     seen_interactive_tools: set[str] | list[str] | None = None,
+    user_role: str = "admin",
 ) -> PolicyDecision:
     """Pre-tool policy guardrail returning allow / deny / require_approval."""
     if (
@@ -127,6 +129,14 @@ def evaluate_tool_policy(
             action="deny",
             risk_level="high",
             reason=f"未知或未授权的工具 '{tool_name}'，已拦截执行。",
+        )
+
+    rbac_dec = check_tool_permission(normalize_role(user_role), tool_name)
+    if not rbac_dec.allowed:
+        return PolicyDecision(
+            action="deny",
+            risk_level="high",
+            reason=rbac_dec.reason,
         )
 
     if total_calls >= max_tool_calls:

@@ -16,6 +16,8 @@ ToolErrorCode = Literal[
     "AUTH_REQUIRED",
     "POLICY_DENIED",
     "USER_REJECTED",
+    "CIRCUIT_OPEN",
+    "RATE_LIMITED",
     "INTERNAL_ERROR",
 ]
 
@@ -158,18 +160,33 @@ async def request_with_retry(
     base_delay: float = 0.25,
     allow_retry: bool = True,
     tool_name: str = "",
+    circuit_breaker: Optional[Any] = None,
 ) -> T:
-    """Invoke an async request with classified retry (never retries when allow_retry=False)."""
+    """Invoke an async request with classified retry and optional circuit breaker protection."""
+    if circuit_breaker is not None and not circuit_breaker.allow_request():
+        prefix = f"{tool_name} " if tool_name else ""
+        raise ToolExecutionError(
+            "CIRCUIT_OPEN",
+            f"{prefix}依赖服务已触发熔断保护，请稍后再试。",
+            retryable=False,
+            hint_for_llm="上游服务暂时熔断，请勿继续重复调用，直接向用户说明情况。",
+        )
+
     attempts = 1 + (max(0, max_retries) if allow_retry else 0)
     last_err: Optional[ToolExecutionError] = None
 
     for idx in range(attempts):
         try:
-            return await fn()
+            result = await fn()
+            if circuit_breaker is not None:
+                circuit_breaker.record_success()
+            return result
         except Exception as exc:
             err = classify_exception(exc, tool_name=tool_name)
             last_err = err
             if not allow_retry or not err.retryable or idx >= attempts - 1:
+                if circuit_breaker is not None and err.code in ("UPSTREAM_TIMEOUT", "UPSTREAM_5XX"):
+                    circuit_breaker.record_failure()
                 raise err from exc
             await asyncio.sleep(base_delay * (2**idx))
 

@@ -142,6 +142,7 @@ class CrossEncoderAPIReranker:
         timeout: float = 10.0,
         client: Optional[httpx.AsyncClient] = None,
         fallback: Optional[HeuristicMultiFactorReranker] = None,
+        circuit_breaker: Optional[Any] = None,
     ) -> None:
         self._base_url = normalize_embedding_base_url(base_url)
         self._api_key = (api_key or "").strip()
@@ -149,6 +150,7 @@ class CrossEncoderAPIReranker:
         self._timeout = max(2.0, float(timeout))
         self._client = client
         self._fallback = fallback or HeuristicMultiFactorReranker()
+        self._circuit_breaker = circuit_breaker
         self.reranker_name = f"cross-encoder:{self._model}"
 
     async def rerank(
@@ -173,6 +175,11 @@ class CrossEncoderAPIReranker:
             "documents": docs,
             "top_n": min(len(docs), max(1, int(top_k))),
         }
+
+        if self._circuit_breaker is not None and not self._circuit_breaker.allow_request():
+            return await self._fallback.rerank(
+                query, candidates, top_k=top_k, hints=hints
+            )
 
         try:
             if self._client is not None:
@@ -207,20 +214,33 @@ class CrossEncoderAPIReranker:
                 reranked.append(item)
 
             reranked.sort(key=lambda c: c.rerank_score, reverse=True)
+            if self._circuit_breaker is not None:
+                self._circuit_breaker.record_success()
             return reranked[: max(1, int(top_k))]
         except Exception:
+            if self._circuit_breaker is not None:
+                self._circuit_breaker.record_failure()
             return await self._fallback.rerank(
                 query, candidates, top_k=top_k, hints=hints
             )
 
 
-def create_reranker(*, project_root: Optional[Path] = None) -> Reranker:
+def create_reranker(
+    *,
+    project_root: Optional[Path] = None,
+    circuit_breaker: Optional[Any] = None,
+) -> Reranker:
     """Create CrossEncoderAPIReranker from env or [embedding].rerank_model, else heuristic."""
     model = os.environ.get("AGENT_RERANK_MODEL", "").strip()
     base_url = os.environ.get("AGENT_RERANK_BASE_URL", "").strip()
     api_key = os.environ.get("AGENT_RERANK_API_KEY", "").strip()
     if model and base_url:
-        return CrossEncoderAPIReranker(base_url=base_url, api_key=api_key, model=model)
+        return CrossEncoderAPIReranker(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            circuit_breaker=circuit_breaker,
+        )
 
     emb = load_embedding_settings(project_root=project_root)
     if emb.rerank_model and emb.base_url:
@@ -228,5 +248,6 @@ def create_reranker(*, project_root: Optional[Path] = None) -> Reranker:
             base_url=emb.base_url,
             api_key=emb.api_key,
             model=emb.rerank_model,
+            circuit_breaker=circuit_breaker,
         )
     return HeuristicMultiFactorReranker()

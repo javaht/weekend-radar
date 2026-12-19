@@ -458,6 +458,7 @@ def make_policy_gate_node(*, tool_defaults: dict[str, dict[str, Any]]):
                 max_tool_calls=max_tool_calls,
                 tool_defaults=tool_defaults,
                 seen_interactive_tools=seen_interactive,
+                user_role=str(state.get("user_role") or "admin"),
             )
 
             if decision.action == "deny":

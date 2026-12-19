@@ -810,6 +810,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-judge", action="store_true")
     parser.add_argument("--markdown", action="store_true")
     parser.add_argument("--output", type=str, default="")
+    parser.add_argument("--min-pass-rate", type=float, default=None)
     args = parser.parse_args(argv)
 
     report = evaluate_suite(
@@ -822,6 +823,8 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.output).write_text(rendered, encoding="utf-8")
     else:
         print(rendered if args.markdown else render_eval_markdown(report))
+    if args.min_pass_rate is not None:
+        return 0 if report["pass_rate"] >= args.min_pass_rate else 1
     return 0 if report["failed"] == 0 else 1
 
 

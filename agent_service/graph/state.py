@@ -12,6 +12,7 @@ class AgentGraphState(TypedDict, total=False):
     run_id: str
     trace_id: str
     user_id: str
+    user_role: str
     city: str
     active_tab: str
     page_summary: Optional[str]

@@ -1,0 +1,42 @@
+name: Agent CI Regression Gate
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "agent_service/**"
+      - ".github/workflows/agent-ci.yml"
+  pull_request:
+    paths:
+      - "agent_service/**"
+      - ".github/workflows/agent-ci.yml"
+  workflow_dispatch:
+
+jobs:
+  agent-quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "agent_service/requirements.txt"
+
+      - name: Install Agent dependencies
+        run: pip install -r agent_service/requirements.txt
+
+      - name: Run unit tests
+        run: python -m unittest discover -s agent_service/tests -v
+
+      - name: Run Agent offline eval & bad case regression gate
+        run: python -m agent_service.eval.run_eval --suite all --mode offline --markdown --min-pass-rate 0.95
+
+      - name: Run retrieval ablation quality gate
+        run: python -m agent_service.eval.retrieval_eval --min-recall5 0.90 --min-ndcg5 0.93
+
+      - name: Run RAGAS 4-metric offline gate
+        run: python -m agent_service.eval.ragas_eval --mode offline --min-faithfulness 0.85 --min-context-precision 0.85

@@ -50,6 +50,8 @@ async def _stream_graph_execution(
     final_stop_reason = "completed"
     final_usage: dict[str, int] = {}
     final_cache_hits = 0
+    final_tool_trace: list[dict[str, Any]] = []
+    final_answer: Optional[dict[str, Any]] = None
 
     try:
         async for mode, chunk in graph.astream(
@@ -61,6 +63,9 @@ async def _stream_graph_execution(
                     final_stop_reason = str(chunk.get("stop_reason") or "completed")
                     final_usage = dict(chunk.get("token_usage") or {})
                     final_cache_hits = int(chunk.get("cache_hits") or 0)
+                    final_tool_trace = list(chunk.get("trace") or [])
+                    if isinstance(chunk.get("data"), dict):
+                        final_answer = dict(chunk["data"])
                 yield chunk
             elif mode == "updates":
                 intr_val = _extract_interrupt_value(chunk)
@@ -72,6 +77,7 @@ async def _stream_graph_execution(
             final_stop_reason = "interrupted"
             snapshot = await graph.aget_state(config)
             trace = list((snapshot.values or {}).get("trace") or [])
+            final_tool_trace = trace
             yield {"type": "interrupt", "data": pending_interrupt, "trace": trace}
 
         yield {"type": "done"}
@@ -87,6 +93,8 @@ async def _stream_graph_execution(
                     stop_reason=final_stop_reason,
                     token_usage=final_usage,
                     cache_hits=final_cache_hits,
+                    tool_trace=final_tool_trace,
+                    final_answer=final_answer,
                 )
                 trace_store.save_trace(rec)
             except Exception:
@@ -109,11 +117,13 @@ async def run_graph_stream(
     idempotency_store: Optional[IdempotencyStore] = None,
     trace_store: Optional[TraceStore] = None,
     profile_store: Optional[UserProfileStore] = None,
+    user_role: Optional[str] = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Run the compiled LangGraph ReAct workflow and yield SSE-compatible events."""
     run_id = uuid.uuid4().hex[:16]
     city = (req.context.city or "北京").strip() or "北京"
     user_id = (req.context.userId or "default").strip() or "default"
+    eff_role = str(user_role or req.context.userRole or "admin").strip().lower() or "admin"
     tracer = RunTracer(
         run_id=run_id,
         user_id=user_id,
@@ -155,6 +165,7 @@ async def run_graph_stream(
         "run_id": run_id,
         "trace_id": tracer.trace_id,
         "user_id": user_id,
+        "user_role": eff_role,
         "city": city,
         "active_tab": (req.context.activeTab or "intel").strip() or "intel",
         "page_summary": req.context.pageSummary,
@@ -399,6 +410,7 @@ async def run_graph_sync(
     idempotency_store: Optional[IdempotencyStore] = None,
     trace_store: Optional[TraceStore] = None,
     profile_store: Optional[UserProfileStore] = None,
+    user_role: Optional[str] = None,
 ) -> AgentSyncResponse:
     return await _collect_sync_response(
         run_graph_stream(
@@ -416,6 +428,7 @@ async def run_graph_sync(
             idempotency_store=idempotency_store,
             trace_store=trace_store,
             profile_store=profile_store,
+            user_role=user_role,
         )
     )
 
