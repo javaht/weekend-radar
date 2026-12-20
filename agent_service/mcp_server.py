@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -20,6 +21,8 @@ from .retrieval import (
     create_reranker,
 )
 from .runtime.tot_planner import plan_tot_itinerary_from_events
+
+logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2025-03-26"
 SERVER_INFO = {"name": "weekend-radar-mcp", "version": "1.0.0"}
@@ -181,18 +184,20 @@ class WeekendRadarMCPServer:
         radar_db = self.project_root / "data" / "radar.sqlite"
         if radar_db.is_file():
             try:
-                await self.event_index.sync_from_radar_db(radar_db)
+                await self.event_index.sync_from_radar_db(
+                    radar_db, radar_api_base=self.radar_api_base
+                )
                 if self.event_index.count_docs() > 0 and self.graph_store.stats().get("nodes", 0) == 0:
                     self.graph_store.rebuild_from_index()
             except Exception:
-                pass
+                logger.exception("MCP 独立进程同步检索索引失败")
 
     def close(self) -> None:
         if self._owns_index and self.event_index is not None:
             self.event_index.close()
             self._owns_index = False
 
-    def client_config_examples(self, http_url: str = "http://100.64.30.2:8001/mcp") -> dict[str, Any]:
+    def client_config_examples(self, http_url: str = "http://127.0.0.1:8001/mcp") -> dict[str, Any]:
         return {
             "stdio": {
                 "mcpServers": {

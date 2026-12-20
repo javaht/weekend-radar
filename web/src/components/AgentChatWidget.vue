@@ -164,6 +164,29 @@
                     </div>
 
                     <div
+                      v-if="msg.activeAgentLabel || (msg.matchedSkills && msg.matchedSkills.length > 0)"
+                      class="flex flex-wrap items-center gap-1 text-[10px]"
+                    >
+                      <span
+                        v-if="msg.activeAgentLabel"
+                        class="inline-flex items-center gap-1 rounded-full border border-hairline bg-white px-2 py-0.5 font-medium text-ink-soft"
+                      >
+                        <Bot :size="10" class="text-accent-blue" />
+                        <span>{{ msg.activeAgentLabel }}</span>
+                        <span v-if="msg.handoffHistory && msg.handoffHistory.length > 0" class="text-muted-soft">
+                          · 交接 {{ msg.handoffHistory.length }} 次
+                        </span>
+                      </span>
+                      <span
+                        v-for="sk in (msg.matchedSkills || [])"
+                        :key="`${msg.id}-live-sk-${sk.name}`"
+                        class="rounded-full border border-accent-blue/25 bg-accent-blue/5 px-2 py-0.5 font-mono text-accent-blue"
+                      >
+                        #{{ sk.name }}
+                      </span>
+                    </div>
+
+                    <div
                       v-if="msg.executionPlan && msg.executionPlan.length > 0"
                       class="rounded-xl border border-hairline bg-white px-2.5 py-2 text-[11px]"
                     >
@@ -287,6 +310,89 @@
                         >
                           打开定位弹窗
                         </button>
+                      </div>
+                    </template>
+
+                    <!-- 分支 2.5：交互式 Plan 模式执行计划确认卡 -->
+                    <template v-else-if="msg.interrupt.kind === 'plan_approval' && msg.interrupt.plan_approval">
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-1.5 text-[12px] font-semibold text-ink">
+                          <Sparkles :size="14" class="text-accent-blue" />
+                          <span>{{ msg.interrupt.plan_approval.title || '执行计划确认' }}</span>
+                        </div>
+                        <span
+                          class="rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                          :class="msg.interrupt.plan_approval.has_side_effects
+                            ? 'border-accent-amber/30 bg-accent-amber/10 text-accent-amber'
+                            : 'border-accent-blue/30 bg-accent-blue/10 text-accent-blue'"
+                        >
+                          {{ msg.interrupt.plan_approval.assigned_agent_label }}
+                        </span>
+                      </div>
+                      <p class="text-[11px] leading-snug text-ink-soft">
+                        {{ msg.interrupt.plan_approval.summary }}
+                      </p>
+                      <div
+                        v-if="msg.interrupt.plan_approval.matched_skills?.length"
+                        class="flex flex-wrap gap-1"
+                      >
+                        <span
+                          v-for="sname in msg.interrupt.plan_approval.matched_skills"
+                          :key="`${msg.id}-plan-sk-${sname}`"
+                          class="rounded-full border border-accent-blue/25 bg-accent-blue/5 px-2 py-0.5 font-mono text-[10px] text-accent-blue"
+                        >
+                          #{{ sname }}
+                        </span>
+                      </div>
+                      <ol class="space-y-1 rounded-xl border border-hairline bg-white p-2.5 text-[11px] text-ink-soft">
+                        <li
+                          v-for="st in msg.interrupt.plan_approval.steps"
+                          :key="`${msg.id}-plan-st-${st.id}`"
+                          class="flex items-start justify-between gap-2"
+                        >
+                          <div class="flex items-start gap-1.5">
+                            <span class="mt-0.5 font-mono text-[10px] text-muted">{{ st.id }}.</span>
+                            <span>{{ st.title }}</span>
+                          </div>
+                          <span
+                            v-if="st.tool"
+                            class="flex-shrink-0 rounded bg-surface-soft px-1.5 py-0.5 font-mono text-[9px] text-muted"
+                          >
+                            {{ st.tool }}
+                          </span>
+                        </li>
+                      </ol>
+                      <div class="space-y-1.5">
+                        <input
+                          v-model="planRevisionDraft"
+                          type="text"
+                          placeholder="如需调整计划，请输入修改意见（例：只要免费室内展）"
+                          class="w-full rounded-xl border border-hairline bg-white px-2.5 py-1.5 text-[11px] text-ink outline-none focus:border-ink/30"
+                        />
+                        <div class="flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            @click="submitPlanDecision(msg, 'cancel_plan')"
+                            class="tactile-button rounded-full border border-hairline bg-white px-3 py-1 text-[11px] font-medium text-muted hover:border-ink/30 hover:text-ink"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            :disabled="!planRevisionDraft.trim()"
+                            @click="submitPlanDecision(msg, 'revise_plan')"
+                            class="tactile-button rounded-full border border-ink/20 bg-white px-3 py-1 text-[11px] font-medium text-ink hover:bg-surface-soft disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            修改计划
+                          </button>
+                          <button
+                            type="button"
+                            @click="submitPlanDecision(msg, 'approve_plan')"
+                            class="tactile-button rounded-full bg-ink px-3.5 py-1 text-[11px] font-semibold text-white hover:bg-ink-soft"
+                          >
+                            批准并执行
+                          </button>
+                        </div>
                       </div>
                     </template>
 
@@ -515,6 +621,29 @@
 
                   <!-- 策略护栏提示标签 -->
                   <div
+                    v-if="msg.status !== 'streaming' && (msg.activeAgentLabel || (msg.matchedSkills && msg.matchedSkills.length > 0))"
+                    class="flex flex-wrap items-center gap-1 text-[10px]"
+                  >
+                    <span
+                      v-if="msg.activeAgentLabel"
+                      class="inline-flex items-center gap-1 rounded-full border border-hairline bg-white px-2 py-0.5 font-medium text-ink-soft"
+                    >
+                      <Bot :size="10" class="text-accent-blue" />
+                      <span>{{ msg.activeAgentLabel }}</span>
+                      <span v-if="msg.handoffHistory && msg.handoffHistory.length > 0" class="text-muted-soft">
+                        · 交接 {{ msg.handoffHistory.length }} 次
+                      </span>
+                    </span>
+                    <span
+                      v-for="sk in (msg.matchedSkills || [])"
+                      :key="`${msg.id}-done-sk-${sk.name}`"
+                      class="rounded-full border border-accent-blue/25 bg-accent-blue/5 px-2 py-0.5 font-mono text-accent-blue"
+                    >
+                      #{{ sk.name }}
+                    </span>
+                  </div>
+
+                  <div
                     v-if="msg.status !== 'streaming' && msg.guardrails && msg.guardrails.length > 0"
                     class="flex flex-wrap gap-1"
                   >
@@ -693,14 +822,76 @@
         </div>
 
         <!-- 底部输入区 -->
-        <footer class="flex-shrink-0 border-t border-hairline bg-white p-3">
+        <footer class="relative flex-shrink-0 border-t border-hairline bg-white p-3">
+          <!-- Slash 指令自动补全浮层 -->
+          <div
+            v-if="slashMenuOpen"
+            role="listbox"
+            aria-label="快捷指令"
+            class="absolute bottom-full left-3 right-3 z-20 mb-1.5 overflow-hidden rounded-xl border border-hairline bg-white shadow-xl"
+          >
+            <div class="border-b border-hairline/70 bg-surface-soft px-3 py-1.5 text-[10px] font-medium text-muted">
+              快捷指令 · ↑↓ 选择 · Enter/Tab 确认 · Esc 收起
+            </div>
+            <div class="max-h-52 overflow-y-auto py-1">
+              <button
+                v-for="(item, sIdx) in filteredSlashCommands"
+                :key="item.cmd"
+                type="button"
+                role="option"
+                :aria-selected="sIdx === slashActiveIdx"
+                @mouseenter="slashActiveIdx = sIdx"
+                @mousedown.prevent="applySlashCommand(item.cmd)"
+                class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors"
+                :class="sIdx === slashActiveIdx ? 'bg-surface-soft text-ink' : 'text-ink-soft hover:bg-surface-soft/60'"
+              >
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-1.5">
+                    <span class="rounded bg-ink/5 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-ink">
+                      {{ item.cmd }}
+                    </span>
+                    <span class="text-[11px] font-medium text-ink-soft">{{ item.title }}</span>
+                  </div>
+                  <p class="mt-0.5 truncate text-[10px] text-muted">{{ item.description }}</p>
+                </div>
+                <span
+                  v-if="item.kind === 'skill'"
+                  class="flex-shrink-0 rounded-full border border-accent-blue/25 bg-accent-blue/5 px-1.5 py-0.5 text-[9px] text-accent-blue"
+                >
+                  Skill
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 状态条（仅开启常驻 Plan 模式或有操作提示时显示） -->
+          <div v-if="planMode || slashToast" class="mb-1.5 flex items-center justify-between gap-2 px-0.5">
+            <div v-if="planMode" class="inline-flex items-center gap-1.5 rounded-full border border-accent-blue/35 bg-accent-blue/10 px-2 py-0.5 text-[10px] font-medium text-accent-blue">
+              <span class="h-1.5 w-1.5 rounded-full bg-accent-blue"></span>
+              <span>Plan 模式已开启（先确认计划再执行）</span>
+              <button
+                type="button"
+                @click="planMode = false"
+                title="关闭 Plan 模式"
+                aria-label="关闭 Plan 模式"
+                class="ml-0.5 rounded-full hover:text-ink"
+              >
+                <X :size="10" />
+              </button>
+            </div>
+            <span v-else></span>
+            <span v-if="slashToast" class="text-[10px] font-medium text-accent-green">
+              {{ slashToast }}
+            </span>
+          </div>
+
           <div class="flex items-end gap-2 rounded-xl border border-hairline bg-surface-soft px-3 py-2 transition-colors focus-within:border-ink/30 focus-within:bg-white">
             <textarea
               ref="inputRef"
               v-model="draft"
               rows="1"
               :disabled="hasPausedInterrupt"
-              :placeholder="hasPausedInterrupt ? '请先完成上方的人工确认操作...' : '输入你想了解的周末活动问题...'"
+              :placeholder="hasPausedInterrupt ? '请先完成上方的人工确认操作...' : '输入问题，或输入 / 呼出 /plan、/clear 等指令...'"
               aria-label="输入 Agent 问题"
               @input="autoResizeInput"
               @compositionstart="isComposing = true"
@@ -732,9 +923,9 @@
             </button>
           </div>
 
-          <div class="mt-1.5 flex items-center justify-between px-0.5 text-[10px] text-muted-soft">
-            <span>Enter 发送 · Shift+Enter 换行</span>
-            <span>{{ agentOnline ? `${engineLabel} · 护栏与断点恢复` : 'Python 服务未连接' }}</span>
+          <div class="mt-1.5 flex items-center justify-between gap-2 whitespace-nowrap px-0.5 text-[10px] text-muted-soft">
+            <span class="flex-shrink-0">输入 / 呼出指令 · Enter 发送</span>
+            <span class="truncate">{{ agentOnline ? `${engineLabel} · 护栏与断点恢复` : 'Python 服务未连接' }}</span>
           </div>
         </footer>
 
@@ -1008,6 +1199,7 @@ import { copyTextSafe } from '../api/client'
 import {
   AGENT_LOCATION_EVENT,
   clearSavedAgentLocation,
+  fetchAgentSkills,
   formatStructuredAnswerForCopy,
   getAgentHealth,
   getAgentRunState,
@@ -1020,6 +1212,7 @@ import {
   streamAgentReply,
   type AgentHealthResponse,
   type AgentMessage,
+  type AgentSkillSummary,
   type AgentStreamCallbacks,
   type AgentUserLocation,
 } from '../api/agent'
@@ -1040,6 +1233,106 @@ const expandedTraceIds = ref<Record<string, boolean>>({})
 const expandedReasoningIds = ref<Record<string, boolean>>({})
 const pendingEditArgs = ref<Record<string, Record<string, any>>>({})
 const agentHealth = ref<AgentHealthResponse | null>(null)
+const planMode = ref(false)
+const planRevisionDraft = ref('')
+const availableSkills = ref<AgentSkillSummary[]>([])
+const slashActiveIdx = ref(0)
+const slashDismissed = ref(false)
+const slashToast = ref('')
+let slashToastTimer: number | null = null
+
+interface SlashCommandItem {
+  cmd: string
+  title: string
+  description: string
+  kind: 'builtin' | 'skill'
+}
+
+const slashCommands = computed<SlashCommandItem[]>(() => {
+  const builtins: SlashCommandItem[] = [
+    {
+      cmd: '/plan',
+      title: '计划模式',
+      description: '输入 /plan 你的需求（单次）或单独 /plan 回车切换常驻模式',
+      kind: 'builtin',
+    },
+    {
+      cmd: '/clear',
+      title: '清空上下文',
+      description: '清空当前对话历史与本地会话上下文，开启全新话题',
+      kind: 'builtin',
+    },
+  ]
+  const skillItems: SlashCommandItem[] = availableSkills.value
+    .filter((s) => s.enabled !== false && s.name)
+    .map((s) => ({
+      cmd: `/${s.name}`,
+      title: s.title || s.name,
+      description: s.description || '动态加载技能 SOP',
+      kind: 'skill',
+    }))
+  return [...builtins, ...skillItems]
+})
+
+const slashQuery = computed<string | null>(() => {
+  if (hasPausedInterrupt.value || generating.value || slashDismissed.value) return null
+  const m = draft.value.match(/^\/([a-zA-Z0-9_-]*)$/)
+  return m ? m[1].toLowerCase() : null
+})
+
+const filteredSlashCommands = computed<SlashCommandItem[]>(() => {
+  const q = slashQuery.value
+  if (q === null) return []
+  if (!q) return slashCommands.value
+  return slashCommands.value.filter(
+    (item) =>
+      item.cmd.toLowerCase().includes(`/${q}`) ||
+      item.title.toLowerCase().includes(q)
+  )
+})
+
+const slashMenuOpen = computed(
+  () => slashQuery.value !== null && filteredSlashCommands.value.length > 0
+)
+
+watch(draft, () => {
+  slashDismissed.value = false
+  slashActiveIdx.value = 0
+})
+
+function showSlashToast(msg: string) {
+  slashToast.value = msg
+  if (slashToastTimer !== null) window.clearTimeout(slashToastTimer)
+  slashToastTimer = window.setTimeout(() => {
+    slashToast.value = ''
+  }, 2400)
+}
+
+async function loadAvailableSkills() {
+  try {
+    availableSkills.value = await fetchAgentSkills()
+  } catch {
+    availableSkills.value = []
+  }
+}
+
+async function applySlashCommand(cmd: string) {
+  const low = cmd.toLowerCase()
+  if (low === '/clear') {
+    draft.value = ''
+    resetConversation()
+    showSlashToast('已清空当前上下文')
+    await nextTick()
+    autoResizeInput()
+    inputRef.value?.focus()
+    return
+  }
+  draft.value = `${cmd} `
+  slashDismissed.value = true
+  await nextTick()
+  autoResizeInput()
+  inputRef.value?.focus()
+}
 
 // 用户位置授权与保存状态
 const savedLocation = ref<AgentUserLocation | null>(loadSavedAgentLocation())
@@ -1398,6 +1691,9 @@ function resetConversation() {
   activeClarificationMsgId.value = ''
   activeLocationMsgId.value = ''
   locError.value = ''
+  planMode.value = false
+  planRevisionDraft.value = ''
+  slashDismissed.value = false
 }
 
 async function copyMessage(msg: AgentMessage) {
@@ -1413,6 +1709,41 @@ async function copyMessage(msg: AgentMessage) {
 }
 
 function onInputKeydown(e: KeyboardEvent) {
+  if (slashMenuOpen.value) {
+    const items = filteredSlashCommands.value
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      slashActiveIdx.value = (slashActiveIdx.value + 1) % items.length
+      return
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      slashActiveIdx.value = (slashActiveIdx.value - 1 + items.length) % items.length
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      slashDismissed.value = true
+      return
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      applySlashCommand(items[slashActiveIdx.value]?.cmd || items[0].cmd)
+      return
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      if (isComposing.value || e.isComposing) return
+      e.preventDefault()
+      const exactLow = draft.value.trim().toLowerCase()
+      if (exactLow === '/clear' || exactLow === '/plan') {
+        submitQuestion()
+        return
+      }
+      applySlashCommand(items[slashActiveIdx.value]?.cmd || items[0].cmd)
+      return
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey) {
     if (isComposing.value || e.isComposing) return
     e.preventDefault()
@@ -1448,6 +1779,26 @@ function buildStreamCallbacks(
     },
     onTotPlan: (plan) => {
       targetMsg.totPlan = plan
+      scrollToBottom(false)
+    },
+    onAgentRoute: ({ agent, label, from_agent, reason, is_handoff }) => {
+      if (agent) targetMsg.activeAgent = agent
+      if (label) targetMsg.activeAgentLabel = label
+      if (is_handoff && from_agent) {
+        targetMsg.handoffHistory = targetMsg.handoffHistory || []
+        targetMsg.handoffHistory.push({
+          step: (targetMsg.trace?.length || 0) + 1,
+          from_agent,
+          to_agent: agent,
+          to_label: label,
+          reason: reason || '',
+        })
+        targetMsg.stageLabel = `已交接至${label}...`
+      }
+      scrollToBottom(false)
+    },
+    onSkills: (items) => {
+      targetMsg.matchedSkills = items
       scrollToBottom(false)
     },
     onToolStart: ({ step, tool_name, tool_args, thought }) => {
@@ -1530,6 +1881,8 @@ function buildStreamCallbacks(
         reopenClarificationModal(targetMsg)
       } else if (payload.kind === 'location_request') {
         reopenLocationModal(targetMsg)
+      } else if (payload.kind === 'plan_approval') {
+        planRevisionDraft.value = ''
       } else {
         pendingEditArgs.value[payload.run_id] = { ...(payload.tool_args || {}) }
       }
@@ -1559,6 +1912,20 @@ function buildStreamCallbacks(
         }
         if (meta.reasoning_text) targetMsg.reasoningText = meta.reasoning_text
         if (meta.tot_plan) targetMsg.totPlan = meta.tot_plan
+        if (meta.active_agent) targetMsg.activeAgent = meta.active_agent
+        if (meta.active_agent_label) targetMsg.activeAgentLabel = meta.active_agent_label
+        if (Array.isArray(meta.matched_skills) && meta.matched_skills.length > 0) {
+          const existingNames = new Set((targetMsg.matchedSkills || []).map((s) => s.name))
+          const extras = meta.matched_skills
+            .filter((n) => !existingNames.has(n))
+            .map((name) => ({ name, title: name, description: '' }))
+          if (extras.length > 0) {
+            targetMsg.matchedSkills = [...(targetMsg.matchedSkills || []), ...extras]
+          }
+        }
+        if (Array.isArray(meta.handoff_history) && meta.handoff_history.length > 0) {
+          targetMsg.handoffHistory = meta.handoff_history
+        }
       }
       targetMsg.status = 'done'
       savePersistedMessages()
@@ -1595,8 +1962,38 @@ function buildStreamCallbacks(
 }
 
 async function submitQuestion(presetText?: string) {
-  const text = (presetText ?? draft.value).trim()
-  if (!text || generating.value || hasPausedInterrupt.value) return
+  const rawText = (presetText ?? draft.value).trim()
+  if (!rawText || generating.value || hasPausedInterrupt.value) return
+
+  const lowRaw = rawText.toLowerCase()
+  if (lowRaw === '/clear') {
+    draft.value = ''
+    resetConversation()
+    showSlashToast('已清空当前上下文')
+    await nextTick()
+    autoResizeInput()
+    return
+  }
+  if (lowRaw === '/plan') {
+    draft.value = ''
+    planMode.value = !planMode.value
+    showSlashToast(
+      planMode.value
+        ? '已开启 Plan 模式（输入需求后将先出计划确认）'
+        : '已关闭 Plan 模式'
+    )
+    await nextTick()
+    autoResizeInput()
+    return
+  }
+
+  let text = rawText
+  let turnPlanMode = planMode.value
+  const planMatch = rawText.match(/^\/plan\s+([\s\S]+)$/i)
+  if (planMatch) {
+    text = planMatch[1].trim()
+    turnPlanMode = true
+  }
 
   if (!presetText) {
     draft.value = ''
@@ -1615,7 +2012,7 @@ async function submitQuestion(presetText?: string) {
   const userMsg: AgentMessage = {
     id: nextId(),
     role: 'user',
-    content: text,
+    content: rawText,
     createdAt: Date.now(),
     status: 'done',
   }
@@ -1626,7 +2023,7 @@ async function submitQuestion(presetText?: string) {
     content: '',
     createdAt: Date.now(),
     status: 'streaming',
-    stageLabel: '正在思考...',
+    stageLabel: turnPlanMode ? '正在生成执行计划...' : '正在思考...',
     trace: [],
     guardrails: [],
   }
@@ -1649,7 +2046,9 @@ async function submitQuestion(presetText?: string) {
           activeTab: props.activeTab,
           userId: getOrCreateAgentUserId(),
           userLocation: activeCityLocation.value || undefined,
+          planMode: turnPlanMode,
         },
+        plan_mode: turnPlanMode,
       },
       buildStreamCallbacks(targetMsg, controller),
       controller.signal
@@ -1749,6 +2148,40 @@ async function _resumeWithStream(
     }
     generating.value = false
   }
+}
+
+async function submitPlanDecision(
+  msg: AgentMessage,
+  decision: 'approve_plan' | 'revise_plan' | 'cancel_plan'
+) {
+  if (!msg?.interrupt || generating.value) return
+  const feedback = planRevisionDraft.value.trim()
+  if (decision === 'revise_plan' && !feedback) return
+  const runId = msg.interrupt.run_id
+  planRevisionDraft.value = ''
+  const label =
+    decision === 'approve_plan'
+      ? '已批准计划，正在执行...'
+      : decision === 'revise_plan'
+      ? '正在按修改意见修订计划...'
+      : '正在取消执行计划...'
+  const res =
+    decision === 'approve_plan'
+      ? 'approved'
+      : decision === 'revise_plan'
+      ? 'edited'
+      : 'rejected'
+  await _resumeWithStream(
+    msg,
+    {
+      run_id: runId,
+      decision,
+      comment: decision === 'revise_plan' ? feedback : undefined,
+      idempotencyKey: `${runId}:${decision}:${Date.now()}`,
+    },
+    label,
+    res
+  )
 }
 
 async function submitClarification(confirmed: boolean, target?: AgentMessage) {
@@ -1948,6 +2381,7 @@ function onWindowKeydown(e: KeyboardEvent) {
 watch(open, async (isOpen) => {
   if (isOpen) {
     refreshHealth()
+    loadAvailableSkills()
     await restorePendingRunIfNeeded()
     window.addEventListener('keydown', onWindowKeydown)
     await nextTick()
@@ -1965,6 +2399,7 @@ function syncSavedLocationFromEvent() {
 
 onMounted(() => {
   refreshHealth()
+  loadAvailableSkills()
   restorePendingRunIfNeeded()
   window.addEventListener(AGENT_LOCATION_EVENT, syncSavedLocationFromEvent)
 })
@@ -1972,6 +2407,7 @@ onMounted(() => {
 onUnmounted(() => {
   stopGeneration()
   if (copyTimer !== null) window.clearTimeout(copyTimer)
+  if (slashToastTimer !== null) window.clearTimeout(slashToastTimer)
   window.removeEventListener('keydown', onWindowKeydown)
   window.removeEventListener(AGENT_LOCATION_EVENT, syncSavedLocationFromEvent)
 })

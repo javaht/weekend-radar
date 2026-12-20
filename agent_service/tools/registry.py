@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from typing import Any, Literal, Optional
 
 import httpx
@@ -8,7 +10,10 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 
 from .errors import ToolExecutionError, request_with_retry
+from ..runtime.sandbox import run_sandboxed_python
 from ..runtime.tot_planner import plan_tot_itinerary_from_events
+
+logger = logging.getLogger(__name__)
 
 
 class SearchEventsInput(BaseModel):
@@ -61,6 +66,29 @@ class PlanToTItineraryInput(BaseModel):
     is_free: Optional[bool] = Field(default=None, description="是否偏好免费活动")
     prefer_indoor: bool = Field(default=False, description="是否优先室内活动（如雨雪/寒冷天气）")
     theme: Optional[str] = Field(default=None, description="可选主题偏好，如：看展、市集、AI沙龙、亲子")
+
+
+class RunPythonAnalysisInput(BaseModel):
+    code: str = Field(
+        ...,
+        description=(
+            "在隔离沙箱中执行的纯计算 Python 代码。可读取预注入的只读列表变量 EVENTS（含 name/district/price/is_free/category/date/venue），"
+            "请将可 JSON 序列化的统计结果赋值给 RESULT 变量（支持 math/statistics/collections/re/itertools/datetime/json 等白名单库）。"
+        ),
+    )
+    city: str = Field(default="北京", description="要加载活动样本数据的城市名称")
+    keyword: Optional[str] = Field(default=None, description="可选关键词过滤，缩窄 EVENTS 范围")
+    is_free: Optional[bool] = Field(default=None, description="可选是否仅加载免费活动")
+    limit: int = Field(default=60, ge=1, le=200, description="加载到 EVENTS 的活动上限")
+
+
+class HandoffToAgentInput(BaseModel):
+    target_agent: Literal["discovery", "planner", "ops"] = Field(
+        ...,
+        description="目标专家智能体：discovery（活动发现/统计）、planner（行程规划/天气）、ops（采集与推送运维）",
+    )
+    reason: str = Field(..., description="转交原因，一句话说明需要目标专家处理的子任务")
+    context_note: str = Field(default="", description="传递给目标专家的简短上下文或关键发现")
 
 
 class TriggerCityCrawlInput(BaseModel):
@@ -143,6 +171,46 @@ def _compact_event(item: dict[str, Any]) -> dict[str, Any]:
 
 def _dump_json(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _events_query_params(
+    city: str,
+    *,
+    limit: int,
+    keyword: Optional[str] = None,
+    is_free: Optional[bool] = None,
+    district: Optional[str] = None,
+    category: Optional[str] = None,
+    price_tier: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build the GET /api/events query for Rust's EventsQuery.
+
+    Single place that knows the contract (keyword + true/false bools); every tool calling
+    /api/events must go through it so the two services cannot drift apart again.
+    """
+    params: dict[str, Any] = {"city": city, "status": "active", "limit": limit}
+    if keyword:
+        params["keyword"] = keyword
+    if is_free is not None:
+        params["is_free"] = "true" if is_free else "false"
+    if district:
+        params["district"] = district
+    if category:
+        params["category"] = category
+    if price_tier:
+        params["price_tier"] = price_tier
+    return params
+
+
+async def _ensure_index_fresh(index_store: Any) -> None:
+    """Incrementally refresh the retrieval index when its source DB changed; keep serving on failure."""
+    ensure = getattr(index_store, "ensure_fresh", None)
+    if ensure is None:
+        return
+    try:
+        await ensure()
+    except Exception:
+        logger.warning("检索索引增量刷新失败，沿用现有索引", exc_info=True)
 
 
 def summarize_tool_observation(tool_name: str, raw_output: str) -> str:
@@ -230,6 +298,16 @@ def summarize_tool_observation(tool_name: str, raw_output: str) -> str:
             return f"用户已补充：{summary}" if summary else "用户已补充需求"
         return "用户跳过补充，按综合推荐"
 
+    if tool_name == "run_python_analysis":
+        ev_cnt = data.get("event_count", 0)
+        ms = data.get("elapsed_ms", 0)
+        return f"沙箱计算完成（样本 {ev_cnt} 条，耗时 {ms}ms）"
+
+    if tool_name == "handoff_to_agent":
+        target = str(data.get("target_agent") or "")
+        reason = str(data.get("reason") or "")
+        return f"已交接至 {target} 专家：{reason}" if reason else f"已交接至 {target} 专家"
+
     return "工具执行完成"
 
 
@@ -293,21 +371,15 @@ def build_radar_tools(
         limit: int = 8,
     ) -> str:
         """按城市、关键词、免费标记、城区或品类检索活跃的周末活动列表。"""
-        params: dict[str, Any] = {
-            "city": city,
-            "status": "active",
-            "limit": max(1, min(int(limit), 15)),
-        }
-        if keyword:
-            params["keyword"] = keyword
-        if is_free is not None:
-            params["is_free"] = "true" if is_free else "false"
-        if district:
-            params["district"] = district
-        if category:
-            params["category"] = category
-        if price_tier:
-            params["price_tier"] = price_tier
+        params = _events_query_params(
+            city,
+            limit=max(1, min(int(limit), 15)),
+            keyword=keyword,
+            is_free=is_free,
+            district=district,
+            category=category,
+            price_tier=price_tier,
+        )
 
         try:
             data = await _request("GET", "/api/events", tool_name="search_events", params=params)
@@ -529,7 +601,14 @@ def build_radar_tools(
         limit: int = 6,
     ) -> str:
         """【Agentic RAG 语义混合检索】结合向量检索、BM25 混合召回、重排与用户画像个性化，理解口语化/模糊/氛围类活动诉求（如“雨天安静文艺去处”“适合拍照打卡”“符合我偏好的周末活动”）。"""
-        if rag_pipeline is not None and rag_pipeline.retriever.index_store.count_docs() > 0:
+        index_store = (
+            getattr(getattr(rag_pipeline, "retriever", None), "index_store", None)
+            if rag_pipeline is not None
+            else None
+        )
+        fallback_reason = "index_empty"
+        if index_store is not None and index_store.count_docs() > 0:
+            await _ensure_index_fresh(index_store)
             try:
                 res = await rag_pipeline.search(
                     query=query,
@@ -541,20 +620,18 @@ def build_radar_tools(
                     use_personalization=True,
                 )
                 return _dump_json(res)
-            except Exception:
-                pass
+            except Exception as exc:
+                fallback_reason = "rag_error"
+                logger.warning("语义检索失败，回退到关键词接口：%s", exc, exc_info=True)
 
-        # 索引未就绪时自动回退至结构化接口
-        params: dict[str, Any] = {
-            "city": city,
-            "status": "active",
-            "keyword": query,
-            "limit": max(1, min(int(limit), 12)),
-        }
-        if district:
-            params["district"] = district
-        if is_free is not None:
-            params["is_free"] = "true" if is_free else "false"
+        # 索引未就绪或检索异常时自动回退至结构化接口
+        params = _events_query_params(
+            city,
+            limit=max(1, min(int(limit), 12)),
+            keyword=query,
+            district=district,
+            is_free=is_free,
+        )
         try:
             data = await _request(
                 "GET", "/api/events", tool_name="semantic_search_events", params=params
@@ -571,7 +648,11 @@ def build_radar_tools(
                 "total": data.get("total", len(items)),
                 "returned": len(items),
                 "items": items,
-                "rag_trace": {"used_fallback": True, "personalized": False},
+                "rag_trace": {
+                    "used_fallback": True,
+                    "fallback_reason": fallback_reason,
+                    "personalized": False,
+                },
             }
         )
 
@@ -593,12 +674,18 @@ def build_radar_tools(
             tw = w_data.get("this_weekend") or {}
             if isinstance(tw, dict):
                 weather_summary = str(tw.get("summary") or "")
-        except ToolExecutionError:
-            pass
+        except ToolExecutionError as exc:
+            logger.warning("行程规划取天气失败，按无天气约束继续规划：%s", exc)
 
         events: list[dict[str, Any]] = []
         graph_store = getattr(rag_pipeline, "graph_store", None) if rag_pipeline is not None else None
-        if rag_pipeline is not None and rag_pipeline.retriever.index_store.count_docs() > 0:
+        index_store = (
+            getattr(getattr(rag_pipeline, "retriever", None), "index_store", None)
+            if rag_pipeline is not None
+            else None
+        )
+        if index_store is not None and index_store.count_docs() > 0:
+            await _ensure_index_fresh(index_store)
             try:
                 rag_res = await rag_pipeline.search(
                     query=theme or f"{city} 周末 展览 市集 演出 沙龙 活动",
@@ -610,17 +697,13 @@ def build_radar_tools(
                     use_personalization=True,
                 )
                 events = list(rag_res.get("items") or [])
-            except Exception:
-                events = []
+            except Exception as exc:
+                logger.warning("行程规划检索失败，回退到结构化接口：%s", exc, exc_info=True)
 
         if not events:
-            params: dict[str, Any] = {"city": city, "status": "active", "limit": 24}
-            if district:
-                params["district"] = district
-            if is_free is not None:
-                params["is_free"] = "true" if is_free else "false"
-            if theme:
-                params["keyword"] = theme
+            params = _events_query_params(
+                city, limit=24, keyword=theme, district=district, is_free=is_free
+            )
             try:
                 ev_data = await _request(
                     "GET", "/api/events", tool_name="plan_tot_itinerary", params=params
@@ -641,6 +724,63 @@ def build_radar_tools(
         )
         return _dump_json(plan)
 
+    @tool(args_schema=RunPythonAnalysisInput)
+    async def run_python_analysis(
+        code: str,
+        city: str = "北京",
+        keyword: Optional[str] = None,
+        is_free: Optional[bool] = None,
+        limit: int = 60,
+    ) -> str:
+        """在安全隔离的 Python 沙箱中对真实活动数据做统计、占比、均价与预算组合计算。"""
+        params = _events_query_params(
+            city, limit=min(max(limit, 1), 200), keyword=keyword, is_free=is_free
+        )
+
+        try:
+            data = await _request(
+                "GET", "/api/events", tool_name="run_python_analysis", params=params
+            )
+        except ToolExecutionError as err:
+            # 取数失败就如实返回错误；在空样本上算出的「统计结果」会被模型当成真实数据
+            return err.to_json()
+
+        raw_items = data.get("items") or data.get("events") or []
+        events_pool = (
+            [_compact_event(it) for it in raw_items if isinstance(it, dict)]
+            if isinstance(raw_items, list)
+            else []
+        )
+
+        # 沙箱是同步子进程调用，放到线程里跑，避免阻塞事件循环上的其它 SSE 流
+        res = await asyncio.to_thread(
+            run_sandboxed_python,
+            code,
+            events=events_pool,
+            context={"city": city, "event_count": len(events_pool)},
+        )
+        out = res.to_dict()
+        out["city"] = city
+        out["event_count"] = len(events_pool)
+        return _dump_json(out)
+
+    @tool(args_schema=HandoffToAgentInput)
+    async def handoff_to_agent(
+        target_agent: Literal["discovery", "planner", "ops"],
+        reason: str,
+        context_note: str = "",
+    ) -> str:
+        """将当前子任务交接给更合适的专家智能体（discovery / planner / ops）继续处理。"""
+        return _dump_json(
+            {
+                "ok": True,
+                "handoff": True,
+                "target_agent": target_agent,
+                "reason": reason,
+                "context_note": context_note,
+            }
+        )
+
     return [
         search_events,
         semantic_search_events,
@@ -648,6 +788,8 @@ def build_radar_tools(
         get_weekend_weather,
         plan_weekend_combo,
         plan_tot_itinerary,
+        run_python_analysis,
+        handoff_to_agent,
         trigger_city_crawl,
         send_weekend_digest,
         request_user_location,

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import Any, Optional
 
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.types import interrupt
 
@@ -48,12 +49,20 @@ from ..schemas import (
     AgentStructuredAnswer,
     ChatHistoryItem,
     InterruptPayload,
+    PlanApprovalPayload,
     ReActStep,
 )
+from ..skills import SkillRegistry
 from ..tools.cache import ReadOnlyToolCache
 from ..tools.errors import extract_tool_error
 from ..tools.registry import summarize_tool_observation
 from .interrupts import build_interactive_interrupt_payload, handle_human_approval_resume
+from .multi_agent import (
+    build_plan_approval_payload,
+    get_subagent_profile,
+    route_to_subagent,
+    scope_tools_for_agent,
+)
 from .state import (
     AgentGraphState,
     emit_event,
@@ -63,6 +72,8 @@ from .state import (
     to_serializable_ai_message,
 )
 from .synthesis import synthesize_structured_answer
+
+logger = logging.getLogger(__name__)
 
 
 async def _execute_tool_call(
@@ -196,7 +207,8 @@ async def _safe_retain_memories(
                 user_id, city=city, query=user_message, district=district
             )
     except Exception:
-        pass
+        # 后台写回不该拖垮回答，但失败必须留痕，否则无法排查「画像为什么没更新」
+        logger.warning("记忆/画像写回失败（不影响本次回答）", exc_info=True)
 
 
 def make_input_guard_node(
@@ -271,6 +283,7 @@ def make_input_guard_node(
                 recalled_dicts = [m.to_dict() for m in recalled_objs]
                 memories_text = format_memories_for_context(recalled_objs)
             except Exception:
+                logger.warning("长期记忆召回失败，本次不注入记忆", exc_info=True)
                 recalled_objs = []
                 recalled_dicts = []
                 memories_text = ""
@@ -294,6 +307,7 @@ def make_input_guard_node(
                     profile = profile_store.get_profile(user_id)
                 profile_summary = profile.to_context_summary()
             except Exception:
+                logger.warning("用户画像读取失败，本次不注入画像摘要", exc_info=True)
                 profile_summary = ""
 
         plan_info = classify_reasoning_mode(
@@ -304,7 +318,7 @@ def make_input_guard_node(
         )
         reasoning_mode = str(plan_info["mode"])
         execution_plan = list(plan_info["plan_steps"])
-        if reasoning_mode != "direct":
+        if reasoning_mode != "direct" and not state.get("plan_mode"):
             emit_event(
                 {
                     "type": "plan",
@@ -314,26 +328,6 @@ def make_input_guard_node(
                 }
             )
 
-        raw_history = state.get("history") or []
-        history_items = [ChatHistoryItem.model_validate(h) for h in raw_history]
-        ctx_limit = int(state.get("context_max_tokens") or 262144)
-        history_budget = max(600, min(65536, int(ctx_limit * 0.28)))
-
-        init_msgs = build_initial_messages(
-            user_input=user_input,
-            history=history_items,
-            today=today,
-            weekday=weekday,
-            city=city,
-            active_tab=active_tab,
-            memories_text=memories_text,
-            profile_summary=profile_summary,
-            page_summary=state.get("page_summary"),
-            filters=state.get("filters"),
-            user_location=state.get("user_location"),
-            max_history_tokens=history_budget,
-            reasoning_plan_text=str(plan_info.get("prompt_hint") or ""),
-        )
         if tracer is not None:
             tracer.record_span(
                 "input_guard",
@@ -346,9 +340,11 @@ def make_input_guard_node(
             )
         return {
             "blocked": False,
-            "messages": init_msgs,
             "step": 0,
             "recalled_memories": recalled_dicts,
+            "memories_text": memories_text,
+            "profile_summary": profile_summary,
+            "reasoning_plan_text": str(plan_info.get("prompt_hint") or ""),
             "reasoning_mode": reasoning_mode,
             "execution_plan": execution_plan,
             "reasoning_text": "",
@@ -356,6 +352,226 @@ def make_input_guard_node(
         }
 
     return input_guard_node
+
+
+def make_supervisor_node(
+    *,
+    skill_registry: Optional[SkillRegistry] = None,
+    tracer: Optional[RunTracer] = None,
+):
+    registry = skill_registry if skill_registry is not None else SkillRegistry()
+
+    async def supervisor_node(state: AgentGraphState) -> dict[str, Any]:
+        t0 = time.monotonic()
+        user_input = (state.get("user_input") or "").strip()
+        city = (state.get("city") or "北京").strip() or "北京"
+        active_tab = (state.get("active_tab") or "intel").strip() or "intel"
+        user_role = str(state.get("user_role") or "admin")
+        plan_feedback = str(state.get("plan_feedback") or "").strip()
+        match_query = f"{user_input}\n{plan_feedback}".strip() if plan_feedback else user_input
+
+        explicit_skills = list(state.get("active_skills") or [])
+        matched_specs = registry.match_skills(
+            match_query, explicit_skills=explicit_skills, max_skills=2
+        )
+        matched_dicts = [
+            {
+                "name": s.name,
+                "title": s.title,
+                "description": s.description,
+                "preferred_agent": s.preferred_agent,
+                "suggested_tools": list(s.suggested_tools),
+            }
+            for s in matched_specs
+        ]
+        skills_ctx = registry.format_progressive_context(matched_specs)
+        if matched_dicts:
+            emit_event({"type": "skills", "items": matched_dicts})
+
+        route = route_to_subagent(
+            match_query,
+            active_tab=active_tab,
+            matched_skills=matched_specs,
+            reasoning_mode=str(state.get("reasoning_mode") or "direct"),
+            user_role=user_role,
+        )
+        active_agent = route["agent"]
+        active_label = route["label"]
+        prof = get_subagent_profile(active_agent)
+        emit_event(
+            {
+                "type": "agent_route",
+                "agent": active_agent,
+                "label": active_label,
+                "reason": route["reason"],
+                "is_handoff": False,
+            }
+        )
+
+        out: dict[str, Any] = {
+            "active_agent": active_agent,
+            "active_agent_label": active_label,
+            "matched_skills": matched_dicts,
+        }
+
+        if not state.get("messages"):
+            today, weekday = current_date_context()
+            raw_history = state.get("history") or []
+            history_items = [ChatHistoryItem.model_validate(h) for h in raw_history]
+            ctx_limit = int(state.get("context_max_tokens") or 262144)
+            history_budget = max(600, min(65536, int(ctx_limit * 0.28)))
+            plan_note = (
+                "【计划模式】先进行只读评估，等待用户确认执行计划后再推进。"
+                if (state.get("plan_mode") and not state.get("plan_approved"))
+                else ""
+            )
+            init_msgs = build_initial_messages(
+                user_input=user_input,
+                history=history_items,
+                today=today,
+                weekday=weekday,
+                city=city,
+                active_tab=active_tab,
+                memories_text=str(state.get("memories_text") or ""),
+                profile_summary=str(state.get("profile_summary") or ""),
+                page_summary=state.get("page_summary"),
+                filters=state.get("filters"),
+                user_location=state.get("user_location"),
+                max_history_tokens=history_budget,
+                reasoning_plan_text=str(state.get("reasoning_plan_text") or ""),
+                skills_context_text=skills_ctx,
+                subagent_directive=str(prof.get("directive") or ""),
+                plan_mode_note=plan_note,
+            )
+            out["messages"] = init_msgs
+
+        if state.get("plan_mode") and not state.get("plan_approved"):
+            rev = int(state.get("plan_revision") or 1)
+            payload_dict = build_plan_approval_payload(
+                user_input=user_input,
+                city=city,
+                active_agent=active_agent,
+                matched_skills=matched_dicts,
+                reasoning_mode=str(state.get("reasoning_mode") or "direct"),
+                execution_plan=list(state.get("execution_plan") or []),
+                filters=state.get("filters"),
+                user_location=state.get("user_location"),
+                plan_feedback=plan_feedback,
+                revision=rev,
+            )
+            out["plan_payload"] = payload_dict
+            out["execution_plan"] = list(payload_dict.get("steps") or [])
+
+        if tracer is not None:
+            tracer.record_span(
+                "supervisor",
+                kind="node",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                attributes={
+                    "agent": active_agent,
+                    "matched_skills": [s["name"] for s in matched_dicts],
+                    "plan_mode": bool(state.get("plan_mode")),
+                },
+            )
+        return out
+
+    return supervisor_node
+
+
+def make_plan_review_node():
+    async def plan_review_node(state: AgentGraphState) -> dict[str, Any]:
+        run_id = str(state.get("run_id") or "")
+        step = int(state.get("step") or 0)
+        raw_plan = state.get("plan_payload") or build_plan_approval_payload(
+            user_input=str(state.get("user_input") or ""),
+            city=str(state.get("city") or "北京"),
+            active_agent=str(state.get("active_agent") or "discovery"),
+            matched_skills=list(state.get("matched_skills") or []),
+            reasoning_mode=str(state.get("reasoning_mode") or "direct"),
+            execution_plan=list(state.get("execution_plan") or []),
+            filters=state.get("filters"),
+            user_location=state.get("user_location"),
+            plan_feedback=str(state.get("plan_feedback") or ""),
+            revision=int(state.get("plan_revision") or 1),
+        )
+        plan_obj = PlanApprovalPayload.model_validate(raw_plan)
+        intr = InterruptPayload(
+            run_id=run_id,
+            step=step,
+            kind="plan_approval",
+            tool_name="plan_mode",
+            tool_args={"revision": plan_obj.revision, "assigned_agent": plan_obj.assigned_agent},
+            risk_level="medium" if plan_obj.has_side_effects else "low",
+            reason=plan_obj.summary or "请确认或修订本次执行计划",
+            editable_fields=[],
+            plan_approval=plan_obj,
+        ).model_dump()
+
+        resume_val = interrupt(intr)
+        resume_data = resume_val if isinstance(resume_val, dict) else {}
+        decision = str(resume_data.get("decision") or "cancel_plan")
+        comment = str(resume_data.get("comment") or resume_data.get("custom_input") or "").strip()
+        resumed_trace_id = str(resume_data.get("trace_id") or "").strip()
+        resumed_at = float(resume_data.get("resumed_at") or time.monotonic())
+
+        if decision in ("approve_plan", "approve"):
+            confirmed_steps = [s.model_dump() for s in plan_obj.steps]
+            emit_event(
+                {
+                    "type": "plan",
+                    "mode": str(state.get("reasoning_mode") or "cot"),
+                    "reason": "用户已批准执行计划",
+                    "steps": confirmed_steps,
+                }
+            )
+            steps_txt = "\n".join(f"{s['id']}. {s['title']}" for s in confirmed_steps)
+            out_ok: dict[str, Any] = {
+                "plan_approved": True,
+                "plan_decision": "approved",
+                "execution_plan": confirmed_steps,
+                "interrupt_payload": None,
+                "started_at": resumed_at,
+                "stop_reason": "",
+                "early_stop_note": "",
+                "messages": [
+                    HumanMessage(
+                        content=f"【已批准执行计划】请严格按以下步骤推进执行：\n{steps_txt}"
+                    )
+                ],
+            }
+            if resumed_trace_id:
+                out_ok["trace_id"] = resumed_trace_id
+            return out_ok
+
+        if decision == "revise_plan":
+            prev_rev = int(state.get("plan_revision") or 1)
+            prev_fb = str(state.get("plan_feedback") or "").strip()
+            new_fb = f"{prev_fb}；{comment}".strip("；") if (prev_fb and comment) else (comment or prev_fb or "请进一步优化并精简步骤")
+            out_rev: dict[str, Any] = {
+                "plan_approved": False,
+                "plan_decision": "revise",
+                "plan_revision": prev_rev + 1,
+                "plan_feedback": new_fb,
+                "interrupt_payload": None,
+                "started_at": resumed_at,
+            }
+            if resumed_trace_id:
+                out_rev["trace_id"] = resumed_trace_id
+            return out_rev
+
+        out_cancel: dict[str, Any] = {
+            "plan_approved": False,
+            "plan_decision": "cancelled",
+            "interrupt_payload": None,
+            "started_at": resumed_at,
+            "stop_reason": "plan_cancelled",
+            "draft_text": "已取消本次执行计划，你可以随时调整需求或关闭 Plan 模式后重新提问。",
+        }
+        if resumed_trace_id:
+            out_cancel["trace_id"] = resumed_trace_id
+        return out_cancel
+
+    return plan_review_node
 
 
 def make_agent_node(
@@ -414,7 +630,10 @@ def make_agent_node(
                 }
             )
 
-        llm_with_tools = llm.bind_tools(tool_list)
+        scoped_tools = scope_tools_for_agent(
+            tool_list, str(state.get("active_agent") or "discovery")
+        )
+        llm_with_tools = llm.bind_tools(scoped_tools)
         ai_msg, step_reasoning = await _invoke_agent_model(llm_with_tools, compacted_msgs)
         call_tokens = budget.record_llm_call(ai_msg, compacted_msgs)
 
@@ -532,6 +751,9 @@ def make_policy_gate_node(*, tool_defaults: dict[str, dict[str, Any]]):
                 tool_defaults=tool_defaults,
                 seen_interactive_tools=seen_interactive,
                 user_role=str(state.get("user_role") or "admin"),
+                plan_mode_readonly=bool(
+                    state.get("plan_mode") and not state.get("plan_approved")
+                ),
             )
 
             if decision.action == "deny":
@@ -772,6 +994,11 @@ def make_execute_tool_node(
         tool_messages: list[ToolMessage] = []
         step_obs_for_conv: list[tuple[str, str, bool]] = []
         tot_plan_update: Optional[dict[str, Any]] = state.get("tot_plan")
+        active_agent = str(state.get("active_agent") or "discovery")
+        active_agent_label = str(
+            state.get("active_agent_label") or get_subagent_profile(active_agent)["label"]
+        )
+        handoff_history = list(state.get("handoff_history") or [])
 
         for (name, effective_args, call_id), (
             obs_str,
@@ -797,6 +1024,58 @@ def make_execute_tool_node(
                             emit_event({"type": "tot_plan", "data": parsed_tot})
                     except Exception:
                         pass
+                elif name == "handoff_to_agent":
+                    target_key = str(effective_args.get("target_agent") or "").strip().lower()
+                    ho_reason = str(effective_args.get("reason") or "").strip()
+                    ho_note = str(effective_args.get("context_note") or "").strip()
+                    if target_key in ("discovery", "planner", "ops"):
+                        if len(handoff_history) >= 2:
+                            ok = False
+                            err_code = "HANDOFF_LIMIT"
+                            obs_str = json.dumps(
+                                {
+                                    "ok": False,
+                                    "error_code": "HANDOFF_LIMIT",
+                                    "error": "单轮专家交接已达上限（2 次），请由当前专家直接汇总回答。",
+                                },
+                                ensure_ascii=False,
+                            )
+                        else:
+                            prev_agent = active_agent
+                            prof = get_subagent_profile(target_key)
+                            active_agent = target_key
+                            active_agent_label = prof["label"]
+                            ho_rec = {
+                                "step": step,
+                                "from_agent": prev_agent,
+                                "to_agent": target_key,
+                                "to_label": active_agent_label,
+                                "reason": ho_reason,
+                            }
+                            handoff_history.append(ho_rec)
+                            emit_event(
+                                {
+                                    "type": "agent_route",
+                                    "agent": active_agent,
+                                    "label": active_agent_label,
+                                    "from_agent": prev_agent,
+                                    "reason": ho_reason,
+                                    "is_handoff": True,
+                                }
+                            )
+                            obs_str = json.dumps(
+                                {
+                                    "ok": True,
+                                    "handoff": True,
+                                    "from_agent": prev_agent,
+                                    "target_agent": active_agent,
+                                    "target_label": active_agent_label,
+                                    "reason": ho_reason,
+                                    "context_note": ho_note,
+                                    "directive": prof["directive"],
+                                },
+                                ensure_ascii=False,
+                            )
             step_obs_for_conv.append((name, obs_str, ok))
 
             obs_summary = summarize_tool_observation(name, obs_str)
@@ -907,6 +1186,9 @@ def make_execute_tool_node(
             "approval_status": None,
             "approval_decision": None,
             "tot_plan": tot_plan_update,
+            "active_agent": active_agent,
+            "active_agent_label": active_agent_label,
+            "handoff_history": handoff_history,
         }
 
     return execute_tool_node
@@ -986,7 +1268,7 @@ def make_finalize_node(
                 list(state.get("messages") or []),
                 max_context_tokens=ctx_limit,
             )
-            raw_answer = await synthesize_structured_answer(
+            raw_answer, synth_meta = await synthesize_structured_answer(
                 llm,
                 compacted_msgs,
                 user_message=str(state.get("user_input") or ""),
@@ -994,6 +1276,18 @@ def make_finalize_node(
                 budget=budget,
             )
             answer, guard_meta = sanitize_structured_answer(raw_answer, observations)
+            if synth_meta["fallback"]:
+                # 合成降级要让调用方看得见：JSON 模式兜底算完成，只剩草稿/占位文案只能算部分结果
+                emit_event(
+                    {
+                        "type": "guardrail",
+                        "stage": "output",
+                        "action": "degrade",
+                        "reason": synth_meta["reason"],
+                    }
+                )
+                if synth_meta["fallback"] != "json_mode":
+                    final_status = "partial"
             if (
                 guard_meta["redacted_secrets"]
                 or guard_meta["cleared_urls"] > 0
@@ -1057,6 +1351,16 @@ def make_finalize_node(
         ]
         reasoning_text = str(state.get("reasoning_text") or "")[:2000]
         tot_plan_data = state.get("tot_plan")
+        active_agent = str(state.get("active_agent") or "discovery")
+        active_agent_label = str(
+            state.get("active_agent_label") or get_subagent_profile(active_agent)["label"]
+        )
+        matched_skill_names = [
+            str(s.get("name") or "")
+            for s in (state.get("matched_skills") or [])
+            if isinstance(s, dict) and s.get("name")
+        ]
+        handoff_history = list(state.get("handoff_history") or [])
         emit_event(
             {
                 "type": "answer",
@@ -1074,6 +1378,10 @@ def make_finalize_node(
                 "execution_plan": completed_plan,
                 "reasoning_text": reasoning_text,
                 "tot_plan": tot_plan_data,
+                "active_agent": active_agent,
+                "active_agent_label": active_agent_label,
+                "matched_skills": matched_skill_names,
+                "handoff_history": handoff_history,
             }
         )
         return {

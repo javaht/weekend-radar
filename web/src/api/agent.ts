@@ -32,7 +32,40 @@ export interface AgentTokenUsage {
 export interface AgentPlanStep {
   id: number
   title: string
+  tool?: string | null
+  read_only?: boolean
   status: 'pending' | 'done' | string
+}
+
+export interface AgentPlanApprovalPayload {
+  title: string
+  summary: string
+  revision: number
+  assigned_agent: string
+  assigned_agent_label: string
+  matched_skills: string[]
+  constraints: string[]
+  estimated_tools: string[]
+  has_side_effects: boolean
+  steps: AgentPlanStep[]
+}
+
+export interface AgentSkillSummary {
+  name: string
+  title: string
+  description: string
+  triggers?: string[]
+  preferred_agent?: string
+  suggested_tools?: string[]
+  enabled?: boolean
+}
+
+export interface AgentHandoffRecord {
+  step: number
+  from_agent: string
+  to_agent: string
+  to_label: string
+  reason: string
 }
 
 export interface AgentToTSlot {
@@ -95,6 +128,10 @@ export interface AgentAnswerMeta {
   execution_plan?: AgentPlanStep[]
   reasoning_text?: string
   tot_plan?: AgentToTPlan | null
+  active_agent?: string
+  active_agent_label?: string
+  matched_skills?: string[]
+  handoff_history?: AgentHandoffRecord[]
 }
 
 export interface AgentRecommendedEvent {
@@ -150,7 +187,7 @@ export interface AgentLocationPromptPayload {
 export interface AgentInterruptPayload {
   run_id: string
   step: number
-  kind?: 'tool_approval' | 'clarification' | 'location_request'
+  kind?: 'tool_approval' | 'clarification' | 'location_request' | 'plan_approval'
   tool_name: string
   tool_args: Record<string, any>
   risk_level: 'low' | 'medium' | 'high'
@@ -158,6 +195,7 @@ export interface AgentInterruptPayload {
   editable_fields: string[]
   clarification?: AgentClarificationPayload | null
   location_prompt?: AgentLocationPromptPayload | null
+  plan_approval?: AgentPlanApprovalPayload | null
 }
 
 export interface AgentGuardrailEvent {
@@ -203,6 +241,10 @@ export interface AgentMessage {
   executionPlan?: AgentPlanStep[]
   reasoningText?: string
   totPlan?: AgentToTPlan | null
+  activeAgent?: string
+  activeAgentLabel?: string
+  matchedSkills?: AgentSkillSummary[]
+  handoffHistory?: AgentHandoffRecord[]
 }
 
 export interface AgentChatContext {
@@ -211,6 +253,8 @@ export interface AgentChatContext {
   userId?: string
   sessionId?: string
   userLocation?: AgentUserLocation | null
+  planMode?: boolean
+  activeSkills?: string[]
 }
 
 export interface AgentChatRequest {
@@ -218,11 +262,20 @@ export interface AgentChatRequest {
   history: Array<{ role: AgentRole; content: string }>
   context: AgentChatContext
   clientRequestId?: string
+  plan_mode?: boolean
 }
 
 export interface AgentResumeRequest {
   run_id: string
-  decision: 'approve' | 'edit' | 'reject' | 'clarify' | 'provide_location'
+  decision:
+    | 'approve'
+    | 'edit'
+    | 'reject'
+    | 'clarify'
+    | 'provide_location'
+    | 'approve_plan'
+    | 'revise_plan'
+    | 'cancel_plan'
   edited_args?: Record<string, any>
   comment?: string
   selected_options?: string[]
@@ -237,6 +290,14 @@ export interface AgentStreamCallbacks {
   onReasoning?: (delta: string) => void
   onPlan?: (payload: { mode: string; reason: string; steps: AgentPlanStep[] }) => void
   onTotPlan?: (plan: AgentToTPlan) => void
+  onAgentRoute?: (payload: {
+    agent: string
+    label: string
+    from_agent?: string
+    reason?: string
+    is_handoff?: boolean
+  }) => void
+  onSkills?: (items: AgentSkillSummary[]) => void
   onToolStart?: (payload: {
     step: number
     tool_name: string
@@ -708,6 +769,18 @@ async function _consumeAgentSse(
         if (payload?.data && typeof payload.data === 'object') {
           callbacks.onTotPlan?.(payload.data as AgentToTPlan)
         }
+      } else if (evType === 'agent_route') {
+        callbacks.onAgentRoute?.({
+          agent: String(payload?.agent || ''),
+          label: String(payload?.label || ''),
+          from_agent: payload?.from_agent ? String(payload.from_agent) : undefined,
+          reason: payload?.reason ? String(payload.reason) : undefined,
+          is_handoff: Boolean(payload?.is_handoff),
+        })
+      } else if (evType === 'skills') {
+        if (Array.isArray(payload?.items)) {
+          callbacks.onSkills?.(payload.items as AgentSkillSummary[])
+        }
       } else if (evType === 'tool_start') {
         callbacks.onToolStart?.({
           step: Number(payload?.step || 1),
@@ -766,6 +839,16 @@ async function _consumeAgentSse(
               payload?.tot_plan && typeof payload.tot_plan === 'object'
                 ? (payload.tot_plan as AgentToTPlan)
                 : undefined,
+            active_agent: payload?.active_agent ? String(payload.active_agent) : undefined,
+            active_agent_label: payload?.active_agent_label
+              ? String(payload.active_agent_label)
+              : undefined,
+            matched_skills: Array.isArray(payload?.matched_skills)
+              ? (payload.matched_skills as string[])
+              : undefined,
+            handoff_history: Array.isArray(payload?.handoff_history)
+              ? (payload.handoff_history as AgentHandoffRecord[])
+              : undefined,
           }
         )
       } else if (evType === 'error') {
@@ -808,6 +891,13 @@ export async function streamAgentReply(
   signal?: AbortSignal
 ): Promise<void> {
   return _consumeAgentSse(resolveAgentUrl('/api/agent/chat'), req, callbacks, signal)
+}
+
+export async function fetchAgentSkills(): Promise<AgentSkillSummary[]> {
+  const res = await fetch(resolveAgentUrl('/api/agent/skills'))
+  if (!res.ok) return []
+  const data = await res.json()
+  return Array.isArray(data?.items) ? (data.items as AgentSkillSummary[]) : []
 }
 
 export async function resumeAgentReply(

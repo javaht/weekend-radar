@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .loop_controls import hash_tool_call
+from .loop_controls import hash_tool_call, iter_observation_events
 from .rbac import check_tool_permission, normalize_role
 from ..schemas import AgentStructuredAnswer, PolicyAction, RiskLevel
 
@@ -37,6 +37,8 @@ READ_ONLY_TOOLS = frozenset(
         "get_weekend_weather",
         "plan_weekend_combo",
         "plan_tot_itinerary",
+        "run_python_analysis",
+        "handoff_to_agent",
     }
 )
 
@@ -119,6 +121,7 @@ def evaluate_tool_policy(
     tool_defaults: dict[str, dict[str, Any]] | None = None,
     seen_interactive_tools: set[str] | list[str] | None = None,
     user_role: str = "admin",
+    plan_mode_readonly: bool = False,
 ) -> PolicyDecision:
     """Pre-tool policy guardrail returning allow / deny / require_approval."""
     if (
@@ -188,6 +191,13 @@ def evaluate_tool_policy(
             reason="已执行过相同参数的工具调用，请直接复用已有结果或调整筛选条件。",
         )
 
+    if plan_mode_readonly and tool_name in APPROVAL_TOOLS:
+        return PolicyDecision(
+            action="deny",
+            risk_level="medium",
+            reason="当前处于计划确认前只读阶段，禁止执行写操作。",
+        )
+
     if tool_name in APPROVAL_TOOLS:
         city = str((tool_args or {}).get("city") or "").strip()
         if not city:
@@ -230,20 +240,11 @@ def _collect_grounded_names(observations: list[str]) -> set[str]:
             continue
         if not isinstance(data, dict):
             continue
-        for key in ("items", "urgent"):
-            arr = data.get(key)
-            if isinstance(arr, list):
-                for item in arr:
-                    if isinstance(item, dict) and item.get("name"):
-                        names.add(str(item["name"]).strip().lower())
-        weekends = data.get("weekends")
-        if isinstance(weekends, list):
-            for wk in weekends:
-                if isinstance(wk, dict) and isinstance(wk.get("sample_items"), list):
-                    for item in wk["sample_items"]:
-                        if isinstance(item, dict) and item.get("name"):
-                            names.add(str(item["name"]).strip().lower())
-    return {n for n in names if n}
+        for item in iter_observation_events(data):
+            name = str(item.get("name") or "").strip().lower()
+            if name:
+                names.add(name)
+    return names
 
 
 def sanitize_structured_answer(

@@ -79,6 +79,13 @@ flowchart LR
 - **自适应 CoT / ToT 路由与思考链解析（`runtime/reasoning.py`）**：零 LLM 确定性路由器根据复杂度切换 `direct` / `cot` / `tot`，并生成执行计划；支持 `<think>...</think>` 与 `reasoning_content` 双协议流式解析。
 - **轻量 ToT 行程规划（`runtime/tot_planner.py` + `plan_tot_itinerary`）**：基于天气约束与 GraphRAG `NEARBY` 顺路边执行 Beam Search 展开、打分与剪枝，输出最优行程与备选对比；前端 `AgentChatWidget.vue` 展示可折叠「思考过程/执行计划」与 ToT 路线对比卡片。
 
+### Phase 6：Multi-Agent、动态 Skills、安全 Sandbox、A2A 协议与交互式 Plan 模式
+- **动态 Skill 加载器（`skills/` + `agent_service/skills/`）**：支持 `SKILL.md` Frontmatter + Markdown SOP 热加载、启停、`/skill-name` 显式调用与渐进式披露（SOP 正文仅注入 `HumanMessage`，保护 Prefix KV Cache）。内置 4 个专题技能：`rainy-day-guide`、`family-kids-weekend`、`free-expo-hunter`、`weekend-budget-audit`。
+- **Multi-Agent（Supervisor / Router / Handoff，`agent_service/graph/multi_agent.py`）**：新增 `supervisor` 节点，零 LLM 确定性分派给 `discovery`（活动发现专家）/ `planner`（行程规划专家）/ `ops`（雷达运维专家），按专家隔离绑定工具子集，并支持 `handoff_to_agent` 显式交接（单轮最多 2 次防乒乓）。
+- **交互式 Plan 模式（`plan_review` 节点 + 前端 Plan 开关/确认卡）**：`plan_mode=true` 时先在只读阶段生成结构化 `PlanApprovalPayload` 并暂停，支持 `approve_plan`（批准执行）、`revise_plan`（附修改意见重拟）与 `cancel_plan`（取消退出）。
+- **安全 Python 沙箱（`agent_service/runtime/sandbox.py` + `run_python_analysis`）**：AST 静态白名单校验（禁 `os/subprocess/open/eval/__*__`）+ 隔离子进程（`-I` + `RLIMIT_CPU/FSIZE/NOFILE` + 超时强杀），用于精准统计、占比、均价与预算组合计算。
+- **标准 A2A 协议（`agent_service/a2a/`）**：提供 `GET /.well-known/agent.json` Agent Card 发现、SQLite `A2ATaskStore`、`POST /a2a` JSON-RPC 2.0（`message/send`、`message/stream`、`tasks/get`、`tasks/list`、`tasks/cancel`）以及 `A2AClient` 异步客户端；Agent 内部中断原生映射为 A2A `input-required` 状态。
+
 ---
 
 ## 3. 代码目录与模块职责
@@ -142,7 +149,7 @@ weekend-radar/
 │   │   ├── benchmark.py         # 延迟与 Token 基准测试
 │   │   ├── replay.py            # Trace 快照回放与坏例导出
 │   │   └── datasets/            # agent_eval.jsonl / bad_cases.jsonl / retrieval_eval.jsonl
-│   └── tests/                   # 8 个单元测试模块（56 条用例）
+│   └── tests/                   # 9 个单元测试模块（78 条用例）
 │
 ├── web/src/                     # Vue 3 SPA
 │   ├── App.vue                  # 顶栏布局与精简页脚
@@ -164,10 +171,15 @@ weekend-radar/
 flowchart TD
     S(["START"]) --> IG["input_guard (注入拦截 / 记忆与画像预取 / 路由复杂度)"]
     IG -->|"blocked = true"| E(["END"])
-    IG -->|"blocked = false"| AG["agent (ReAct 推理 / 工具决策 / 思考链解析)"]
-    AG -->|"pending_tool_calls 且无 stop_reason"| PG["policy_gate (RBAC / 护栏 / 写操作判定)"]
-    AG -->|"无待执行工具或触发 stop_reason"| FIN["finalize (结构化输出合成 / 记忆写回 / Trace 落盘)"]
-    PG -->|"ready_batch (安全只读工具)"| ET["execute_tool (并发执行 / 缓存 / 幂等 / 重试)"]
+    IG -->|"blocked = false"| SUP["supervisor (动态 Skills 匹配 / 路由至 discovery / planner / ops)"]
+    SUP -->|"plan_mode 且未批准"| PR["plan_review (计划确认卡中断 / 修订 / 批准 / 取消)"]
+    SUP -->|"直接执行"| AG["agent (专家工具子集绑定 / ReAct 推理 / 思考链解析)"]
+    PR -->|"approve_plan"| AG
+    PR -->|"revise_plan"| SUP
+    PR -->|"cancel_plan"| FIN["finalize (结构化输出合成 / 记忆写回 / Trace 落盘)"]
+    AG -->|"pending_tool_calls 且无 stop_reason"| PG["policy_gate (RBAC / Plan 只读锁 / 护栏 / 写操作判定)"]
+    AG -->|"无待执行工具或触发 stop_reason"| FIN
+    PG -->|"ready_batch (安全只读/沙箱/交接)"| ET["execute_tool (并发执行 / Handoff 拦截 / 缓存 / 幂等)"]
     PG -->|"policy_action = require_approval"| HA["human_approval (HITL 中断与审批)"]
     PG -->|"拦截或继续路由"| FIN
     HA -->|"execute"| ET
@@ -178,9 +190,9 @@ flowchart TD
     FIN --> E
 ```
 
-关键条件路由函数：`route_after_input`、`route_after_agent`、`route_after_policy`、`route_after_approval`、`route_after_tool`。
+关键条件路由函数：`route_after_input`、`route_after_supervisor`、`route_after_plan_review`、`route_after_agent`、`route_after_policy`、`route_after_approval`、`route_after_tool`。
 
-### 4.2 已注册工具清单（10 个，`agent_service/tools/registry.py`）
+### 4.2 已注册工具清单（12 个，`agent_service/tools/registry.py`）
 
 | 工具名 | 类别 / 权限 | 说明 |
 | --- | --- | --- |
@@ -190,6 +202,8 @@ flowchart TD
 | `plan_weekend_combo` | 只读 / `viewer` | 调用 `POST /api/plan/combo`，生成基础周末组合 |
 | `semantic_search_events` | 只读 / `viewer` | Hybrid RAG（向量 + BM25 + RRF + 重排 + 按需 HyDE + GraphRAG） |
 | `plan_tot_itinerary` | 只读 / `viewer` | 结合天气与 GraphRAG 顺路边执行 Beam-Search ToT 多日行程规划 |
+| `run_python_analysis` | 沙箱只读 / `viewer` | 隔离 Python 子进程（AST 白名单 + 资源限额），精算活动统计/均价/预算组合 |
+| `handoff_to_agent` | 编排只读 / `viewer` | 在 `discovery` / `planner` / `ops` 间显式交接子任务（单轮上限 2 次） |
 | `request_user_location` | 交互中断 / `viewer` | 触发前端定位权限申请并等待坐标/城区回传 |
 | `ask_user_clarification` | 交互中断 / `viewer` | 需求不明确时触发澄清弹窗（选项 + 自定义输入） |
 | `trigger_city_crawl` | 写操作 / `operator`（HITL） | 触发城市采集或试跑，执行前需审批并做幂等校验 |
@@ -245,13 +259,13 @@ flowchart LR
     GR2 --> OUT2["增强结果 + 顺路关联 + 商圈摘要"]
 ```
 
-- **索引与同步**：`EventIndexStore`（`retrieval/vector_store.py`）维护 SQLite FTS5 + `sqlite-vec` 混合索引，并挂载 `EventGraphStore` 增量同步图谱。
+- **索引与同步**：`EventIndexStore`（`retrieval/vector_store.py`）维护 SQLite FTS5 + `sqlite-vec` 混合索引，并挂载 `EventGraphStore` 增量同步图谱。同步在启动、手动 `POST /api/agent/retrieval/sync` 与 Embedding 配置变更时进行；语义检索 / ToT 工具每次调用前经 `ensure_fresh()` 比对 `radar.sqlite`（含 WAL）的修改时间，源库有变化就增量重同步，因此 Rust 采集完成后无需重启。同步时城区取自 Radar API（Rust 在读取时由场馆 / 备注 / 名称推导），而不是常为空的原始列。
 - **轻量 GraphRAG Schema（`retrieval/graph_rag.py`）**：
   - 仅 2 张 SQLite 表：`graph_nodes`、`graph_edges`。
   - 5 类节点：`Event`、`Venue`、`District`、`Category`、`Tag`。
   - 5 类边：`AT_VENUE`、`IN_DISTRICT`、`HAS_CATEGORY`、`HAS_TAG`、`NEARBY`（同日重叠/同区或同场馆邻近）。
   - 建图 **0 Token 成本**，支持局部多跳扩展与按「区县 + 品类」聚合的商圈全局概览。
-- **自动降级**：远端 Embedding 或 Rerank 未配置或熔断器开启时，自动回退到本地哈希向量（`embeddings.py`）与启发式多因子重排（`reranker.py`），确保检索始终可用。
+- **自动降级**：远端 Rerank 未配置或熔断器开启时，回退到启发式多因子重排（`reranker.py`）。远端 Embedding 未配置时使用本地哈希向量（`embeddings.py`）；已配置但调用失败或熔断时抛出 `EmbeddingUnavailableError`——检索退化为仅 BM25 通道、索引同步中止且不落盘，**不会**用同维度的哈希向量顶替（两者向量空间不兼容，混入会持久污染索引）。
 
 ---
 
@@ -271,7 +285,7 @@ flowchart LR
 - **检索与图谱**：`POST /api/agent/retrieval/sync`、`GET /api/agent/retrieval/graph/summary`、`POST /api/agent/retrieval/search`
 - **Embedding / Rerank 配置**：`GET|PUT /api/agent/embedding/config`、`GET /api/agent/embedding/secret`、`POST /api/agent/embedding/models`
 - **定位服务**：`GET /api/agent/location/districts`、`POST /api/agent/location/resolve`、`GET /api/agent/location/ip`
-- **追踪与 MCP**：`GET /api/agent/traces`、`GET /api/agent/traces/{trace_id}`、`GET /api/agent/mcp/info`、`POST /mcp`
+- **追踪、Skills、MCP 与 A2A**：`GET /api/agent/traces`、`GET /api/agent/traces/{trace_id}`、`GET /api/agent/skills`、`POST /api/agent/skills/reload`、`PUT /api/agent/skills/{skill_name}`、`GET /api/agent/mcp/info`、`POST /mcp`、`GET /.well-known/agent.json`、`GET /api/agent/a2a/info`、`POST /a2a`
 
 ### 6.3 标准 MCP Server（`weekend-radar-mcp v1.0.0`，`agent_service/mcp_server.py`）
 传输模式：`stdio` 独立进程 或 FastAPI 挂载的 `POST /mcp`（Streamable HTTP JSON-RPC 2.0，协议版本 `2025-03-26`）。
@@ -333,9 +347,8 @@ cargo run -- --self-test
 
 | 状态 | 数量 | 覆盖项 |
 | --- | --- | --- |
-| ✅ 已完成 | 22 | Function Calling / Tool Use、ReAct、Agent Loop、Prompt Engineering、结构化输出、成本与延迟优化（SSE/Token/KV Cache/并发）、Plan-and-Execute、CoT / ToT / Reasoning、Memory、Context Engineering、State / Checkpointer、Workflow / DAG、Hybrid Search / Rerank、Agentic RAG + GraphRAG + HyDE、Evaluation / Benchmark / Bad Case / RAGAS / LLM-as-a-Judge、Agent Harness（CI + Trace Replay）、Agent Runtime、HITL 人机协同、Observability / Tracing、Guardrails / Prompt Injection / RBAC、Retry / Fallback / 限流熔断、MCP |
-| 🟡 部分完成 | 1 | RAG 文档解析与切分（结构化活动库全链路已完成；非结构化 PDF / Markdown 长文档解析切分尚未实现） |
-| ⬜ 未实现 | 5 | Multi-Agent、Subagent / Supervisor / Router / Handoff、Skill / 插件动态加载、Sandbox / 代码执行、A2A（*注：Sandbox 与 A2A 对当前领域属于过度设计，暂无计划*） |
+| ✅ 已完成 | 27 | Function Calling / Tool Use、ReAct、Agent Loop、Prompt Engineering、结构化输出、成本与延迟优化（SSE/Token/KV Cache/并发）、Plan-and-Execute（含交互式 Plan 模式）、CoT / ToT / Reasoning、Memory、Context Engineering、State / Checkpointer、Workflow / DAG、Multi-Agent、Subagent / Supervisor / Router / Handoff、Skill / 插件动态加载、Sandbox / 代码执行、Hybrid Search / Rerank、Agentic RAG + GraphRAG + HyDE、Evaluation / Benchmark / Bad Case / RAGAS / LLM-as-a-Judge、Agent Harness（CI + Trace Replay）、Agent Runtime、HITL 人机协同、Observability / Tracing、Guardrails / Prompt Injection / RBAC、Retry / Fallback / 限流熔断、MCP、A2A |
+| 🟡 部分完成 | 1 | RAG 文档解析与切分（结构化活动库全链路已完成；非结构化 PDF / Markdown 长文档解析切分按需补充） |
 
 ### 9.2 优先级路线图
 

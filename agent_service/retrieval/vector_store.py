@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import threading
@@ -8,18 +9,97 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+import httpx
 import sqlite_vec
 
 from .embeddings import (
     EmbeddingProvider,
+    EmbeddingUnavailableError,
     LocalHashEmbeddingProvider,
     build_event_document,
     compute_event_hash,
     tokenize_for_fts,
 )
 
+logger = logging.getLogger(__name__)
+
 _FTS_STRIP_RE = re.compile(r'["\'()\[\]{}:*^\-+~/\\]')
 _FTS_RESERVED = frozenset({"and", "or", "not", "near"})
+
+# Rust clamps GET /api/events limit to 500; page with offset beyond that.
+_RADAR_EVENTS_PAGE = 500
+
+
+def _radar_db_mtime(path: Path) -> Optional[float]:
+    """Newest mtime of a SQLite DB file and its WAL.
+
+    WAL mode only bumps the main file on checkpoint, so the -wal file has to be considered too.
+    """
+    if not path.is_file():
+        return None
+    mtimes = [path.stat().st_mtime]
+    wal = path.with_name(path.name + "-wal")
+    if wal.is_file():
+        mtimes.append(wal.stat().st_mtime)
+    return max(mtimes)
+
+
+async def _fetch_derived_districts(
+    radar_api_base: str,
+    cities: set[str],
+    *,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> Optional[dict[int, str]]:
+    """Fetch event id -> district from GET /api/events for each city.
+
+    Rust derives district (from venue / note / name) when serializing, while the raw column is
+    often empty — so the API, not the DB column, is the right source. Returns None when the API
+    cannot be reached, letting the caller fall back to the raw column and retry later.
+    """
+    derived: dict[int, str] = {}
+    owned_client = http_client is None
+    client = http_client or httpx.AsyncClient(trust_env=False, timeout=10.0)
+    try:
+        for city in sorted(c for c in cities if c):
+            offset = 0
+            while True:
+                resp = await client.get(
+                    f"{radar_api_base.rstrip('/')}/api/events",
+                    params={
+                        "city": city,
+                        "status": "active",
+                        "limit": _RADAR_EVENTS_PAGE,
+                        "offset": offset,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                items = data.get("items") if isinstance(data, dict) else None
+                if not isinstance(items, list) or not items:
+                    break
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    dist = str(item.get("district") or "").strip()
+                    try:
+                        ev_id = int(item.get("id"))
+                    except (TypeError, ValueError):
+                        continue
+                    if dist:
+                        derived[ev_id] = dist
+                if len(items) < _RADAR_EVENTS_PAGE:
+                    break
+                offset += len(items)
+        return derived
+    except Exception as exc:
+        logger.warning(
+            "Radar API 不可达（%s），检索索引暂用原始城区列，下次检索时重试",
+            type(exc).__name__,
+        )
+        return None
+    finally:
+        if owned_client:
+            await client.aclose()
 
 
 @dataclass
@@ -134,6 +214,13 @@ class EventIndexStore:
         self._mem_conn: Optional[sqlite3.Connection] = None
         self._mem_lock = threading.RLock()
         self._vec_dim = int(self.embedding_provider.dimension)
+        # Source tracking for lazy freshness checks (see ensure_fresh)
+        self._radar_db_path: Optional[str] = None
+        self._radar_api_base: Optional[str] = None
+        self._radar_http_client: Optional[httpx.AsyncClient] = None
+        self._last_sync_mtime: Optional[float] = None
+        self._derived_refresh_pending = False
+        self._last_fresh_check: Optional[float] = None
         if self._db_path == ":memory:":
             self._mem_conn = self._open_raw_connection()
         self._init_schema()
@@ -449,9 +536,19 @@ class EventIndexStore:
         }
 
     async def sync_from_radar_db(
-        self, radar_db_path: str | Path | None = None
+        self,
+        radar_db_path: str | Path | None = None,
+        *,
+        radar_api_base: Optional[str] = None,
+        http_client: Optional[httpx.AsyncClient] = None,
     ) -> dict[str, int]:
-        """Read active events directly from Weekend Radar's data/radar.sqlite and sync index."""
+        """Read active events from Weekend Radar's data/radar.sqlite and sync the index.
+
+        With radar_api_base, each event's district comes from the Radar API, which derives it at
+        read time (the raw column is usually empty). If the API is unreachable the raw columns are
+        used and ensure_fresh() re-syncs later. Raises EmbeddingUnavailableError when the remote
+        embedding fails, leaving the index untouched instead of writing foreign-space vectors.
+        """
         if radar_db_path is None:
             root = Path(__file__).resolve().parent.parent.parent
             target = root / "data" / "radar.sqlite"
@@ -461,6 +558,7 @@ class EventIndexStore:
         if not target.is_file():
             return {"indexed": 0, "skipped": 0, "removed": 0, "total": self.count_docs()}
 
+        src_mtime = _radar_db_mtime(target)
         src = sqlite3.connect(str(target), timeout=10.0)
         try:
             src.row_factory = sqlite3.Row
@@ -474,11 +572,68 @@ class EventIndexStore:
             ).fetchall()
             events = [dict(r) for r in rows]
         except Exception:
+            logger.warning("读取 Radar 活动库失败，检索索引未更新：%s", target, exc_info=True)
             return {"indexed": 0, "skipped": 0, "removed": 0, "total": self.count_docs()}
         finally:
             src.close()
 
-        return await self.sync_events(events, prune_missing=True)
+        derived_ok = True
+        if radar_api_base:
+            cities = {str(ev.get("city") or "").strip() for ev in events}
+            derived = await _fetch_derived_districts(
+                radar_api_base, cities, http_client=http_client
+            )
+            if derived is None:
+                derived_ok = False
+            else:
+                for ev in events:
+                    try:
+                        dist = derived.get(int(ev.get("id")))
+                    except (TypeError, ValueError):
+                        dist = None
+                    if dist:
+                        ev["district"] = dist
+
+        stats = await self.sync_events(events, prune_missing=True)
+        self._radar_db_path = str(target)
+        base = (radar_api_base or "").strip().rstrip("/")
+        self._radar_api_base = base or None
+        self._radar_http_client = http_client
+        self._last_sync_mtime = src_mtime
+        self._derived_refresh_pending = not derived_ok
+        return stats
+
+    async def ensure_fresh(self, *, min_interval: float = 60.0) -> Optional[dict[str, int]]:
+        """Re-sync when the radar DB changed since the last sync, or derived fields are still pending.
+
+        A cheap stat()-based check throttled by min_interval, so tools can call it before searching.
+        Returns the sync stats when a sync ran, None when the index was already fresh or has never
+        been synced from a radar DB (e.g. in-memory test indexes).
+        """
+        if self._radar_db_path is None:
+            return None
+        now_monotonic = time.monotonic()
+        if (
+            self._last_fresh_check is not None
+            and now_monotonic - self._last_fresh_check < min_interval
+        ):
+            return None
+        self._last_fresh_check = now_monotonic
+
+        mtime = _radar_db_mtime(Path(self._radar_db_path))
+        if mtime is None:
+            return None
+        if (
+            not self._derived_refresh_pending
+            and self._last_sync_mtime is not None
+            and mtime <= self._last_sync_mtime
+        ):
+            return None
+        return await self.sync_from_radar_db(
+            self._radar_db_path,
+            radar_api_base=self._radar_api_base,
+            http_client=self._radar_http_client,
+        )
 
     def get_events_by_ids(self, event_ids: list[int]) -> dict[int, RetrievedEvent]:
         """Hydrate RetrievedEvent objects from event_docs for a list of event IDs."""
@@ -563,7 +718,12 @@ class EventIndexStore:
         if total == 0:
             return []
 
-        q_vec = await self.embedding_provider.embed_query(query)
+        try:
+            q_vec = await self.embedding_provider.embed_query(query)
+        except EmbeddingUnavailableError:
+            # 远端 embedding 故障：宁可只靠 BM25 通道，也不用另一个向量空间的向量去比距离
+            logger.warning("向量检索不可用（embedding 服务故障），本次仅由 BM25 通道召回")
+            return []
         has_filters = bool((city or "").strip() or (district or "").strip() or is_free is not None)
         k_fetch = min(total, max(top_k * 5, 48) if has_filters else max(1, top_k))
 

@@ -53,6 +53,20 @@ class AgentGraphState(TypedDict, total=False):
     execution_plan: list[dict[str, Any]]
     reasoning_text: str
     tot_plan: Optional[dict[str, Any]]
+    plan_mode: bool
+    plan_approved: bool
+    plan_revision: int
+    plan_feedback: str
+    plan_decision: str
+    plan_payload: Optional[dict[str, Any]]
+    memories_text: str
+    profile_summary: str
+    reasoning_plan_text: str
+    active_skills: list[str]
+    matched_skills: list[dict[str, Any]]
+    active_agent: str
+    active_agent_label: str
+    handoff_history: list[dict[str, Any]]
 
 
 def emit_event(payload: dict[str, Any]) -> None:

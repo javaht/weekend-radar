@@ -20,6 +20,8 @@ _VIEWER_TOOLS = frozenset(
         "get_weekend_weather",
         "plan_weekend_combo",
         "plan_tot_itinerary",
+        "run_python_analysis",
+        "handoff_to_agent",
         "request_user_location",
         "ask_user_clarification",
     }
@@ -42,6 +44,9 @@ PERMISSION_MIN_ROLE: dict[str, AgentRole] = {
     "embedding:write": "admin",
     "embedding:secret": "admin",
     "memory:admin": "admin",
+    "skills:read": "viewer",
+    "skills:write": "operator",
+    "a2a:use": "viewer",
 }
 
 

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import math
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -35,6 +37,7 @@ from agent_service.prompts import REACT_STATIC_SYSTEM_PROMPT
 from agent_service.retrieval import (
     AgenticRAGPipeline,
     CrossEncoderAPIReranker,
+    EmbeddingUnavailableError,
     EventIndexStore,
     HeuristicMultiFactorReranker,
     HybridRetriever,
@@ -92,8 +95,38 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b))
 
 
+def _make_radar_db(path: Path, *, district: str = "") -> None:
+    c = sqlite3.connect(str(path))
+    c.execute(
+        """
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY, name TEXT, start_date TEXT, end_date TEXT,
+            venue TEXT, price_text TEXT, is_free INTEGER, category TEXT, url TEXT,
+            note TEXT, city TEXT, district TEXT, short_title TEXT, vibe_tags TEXT,
+            ai_comment TEXT, status TEXT
+        )
+        """
+    )
+    c.execute(
+        "INSERT INTO events VALUES (9001,'测试深圳科技展','2026-12-19','2026-12-19','南山科兴','免费',1,'exhibition','https://ex.com/9001','','深圳',?,'','AI,室内','免费室内科技展','active')",
+        (district,),
+    )
+    c.commit()
+    c.close()
+
+
+def _add_radar_event(path: Path, event_id: int, name: str) -> None:
+    c = sqlite3.connect(str(path))
+    c.execute(
+        "INSERT INTO events VALUES (?,?,'2026-12-20','2026-12-20','深圳湾公园','免费',1,'outdoor',?,'','深圳','','','亲子','户外活动','active')",
+        (event_id, name, f"https://ex.com/{event_id}"),
+    )
+    c.commit()
+    c.close()
+
+
 class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
-    async def test_embeddings_local_and_openai_compatible_with_fallback(self) -> None:
+    async def test_embeddings_local_and_openai_compatible_and_unavailable(self) -> None:
         local = LocalHashEmbeddingProvider(dimension=256)
         v_rain, v_museum, v_camp = await local.embed_texts(
             [
@@ -127,7 +160,8 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(vecs[1][1], 0.6, places=4)
             self.assertAlmostEqual(vecs[1][2], 0.8, places=4)
 
-        # Fallback when remote fails
+        # When the remote fails the provider must refuse instead of handing back hash vectors:
+        # a same-dimension vector from another space would silently corrupt the index
         def err_handler(request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("down", request=request)
 
@@ -135,9 +169,138 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
             remote_bad = OpenAICompatibleEmbeddingProvider(
                 "http://127.0.0.1:9999", "k", "emb", dimension=64, client=bad_client
             )
-            fb = await remote_bad.embed_query("免费看展")
-            self.assertEqual(len(fb), 64)
-            self.assertAlmostEqual(math.sqrt(sum(x * x for x in fb)), 1.0, places=4)
+            with self.assertRaises(EmbeddingUnavailableError):
+                await remote_bad.embed_query("免费看展")
+
+    async def test_remote_embedding_failure_degrades_to_bm25_and_keeps_index_clean(self) -> None:
+        def ok_handler(request: httpx.Request) -> httpx.Response:
+            inputs = json.loads(request.content)["input"]
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"index": i, "embedding": [1.0, 0.0, 0.0, 0.0]} for i in range(len(inputs))
+                    ]
+                },
+            )
+
+        def err_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("down", request=request)
+
+        sample = BENCHMARK_EVENTS[:4]
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(err_handler)) as bad_client,
+            httpx.AsyncClient(transport=httpx.MockTransport(ok_handler)) as ok_client,
+        ):
+            # Write path: a failing remote leaves the index untouched rather than storing foreign vectors
+            failing = OpenAICompatibleEmbeddingProvider(
+                "http://127.0.0.1:9999", "k", "emb", dimension=4, client=bad_client
+            )
+            store = EventIndexStore(db_path=":memory:", embedding_provider=failing)
+            try:
+                with self.assertRaises(EmbeddingUnavailableError):
+                    await store.sync_events(sample)
+                self.assertEqual(store.count_docs(), 0)
+
+                # Read path: once the remote goes down, the vector channel drops out and BM25 carries the search
+                remote = OpenAICompatibleEmbeddingProvider(
+                    "http://127.0.0.1:9999", "k", "emb", dimension=4, client=ok_client
+                )
+                store.embedding_provider = remote
+                await store.sync_events(sample)
+                remote._client = bad_client
+                self.assertEqual(await store.vector_search("艺术展", top_k=3), [])
+
+                hits = await HybridRetriever(store).search("艺术展", top_k=5)
+                self.assertTrue(hits)
+                self.assertTrue(all(h.matched_channels == ["bm25"] for h in hits))
+                self.assertTrue(all(h.vec_score == 0.0 for h in hits))
+            finally:
+                store.close()
+
+    async def test_sync_takes_derived_district_from_radar_api_and_refreshes_on_source_change(
+        self,
+    ) -> None:
+        seen_params: list[dict[str, str]] = []
+
+        def api_handler(request: httpx.Request) -> httpx.Response:
+            seen_params.append(dict(request.url.params))
+            return httpx.Response(
+                200,
+                json={
+                    "total": 1,
+                    "items": [{"id": 9001, "name": "测试深圳科技展", "district": "南山区"}],
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rdb = Path(tmp) / "radar.sqlite"
+            _make_radar_db(rdb)  # raw district column is empty
+            store = EventIndexStore(
+                db_path=":memory:", embedding_provider=LocalHashEmbeddingProvider(dimension=64)
+            )
+            api_client = httpx.AsyncClient(transport=httpx.MockTransport(api_handler))
+            try:
+                stats = await store.sync_from_radar_db(
+                    rdb, radar_api_base="http://127.0.0.1:8000", http_client=api_client
+                )
+                self.assertEqual(stats["indexed"], 1)
+                self.assertEqual(
+                    seen_params,
+                    [{"city": "深圳", "status": "active", "limit": "500", "offset": "0"}],
+                )
+                # District comes from the API's read-time derivation, not the empty raw column
+                self.assertEqual(store.get_events_by_ids([9001])[9001].district, "南山区")
+                self.assertFalse(store._derived_refresh_pending)
+
+                # Source unchanged -> the freshness check is a no-op
+                self.assertIsNone(await store.ensure_fresh(min_interval=0))
+
+                # Rust crawls a new event -> the DB file changes -> next check re-syncs incrementally
+                _add_radar_event(rdb, 9002, "测试深圳户外市集")
+                future = time.time() + 5
+                os.utime(rdb, (future, future))
+                refreshed = await store.ensure_fresh(min_interval=0)
+                self.assertEqual(refreshed["indexed"], 1)
+                self.assertEqual(store.count_docs(), 2)
+
+                # Throttled: another change inside min_interval waits for the next check
+                _add_radar_event(rdb, 9003, "测试深圳亲子活动")
+                self.assertIsNone(await store.ensure_fresh(min_interval=3600))
+                self.assertEqual(store.count_docs(), 2)
+            finally:
+                await api_client.aclose()
+                store.close()
+
+    async def test_sync_falls_back_to_raw_columns_while_radar_api_is_down(self) -> None:
+        def err_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("down", request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rdb = Path(tmp) / "radar.sqlite"
+            _make_radar_db(rdb, district="福田区")
+            store = EventIndexStore(
+                db_path=":memory:", embedding_provider=LocalHashEmbeddingProvider(dimension=64)
+            )
+            try:
+                async with httpx.AsyncClient(transport=httpx.MockTransport(err_handler)) as bad_client:
+                    stats = await store.sync_from_radar_db(
+                        rdb, radar_api_base="http://127.0.0.1:8000", http_client=bad_client
+                    )
+                self.assertEqual(stats["indexed"], 1)
+                self.assertEqual(store.get_events_by_ids([9001])[9001].district, "福田区")
+
+                # Usable, but flagged as missing derived fields so the next freshness check retries
+                self.assertTrue(store._derived_refresh_pending)
+                store._radar_api_base = None  # retry without the API to keep this test offline
+                with patch.object(
+                    store, "sync_from_radar_db", wraps=store.sync_from_radar_db
+                ) as resync:
+                    self.assertIsNotNone(await store.ensure_fresh(min_interval=0))
+                self.assertEqual(resync.call_count, 1)
+                self.assertFalse(store._derived_refresh_pending)
+            finally:
+                store.close()
 
     async def test_sqlite_vec_fts5_incremental_sync_and_radar_db(self) -> None:
         store = EventIndexStore(

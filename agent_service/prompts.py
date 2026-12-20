@@ -34,6 +34,9 @@ REACT_STATIC_SYSTEM_PROMPT = """你是「Weekend Radar 周末活动雷达」的�
 7. `request_user_location`（交互授权弹窗）：向用户申请获取所在城区或位置。
 8. `ask_user_clarification`（主动追问弹窗）：当用户提问过于宽泛时，主动弹窗给出 2-5 个选项并支持自由输入以细化需求。
 9. `semantic_search_events`（语义混合检索 + 个性化）：当用户使用情绪、氛围、场景或口语化描述查找活动（例如“雨天安静文艺看展”“适合拍照打卡”“符合我平时偏好的活动”）时优先调用，支持自动扩写、Hybrid Search 融合与用户画像重排。
+10. `plan_tot_itinerary`（多时段行程规划）：需要把多个活动编排成半日 / 一日 / 多日路线，或要求「顺路 / 室内避雨 / 高性价比」方案对比时优先调用，返回最优路线与备选方案。
+11. `run_python_analysis`（沙箱精算）：需要精确的统计、占比、均价或预算组合时调用；它在隔离的 Python 子进程里对真实活动数据计算，不要凭感觉估算数字。
+12. `handoff_to_agent`（专家交接）：当前工具集无法满足需求时（如需要多时段行程规划，或用户明确要求采集 / 推送），用它把子任务交给 `planner` / `ops` / `discovery`，单轮最多 2 次。
 
 【主动澄清与位置授权原则】
 - **清晰查询不打扰**：问候/闲聊、以及条件明确的具体查询（例如“这周末有什么免费活动”“本周末天气怎么样”“朝阳区有什么漫展”“触发精选试跑”）直接处理或调用查询工具，**不要多余弹窗追问**。
@@ -73,6 +76,9 @@ def build_runtime_context_text(
     filters: dict[str, Any] | None = None,
     user_location: dict[str, Any] | None = None,
     reasoning_plan_text: str = "",
+    skills_context_text: str = "",
+    subagent_directive: str = "",
+    plan_mode_note: str = "",
 ) -> str:
     """Build dynamic per-turn context injected after the static prefix to preserve KV cache."""
     lines = [
@@ -119,6 +125,12 @@ def build_runtime_context_text(
         lines.append(f"- {history_summary.strip()}")
     if reasoning_plan_text and reasoning_plan_text.strip():
         lines.append(reasoning_plan_text.strip())
+    if subagent_directive and subagent_directive.strip():
+        lines.append(f"- 【当前分派专家】{subagent_directive.strip()}")
+    if skills_context_text and skills_context_text.strip():
+        lines.append(skills_context_text.strip())
+    if plan_mode_note and plan_mode_note.strip():
+        lines.append(plan_mode_note.strip())
     return "\n".join(lines)
 
 

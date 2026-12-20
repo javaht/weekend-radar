@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from langchain_core.messages import ToolMessage
@@ -183,6 +184,7 @@ def handle_human_approval_resume(
     edited_args = resume_data.get("edited_args")
     comment = resume_data.get("comment")
     resumed_trace_id = str(resume_data.get("trace_id") or "").strip()
+    resumed_at = float(resume_data.get("resumed_at") or time.monotonic())
 
     pending = list(state.get("pending_tool_calls") or [])
     tc = pending[0]
@@ -235,7 +237,12 @@ def handle_human_approval_resume(
             approval_status=approval_status,
             defer_note="已处理位置授权，请结合最新位置重新调用工具。",
             resumed_trace_id=resumed_trace_id,
-            extra_updates={"user_location": updated_loc},
+            extra_updates={
+                "user_location": updated_loc,
+                "started_at": resumed_at,
+                "stop_reason": "",
+                "early_stop_note": "",
+            },
         )
 
     if intr_kind == "clarification":
@@ -284,6 +291,11 @@ def handle_human_approval_resume(
             approval_status=approval_status,
             defer_note="用户已反馈补充需求，请结合新需求重新选择或调用工具。",
             resumed_trace_id=resumed_trace_id,
+            extra_updates={
+                "started_at": resumed_at,
+                "stop_reason": "",
+                "early_stop_note": "",
+            },
         )
 
     if decision in ("approve", "edit"):
@@ -304,6 +316,9 @@ def handle_human_approval_resume(
             "pending_tool_calls": pending[1:],
             "approved_args": effective_args,
             "approval_status": approval_status,
+            "started_at": resumed_at,
+            "stop_reason": "",
+            "early_stop_note": "",
         }
         if resumed_trace_id:
             out_exec["trace_id"] = resumed_trace_id
@@ -359,6 +374,9 @@ def handle_human_approval_resume(
         "interrupt_payload": None,
         "approved_args": None,
         "approval_status": None,
+        "started_at": resumed_at,
+        "stop_reason": "",
+        "early_stop_note": "",
     }
     if resumed_trace_id:
         out_rej["trace_id"] = resumed_trace_id

@@ -3,6 +3,7 @@ from __future__ import annotations
 from .agentic_rag import AgenticRAGPipeline, grade_retrieval, rewrite_query
 from .embeddings import (
     EmbeddingProvider,
+    EmbeddingUnavailableError,
     LocalHashEmbeddingProvider,
     OpenAICompatibleEmbeddingProvider,
     build_event_document,
@@ -27,6 +28,7 @@ __all__ = [
     "AgenticRAGPipeline",
     "CrossEncoderAPIReranker",
     "EmbeddingProvider",
+    "EmbeddingUnavailableError",
     "EventGraphStore",
     "EventIndexStore",
     "HeuristicMultiFactorReranker",

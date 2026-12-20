@@ -16,3 +16,4 @@ web/dist/
 data/*cookie*.txt
 __pycache__/
 *.py[cod]
+.mimosa/

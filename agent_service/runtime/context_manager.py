@@ -121,6 +121,9 @@ def build_initial_messages(
     user_location: dict[str, Any] | None = None,
     max_history_tokens: int = 2200,
     reasoning_plan_text: str = "",
+    skills_context_text: str = "",
+    subagent_directive: str = "",
+    plan_mode_note: str = "",
 ) -> list[BaseMessage]:
     """Assemble KV-cache friendly messages: static SystemMessage first, dynamic context last."""
     kept_history, history_summary = build_budgeted_history(
@@ -138,6 +141,9 @@ def build_initial_messages(
         filters=filters,
         user_location=user_location,
         reasoning_plan_text=reasoning_plan_text,
+        skills_context_text=skills_context_text,
+        subagent_directive=subagent_directive,
+        plan_mode_note=plan_mode_note,
     )
     current_human = HumanMessage(
         content=f"{runtime_ctx}\n\n【用户消息】\n{user_input.strip()}"

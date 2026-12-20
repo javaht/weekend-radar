@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Optional
 
 import aiosqlite
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from langchain_core.tools import BaseTool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 from .config import (
@@ -41,6 +45,7 @@ from .mcp_server import WeekendRadarMCPServer
 from .memory import create_memory_backend
 from .retrieval import (
     AgenticRAGPipeline,
+    EmbeddingUnavailableError,
     EventGraphStore,
     EventIndexStore,
     HyDEGenerator,
@@ -59,9 +64,13 @@ from .schemas import (
     LocationResolveRequest,
     RetrievalSearchRequest,
 )
+from .a2a import A2ATaskStore, WeekendRadarA2AServer
 from .runtime.tracing import TraceStore
+from .skills import SkillRegistry
 from .tools.cache import ReadOnlyToolCache
 from .tools.registry import build_radar_tools
+
+logger = logging.getLogger(__name__)
 
 
 def _build_hyde_llm_factory(root: Path):
@@ -91,6 +100,12 @@ async def lifespan(app: FastAPI):
     app.state.trace_store = TraceStore()
     app.state.profile_store = UserProfileStore()
     app.state.resilience = ResilienceRegistry()
+    app.state.skill_registry = SkillRegistry(skills_dir=root / "skills")
+    app.state.a2a_task_store = A2ATaskStore()
+    app.state.a2a_server = WeekendRadarA2AServer(
+        task_store=app.state.a2a_task_store,
+        skill_registry=app.state.skill_registry,
+    )
     app.state.project_root = root
     app.state.embedding_provider = create_embedding_provider(
         project_root=root,
@@ -111,22 +126,26 @@ async def lifespan(app: FastAPI):
         hyde_generator=app.state.hyde_generator,
         graph_store=app.state.graph_store,
     )
+    radar_api_base = load_agent_settings(project_root=root).radar_api_base
     app.state.mcp_server = WeekendRadarMCPServer(
         event_index=app.state.event_index,
         graph_store=app.state.graph_store,
         rag_pipeline=app.state.rag_pipeline,
-        radar_api_base=load_agent_settings(project_root=root).radar_api_base,
+        radar_api_base=radar_api_base,
         project_root=root,
     )
     try:
-        await app.state.event_index.sync_from_radar_db(root / "data" / "radar.sqlite")
+        await app.state.event_index.sync_from_radar_db(
+            root / "data" / "radar.sqlite", radar_api_base=radar_api_base
+        )
         if (
             app.state.event_index.count_docs() > 0
             and app.state.graph_store.stats().get("nodes", 0) == 0
         ):
             app.state.graph_store.rebuild_from_index()
     except Exception:
-        pass
+        # 索引没建起来服务照常启动，但语义检索会退化为关键词接口——必须留痕
+        logger.exception("启动时同步检索索引失败，语义检索将回退到关键词接口")
     try:
         yield
     finally:
@@ -136,6 +155,7 @@ async def lifespan(app: FastAPI):
             "trace_store",
             "profile_store",
             "event_index",
+            "a2a_task_store",
         ):
             st = getattr(app.state, store_name, None)
             if st is not None and hasattr(st, "close"):
@@ -224,6 +244,104 @@ def _enforce_rate_limit(request: Request, user_id: str = "") -> None:
         )
 
 
+@dataclass(frozen=True)
+class _RequestRuntime:
+    """Per-request LLM client and tool set; cross-request stores stay on app.state."""
+
+    settings: AgentSettings
+    llm: Any
+    tools: list[BaseTool]
+
+
+def _build_request_runtime(
+    request: Request,
+    *,
+    settings: Optional[AgentSettings] = None,
+    user_id: str = "default",
+) -> _RequestRuntime:
+    """Assemble the LLM client and tools for one request.
+
+    Tools close over user_id / write_token, so they are rebuilt per request — including on resume,
+    where user_id has to come from the checkpoint (see _resume_user_id) or personalization resets
+    to the default user.
+    """
+    settings = settings or load_agent_settings()
+    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
+    tools = build_radar_tools(
+        settings.radar_api_base,
+        write_token=_extract_write_token(request),
+        rag_pipeline=request.app.state.rag_pipeline,
+        user_id=user_id,
+        circuit_breaker=resilience.get_breaker("radar_api") if resilience else None,
+    )
+    return _RequestRuntime(settings=settings, llm=create_chat_model(settings), tools=tools)
+
+
+def _require_runtime(request: Request, *, user_id: str = "default") -> _RequestRuntime:
+    """_build_request_runtime for non-streaming entry points, which answer 400 without an API key."""
+    settings = load_agent_settings()
+    if settings.needs_api_key:
+        raise HTTPException(status_code=400, detail=_missing_key_message(settings))
+    return _build_request_runtime(request, settings=settings, user_id=user_id)
+
+
+def _chat_run_kwargs(
+    request: Request, rt: _RequestRuntime, *, user_role: Optional[str] = None
+) -> dict[str, Any]:
+    """Run arguments shared by every entry point that starts a chat run."""
+    st = request.app.state
+    return {
+        "llm": rt.llm,
+        "tools": rt.tools,
+        "checkpointer": st.checkpointer,
+        "max_steps": rt.settings.max_steps,
+        "token_budget": rt.settings.token_budget,
+        "max_wall_time": rt.settings.max_wall_time,
+        "context_max_tokens": rt.settings.context_max_tokens,
+        "tool_cache": st.tool_cache,
+        "memory_backend": st.memory_backend,
+        "idempotency_store": st.idempotency_store,
+        "trace_store": st.trace_store,
+        "profile_store": st.profile_store,
+        "user_role": user_role,
+        "skill_registry": st.skill_registry,
+    }
+
+
+def _resume_run_kwargs(request: Request, rt: _RequestRuntime) -> dict[str, Any]:
+    """Run arguments shared by every entry point that resumes an interrupted run."""
+    st = request.app.state
+    return {
+        "llm": rt.llm,
+        "tools": rt.tools,
+        "checkpointer": st.checkpointer,
+        "tool_cache": st.tool_cache,
+        "memory_backend": st.memory_backend,
+        "idempotency_store": st.idempotency_store,
+        "trace_store": st.trace_store,
+        "profile_store": st.profile_store,
+        "skill_registry": st.skill_registry,
+    }
+
+
+async def _resume_user_id(request: Request, run_id: str) -> str:
+    """User who started the run, read from its checkpoint; personalization must follow them on resume."""
+    try:
+        state = await get_graph_run_state(request.app.state.checkpointer, run_id)
+    except Exception:
+        logger.warning("读取暂停会话的 user_id 失败，恢复后按 default 用户处理", exc_info=True)
+        return "default"
+    return str((state or {}).get("user_id") or "default")
+
+
+async def _sync_index_safely(index: Any, radar_db: Path, radar_api_base: str) -> None:
+    """Background index sync after an embedding config change; failures must still surface in logs."""
+    try:
+        await index.sync_from_radar_db(radar_db, radar_api_base=radar_api_base)
+    except Exception:
+        logger.exception("后台同步检索索引失败")
+
+
 @app.get("/api/agent/health")
 async def health(request: Request) -> dict:
     settings = load_agent_settings()
@@ -260,7 +378,19 @@ async def health(request: Request) -> dict:
             "adaptive_cot_reasoning",
             "tot_itinerary_planner",
             "plan_and_execute",
+            "multi_agent_supervisor",
+            "subagent_handoff",
+            "dynamic_skills",
+            "sandbox_code_execution",
+            "a2a_protocol",
+            "interactive_plan_mode",
         ],
+        "subagents": ["discovery", "planner", "ops"],
+        "skills_count": (
+            len(request.app.state.skill_registry.list_skills())
+            if getattr(request.app.state, "skill_registry", None) is not None
+            else 0
+        ),
         "memory_backend": mem_backend.backend_name() if mem_backend else "sqlite",
         "index_docs": event_index.count_docs() if event_index else 0,
         "graph_stats": graph_store.stats() if graph_store is not None else {"nodes": 0, "edges": 0},
@@ -298,7 +428,13 @@ async def sync_retrieval_index(request: Request) -> dict:
     root = Path(__file__).resolve().parent.parent
     index: EventIndexStore = request.app.state.event_index
     graph_store: Optional[EventGraphStore] = getattr(request.app.state, "graph_store", None)
-    stats = await index.sync_from_radar_db(root / "data" / "radar.sqlite")
+    try:
+        stats = await index.sync_from_radar_db(
+            root / "data" / "radar.sqlite",
+            radar_api_base=load_agent_settings(project_root=root).radar_api_base,
+        )
+    except EmbeddingUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=f"检索索引同步失败：{exc}")
     if graph_store is not None and index.count_docs() > 0 and graph_store.stats().get("nodes", 0) == 0:
         graph_store.rebuild_from_index()
     return {
@@ -397,8 +533,6 @@ async def reveal_embedding_secret(request: Request) -> dict:
 async def update_embedding_config(
     req: EmbeddingConfigUpdateRequest, request: Request
 ) -> dict:
-    import asyncio
-
     _require_permission(request, "embedding:write")
     root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
     prev_provider = getattr(request.app.state, "embedding_provider", None)
@@ -454,12 +588,21 @@ async def update_embedding_config(
             request.app.state.mcp_server.event_index = active_index
             request.app.state.mcp_server.graph_store = new_graph
             request.app.state.mcp_server.rag_pipeline = request.app.state.rag_pipeline
+        radar_api_base = load_agent_settings(project_root=root).radar_api_base
         if req.resync:
-            sync_stats = await active_index.sync_from_radar_db(radar_db)
+            try:
+                sync_stats = await active_index.sync_from_radar_db(
+                    radar_db, radar_api_base=radar_api_base
+                )
+            except EmbeddingUnavailableError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Embedding 配置已保存，但新向量模型调用失败、索引未重建：{exc}",
+                )
             if active_index.count_docs() > 0 and new_graph.stats().get("nodes", 0) == 0:
                 new_graph.rebuild_from_index()
         else:
-            asyncio.create_task(active_index.sync_from_radar_db(radar_db))
+            asyncio.create_task(_sync_index_safely(active_index, radar_db, radar_api_base))
     else:
         active_index = getattr(request.app.state, "event_index", None)
 
@@ -557,6 +700,104 @@ async def mcp_http_endpoint(request: Request) -> Response:
     return JSONResponse(content=resp)
 
 
+@app.get("/api/agent/skills")
+async def list_agent_skills(request: Request, include_body: bool = False) -> dict:
+    _require_permission(request, "skills:read")
+    reg: SkillRegistry = request.app.state.skill_registry
+    items = reg.list_skills(include_body=include_body)
+    return {"ok": True, "skills_dir": str(reg.skills_dir), "count": len(items), "items": items}
+
+
+@app.post("/api/agent/skills/reload")
+async def reload_agent_skills(request: Request) -> dict:
+    _require_permission(request, "skills:write")
+    reg: SkillRegistry = request.app.state.skill_registry
+    count = reg.reload()
+    return {"ok": True, "count": count, "items": reg.list_skills()}
+
+
+@app.put("/api/agent/skills/{skill_name}")
+async def update_agent_skill(skill_name: str, request: Request) -> dict:
+    _require_permission(request, "skills:write")
+    body = await request.json()
+    enabled = bool(body.get("enabled", True))
+    reg: SkillRegistry = request.app.state.skill_registry
+    spec = reg.set_enabled(skill_name, enabled)
+    if spec is None:
+        raise HTTPException(status_code=404, detail=f"未找到技能：{skill_name}")
+    return {"ok": True, "skill": spec.to_dict()}
+
+
+@app.get("/.well-known/agent.json")
+@app.get("/.well-known/agent-card.json")
+async def a2a_agent_card(request: Request) -> dict:
+    a2a_srv: WeekendRadarA2AServer = request.app.state.a2a_server
+    base_url = str(request.base_url).rstrip("/")
+    return a2a_srv.build_agent_card(base_url)
+
+
+@app.get("/api/agent/a2a/info")
+async def a2a_info(request: Request) -> dict:
+    a2a_srv: WeekendRadarA2AServer = request.app.state.a2a_server
+    base_url = str(request.base_url).rstrip("/")
+    return {
+        "ok": True,
+        "agent_card_url": f"{base_url}/.well-known/agent.json",
+        "rpc_url": f"{base_url}/a2a",
+        "task_count": a2a_srv.task_store.count_tasks(),
+        "card": a2a_srv.build_agent_card(base_url),
+    }
+
+
+@app.post("/a2a")
+async def a2a_rpc_endpoint(request: Request) -> Response:
+    _require_permission(request, "a2a:use")
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(
+            status_code=400,
+            content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
+        )
+
+    a2a_srv: WeekendRadarA2AServer = request.app.state.a2a_server
+    role = _get_role(request, None)
+
+    async def _run_chat(chat_req: AgentChatRequest) -> AgentSyncResponse:
+        rt = _require_runtime(request, user_id=chat_req.context.userId or "a2a-client")
+        return await run_graph_sync(chat_req, **_chat_run_kwargs(request, rt, user_role=role))
+
+    async def _resume(resume_req: AgentResumeRequest) -> AgentSyncResponse:
+        rt = _require_runtime(
+            request, user_id=await _resume_user_id(request, resume_req.run_id)
+        )
+        return await resume_graph_sync(resume_req, **_resume_run_kwargs(request, rt))
+
+    if isinstance(body, dict) and body.get("method") == "message/stream":
+        async def _a2a_sse() -> AsyncGenerator[str, None]:
+            async for ev in a2a_srv.stream_jsonrpc(
+                body, run_chat_fn=_run_chat, resume_fn=_resume
+            ):
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _a2a_sse(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    resp = await a2a_srv.handle_jsonrpc(
+        body, run_chat_fn=_run_chat, resume_fn=_resume
+    )
+    if resp is None:
+        return Response(status_code=204)
+    return JSONResponse(content=resp)
+
+
 @app.get("/api/agent/runs/{run_id}")
 async def get_run_checkpoint(run_id: str, request: Request) -> dict:
     state = await get_graph_run_state(request.app.state.checkpointer, run_id)
@@ -618,18 +859,7 @@ async def get_agent_trace(trace_id: str, request: Request) -> dict:
 async def chat_stream(req: AgentChatRequest, request: Request) -> StreamingResponse:
     _enforce_rate_limit(request, req.context.userId or "")
     role = _get_role(request, req.context.userRole)
-    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
-    radar_breaker = resilience.get_breaker("radar_api") if resilience else None
-
     settings = load_agent_settings()
-    write_token = _extract_write_token(request)
-    checkpointer = request.app.state.checkpointer
-    tool_cache = request.app.state.tool_cache
-    memory_backend = request.app.state.memory_backend
-    idempotency_store = request.app.state.idempotency_store
-    trace_store = request.app.state.trace_store
-    profile_store = request.app.state.profile_store
-    rag_pipeline = request.app.state.rag_pipeline
 
     async def event_generator() -> AsyncGenerator[str, None]:
         if settings.needs_api_key:
@@ -637,31 +867,11 @@ async def chat_stream(req: AgentChatRequest, request: Request) -> StreamingRespo
             yield _format_sse("done", {"type": "done"})
             return
 
-        llm = create_chat_model(settings)
-        tools = build_radar_tools(
-            settings.radar_api_base,
-            write_token=write_token,
-            rag_pipeline=rag_pipeline,
-            user_id=req.context.userId or "default",
-            circuit_breaker=radar_breaker,
+        rt = _build_request_runtime(
+            request, settings=settings, user_id=req.context.userId or "default"
         )
         try:
-            async for ev in run_graph_stream(
-                req,
-                llm=llm,
-                tools=tools,
-                checkpointer=checkpointer,
-                max_steps=settings.max_steps,
-                token_budget=settings.token_budget,
-                max_wall_time=settings.max_wall_time,
-                context_max_tokens=settings.context_max_tokens,
-                tool_cache=tool_cache,
-                memory_backend=memory_backend,
-                idempotency_store=idempotency_store,
-                trace_store=trace_store,
-                profile_store=profile_store,
-                user_role=role,
-            ):
+            async for ev in run_graph_stream(req, **_chat_run_kwargs(request, rt, user_role=role)):
                 ev_type = str(ev.get("type") or "message")
                 yield _format_sse(ev_type, ev)
         except Exception as exc:
@@ -683,36 +893,9 @@ async def chat_stream(req: AgentChatRequest, request: Request) -> StreamingRespo
 async def chat_sync(req: AgentChatRequest, request: Request) -> AgentSyncResponse:
     _enforce_rate_limit(request, req.context.userId or "")
     role = _get_role(request, req.context.userRole)
-    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
-    radar_breaker = resilience.get_breaker("radar_api") if resilience else None
-    settings = load_agent_settings()
-    if settings.needs_api_key:
-        raise HTTPException(status_code=400, detail=_missing_key_message(settings))
-    llm = create_chat_model(settings)
-    tools = build_radar_tools(
-        settings.radar_api_base,
-        write_token=_extract_write_token(request),
-        rag_pipeline=request.app.state.rag_pipeline,
-        user_id=req.context.userId or "default",
-        circuit_breaker=radar_breaker,
-    )
+    rt = _require_runtime(request, user_id=req.context.userId or "default")
     try:
-        return await run_graph_sync(
-            req,
-            llm=llm,
-            tools=tools,
-            checkpointer=request.app.state.checkpointer,
-            max_steps=settings.max_steps,
-            token_budget=settings.token_budget,
-            max_wall_time=settings.max_wall_time,
-            context_max_tokens=settings.context_max_tokens,
-            tool_cache=request.app.state.tool_cache,
-            memory_backend=request.app.state.memory_backend,
-            idempotency_store=request.app.state.idempotency_store,
-            trace_store=request.app.state.trace_store,
-            profile_store=request.app.state.profile_store,
-            user_role=role,
-        )
+        return await run_graph_sync(req, **_chat_run_kwargs(request, rt, user_role=role))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=_format_agent_error(exc))
 
@@ -720,22 +903,11 @@ async def chat_sync(req: AgentChatRequest, request: Request) -> AgentSyncRespons
 @app.post("/api/agent/resume")
 async def resume_stream(resume_req: AgentResumeRequest, request: Request) -> StreamingResponse:
     _enforce_rate_limit(request, "")
-    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
-    radar_breaker = resilience.get_breaker("radar_api") if resilience else None
     settings = load_agent_settings()
-    write_token = _extract_write_token(request)
     if not resume_req.idempotencyKey:
         hdr_key = (request.headers.get("idempotency-key") or "").strip()
         if hdr_key:
             resume_req.idempotencyKey = hdr_key
-
-    checkpointer = request.app.state.checkpointer
-    tool_cache = request.app.state.tool_cache
-    memory_backend = request.app.state.memory_backend
-    idempotency_store = request.app.state.idempotency_store
-    trace_store = request.app.state.trace_store
-    profile_store = request.app.state.profile_store
-    rag_pipeline = request.app.state.rag_pipeline
 
     async def event_generator() -> AsyncGenerator[str, None]:
         if settings.needs_api_key:
@@ -743,25 +915,13 @@ async def resume_stream(resume_req: AgentResumeRequest, request: Request) -> Str
             yield _format_sse("done", {"type": "done"})
             return
 
-        llm = create_chat_model(settings)
-        tools = build_radar_tools(
-            settings.radar_api_base,
-            write_token=write_token,
-            rag_pipeline=rag_pipeline,
-            circuit_breaker=radar_breaker,
+        rt = _build_request_runtime(
+            request,
+            settings=settings,
+            user_id=await _resume_user_id(request, resume_req.run_id),
         )
         try:
-            async for ev in resume_graph_stream(
-                resume_req,
-                llm=llm,
-                tools=tools,
-                checkpointer=checkpointer,
-                tool_cache=tool_cache,
-                memory_backend=memory_backend,
-                idempotency_store=idempotency_store,
-                trace_store=trace_store,
-                profile_store=profile_store,
-            ):
+            async for ev in resume_graph_stream(resume_req, **_resume_run_kwargs(request, rt)):
                 ev_type = str(ev.get("type") or "message")
                 yield _format_sse(ev_type, ev)
         except Exception as exc:
@@ -782,8 +942,6 @@ async def resume_stream(resume_req: AgentResumeRequest, request: Request) -> Str
 @app.post("/api/agent/resume/sync", response_model=AgentSyncResponse)
 async def resume_sync(resume_req: AgentResumeRequest, request: Request) -> AgentSyncResponse:
     _enforce_rate_limit(request, "")
-    resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
-    radar_breaker = resilience.get_breaker("radar_api") if resilience else None
     settings = load_agent_settings()
     if settings.needs_api_key:
         raise HTTPException(status_code=400, detail=_missing_key_message(settings))
@@ -791,24 +949,12 @@ async def resume_sync(resume_req: AgentResumeRequest, request: Request) -> Agent
         hdr_key = (request.headers.get("idempotency-key") or "").strip()
         if hdr_key:
             resume_req.idempotencyKey = hdr_key
-    llm = create_chat_model(settings)
-    tools = build_radar_tools(
-        settings.radar_api_base,
-        write_token=_extract_write_token(request),
-        rag_pipeline=request.app.state.rag_pipeline,
-        circuit_breaker=radar_breaker,
+    rt = _build_request_runtime(
+        request,
+        settings=settings,
+        user_id=await _resume_user_id(request, resume_req.run_id),
     )
     try:
-        return await resume_graph_sync(
-            resume_req,
-            llm=llm,
-            tools=tools,
-            checkpointer=request.app.state.checkpointer,
-            tool_cache=request.app.state.tool_cache,
-            memory_backend=request.app.state.memory_backend,
-            idempotency_store=request.app.state.idempotency_store,
-            trace_store=request.app.state.trace_store,
-            profile_store=request.app.state.profile_store,
-        )
+        return await resume_graph_sync(resume_req, **_resume_run_kwargs(request, rt))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=_format_agent_error(exc))

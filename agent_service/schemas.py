@@ -7,7 +7,9 @@ from pydantic import BaseModel, Field
 PolicyAction = Literal["allow", "deny", "require_approval"]
 RiskLevel = Literal["low", "medium", "high"]
 ApprovalStatus = Literal["approved", "edited", "rejected"]
-InterruptKind = Literal["tool_approval", "clarification", "location_request"]
+InterruptKind = Literal[
+    "tool_approval", "clarification", "location_request", "plan_approval"
+]
 
 
 class UserLocation(BaseModel):
@@ -69,6 +71,8 @@ class AgentChatContext(BaseModel):
     userRole: Optional[Literal["viewer", "operator", "admin"]] = None
     sessionId: Optional[str] = None
     userLocation: Optional[UserLocation] = None
+    planMode: bool = False
+    activeSkills: Optional[list[str]] = None
 
 
 class AgentChatRequest(BaseModel):
@@ -76,6 +80,7 @@ class AgentChatRequest(BaseModel):
     history: list[ChatHistoryItem] = Field(default_factory=list)
     context: AgentChatContext = Field(default_factory=AgentChatContext)
     clientRequestId: Optional[str] = None
+    plan_mode: Optional[bool] = None
 
 
 class RecommendedEvent(BaseModel):
@@ -141,6 +146,27 @@ class LocationRequestPayload(BaseModel):
     suggested_districts: list[str] = Field(default_factory=list)
 
 
+class PlanStepItem(BaseModel):
+    id: int
+    title: str
+    tool: Optional[str] = None
+    read_only: bool = True
+    status: str = "pending"
+
+
+class PlanApprovalPayload(BaseModel):
+    title: str = "执行计划草案"
+    summary: str = ""
+    revision: int = 1
+    assigned_agent: str = "discovery"
+    assigned_agent_label: str = "活动发现专家"
+    matched_skills: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    estimated_tools: list[str] = Field(default_factory=list)
+    has_side_effects: bool = False
+    steps: list[PlanStepItem] = Field(default_factory=list)
+
+
 class InterruptPayload(BaseModel):
     run_id: str
     step: int
@@ -152,11 +178,21 @@ class InterruptPayload(BaseModel):
     editable_fields: list[str] = Field(default_factory=list)
     clarification: Optional[ClarificationPayload] = None
     location_prompt: Optional[LocationRequestPayload] = None
+    plan_approval: Optional[PlanApprovalPayload] = None
 
 
 class AgentResumeRequest(BaseModel):
     run_id: str = Field(..., min_length=1)
-    decision: Literal["approve", "edit", "reject", "clarify", "provide_location"]
+    decision: Literal[
+        "approve",
+        "edit",
+        "reject",
+        "clarify",
+        "provide_location",
+        "approve_plan",
+        "revise_plan",
+        "cancel_plan",
+    ]
     edited_args: Optional[dict[str, Any]] = None
     comment: Optional[str] = None
     selected_options: Optional[list[str]] = None
@@ -177,3 +213,7 @@ class AgentSyncResponse(BaseModel):
     run_id: str = ""
     trace_id: str = ""
     recalled_memories: int = 0
+    active_agent: str = ""
+    active_agent_label: str = ""
+    matched_skills: list[str] = Field(default_factory=list)
+    handoff_history: list[dict[str, Any]] = Field(default_factory=list)

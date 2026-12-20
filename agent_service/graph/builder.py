@@ -10,6 +10,7 @@ from ..retrieval.personalization import UserProfileStore
 from ..runtime.idempotency import IdempotencyStore
 from ..runtime.loop_controls import TokenBudget, extract_tool_defaults
 from ..runtime.tracing import RunTracer
+from ..skills import SkillRegistry
 from ..tools.cache import ReadOnlyToolCache
 from .nodes import (
     make_agent_node,
@@ -17,13 +18,30 @@ from .nodes import (
     make_finalize_node,
     make_human_approval_node,
     make_input_guard_node,
+    make_plan_review_node,
     make_policy_gate_node,
+    make_supervisor_node,
 )
 from .state import AgentGraphState
 
 
 def route_after_input(state: AgentGraphState) -> str:
-    return "end" if state.get("blocked") else "agent"
+    return "end" if state.get("blocked") else "supervisor"
+
+
+def route_after_supervisor(state: AgentGraphState) -> str:
+    if state.get("plan_mode") and not state.get("plan_approved"):
+        return "plan_review"
+    return "agent"
+
+
+def route_after_plan_review(state: AgentGraphState) -> str:
+    decision = str(state.get("plan_decision") or "")
+    if decision == "approved" or state.get("plan_approved"):
+        return "agent"
+    if decision == "revise":
+        return "supervisor"
+    return "finalize"
 
 
 def route_after_agent(state: AgentGraphState) -> str:
@@ -71,8 +89,9 @@ def build_agent_graph(
     idempotency_store: Optional[IdempotencyStore] = None,
     tracer: Optional[RunTracer] = None,
     profile_store: Optional[UserProfileStore] = None,
+    skill_registry: Optional[SkillRegistry] = None,
 ):
-    """Build and compile the LangGraph StateGraph for Weekend Radar ReAct Agent."""
+    """Build and compile the LangGraph StateGraph for Weekend Radar Multi-Agent ReAct."""
     tool_list = list(tools or [])
     tool_map = {t.name: t for t in tool_list}
     tool_defaults = extract_tool_defaults(tool_list)
@@ -87,6 +106,14 @@ def build_agent_graph(
             tracer=tracer,
         ),
     )
+    builder.add_node(
+        "supervisor",
+        make_supervisor_node(
+            skill_registry=skill_registry,
+            tracer=tracer,
+        ),
+    )
+    builder.add_node("plan_review", make_plan_review_node())
     builder.add_node(
         "agent",
         make_agent_node(llm=llm, tool_list=tool_list, tracer=tracer),
@@ -120,7 +147,17 @@ def build_agent_graph(
     builder.add_conditional_edges(
         "input_guard",
         route_after_input,
-        {"end": END, "agent": "agent"},
+        {"end": END, "supervisor": "supervisor"},
+    )
+    builder.add_conditional_edges(
+        "supervisor",
+        route_after_supervisor,
+        {"plan_review": "plan_review", "agent": "agent"},
+    )
+    builder.add_conditional_edges(
+        "plan_review",
+        route_after_plan_review,
+        {"agent": "agent", "supervisor": "supervisor", "finalize": "finalize"},
     )
     builder.add_conditional_edges(
         "agent",

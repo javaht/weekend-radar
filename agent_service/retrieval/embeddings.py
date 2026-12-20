@@ -211,8 +211,21 @@ def _infer_default_dim(model: str) -> int:
     return 1536
 
 
+class EmbeddingUnavailableError(RuntimeError):
+    """Remote embedding call failed or its circuit breaker is open.
+
+    Raised instead of silently substituting vectors from another space: a same-dimension hash vector
+    is not comparable with the indexed ones, so callers must degrade (e.g. BM25-only retrieval) or
+    abort the write rather than mix spaces.
+    """
+
+
 class OpenAICompatibleEmbeddingProvider:
-    """OpenAI-compatible /v1/embeddings provider with batching and automatic LocalHash fallback."""
+    """OpenAI-compatible /v1/embeddings provider with batching.
+
+    Raises EmbeddingUnavailableError when the remote service fails or its breaker is open; the
+    caller decides how to degrade.
+    """
 
     def __init__(
         self,
@@ -224,7 +237,6 @@ class OpenAICompatibleEmbeddingProvider:
         timeout: float = 20.0,
         batch_size: int = 32,
         client: Optional[httpx.AsyncClient] = None,
-        fallback: Optional[LocalHashEmbeddingProvider] = None,
         circuit_breaker: Optional[Any] = None,
     ) -> None:
         self._base_url = normalize_embedding_base_url(base_url)
@@ -235,7 +247,6 @@ class OpenAICompatibleEmbeddingProvider:
         self._batch_size = max(1, min(64, int(batch_size)))
         self._explicit_dimension = dimension
         self.dimension = int(dimension or _infer_default_dim(self._model))
-        self._fallback = fallback or LocalHashEmbeddingProvider(dimension=self.dimension)
         self._circuit_breaker = circuit_breaker
         self.provider_name = f"openai-compatible:{self._model}"
 
@@ -291,18 +302,20 @@ class OpenAICompatibleEmbeddingProvider:
         if not texts:
             return []
         if self._circuit_breaker is not None and not self._circuit_breaker.allow_request():
-            self._fallback = LocalHashEmbeddingProvider(dimension=self.dimension)
-            return await self._fallback.embed_texts(texts)
+            raise EmbeddingUnavailableError(
+                f"embedding 熔断器处于 open 状态，暂不请求模型 {self._model}"
+            )
         try:
             vectors = await self._call_remote(texts)
             if self._circuit_breaker is not None:
                 self._circuit_breaker.record_success()
             return vectors
-        except Exception:
+        except Exception as exc:
             if self._circuit_breaker is not None:
                 self._circuit_breaker.record_failure()
-            self._fallback = LocalHashEmbeddingProvider(dimension=self.dimension)
-            return await self._fallback.embed_texts(texts)
+            raise EmbeddingUnavailableError(
+                f"远端 embedding 调用失败（模型 {self._model}）：{exc}"
+            ) from exc
 
     async def embed_query(self, text: str) -> list[float]:
         vecs = await self.embed_texts([text])

@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import aiosqlite
 import httpx
+from fastapi.testclient import TestClient
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -23,6 +26,7 @@ from langchain_core.tools import tool
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
+from agent_service import server as agent_server
 from agent_service.config import load_agent_settings, normalize_openai_base_url
 from agent_service.runtime.context_manager import (
     build_initial_messages,
@@ -36,7 +40,14 @@ from agent_service.graph import (
     run_graph_sync,
 )
 from agent_service.runtime.guardrails import sanitize_structured_answer
-from agent_service.runtime.loop_controls import estimate_tokens
+from agent_service.runtime.loop_controls import (
+    ConvergenceTracker,
+    build_partial_result,
+    compress_observation,
+    estimate_tokens,
+    extract_observation_fingerprints,
+    is_converging,
+)
 from agent_service.prompts import REACT_STATIC_SYSTEM_PROMPT
 from agent_service.schemas import (
     AgentChatContext,
@@ -273,10 +284,12 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
                 events.append(ev)
 
         ev_types = [e["type"] for e in events]
+        core_types = [t for t in ev_types if t not in ("skills", "agent_route")]
         self.assertEqual(
-            ev_types,
+            core_types,
             ["status", "tool_start", "tool_end", "status", "status", "answer", "done"],
         )
+        self.assertIn("agent_route", ev_types)
         answer_ev = next(e for e in events if e["type"] == "answer")
         self.assertEqual(answer_ev["data"]["summary"], expected.summary)
         self.assertEqual(len(answer_ev["data"]["recommendations"]), 1)
@@ -314,6 +327,8 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(resp.trace[0].ok)
         self.assertEqual(resp.answer.summary, "已触发降级解析")
         self.assertEqual(resp.answer.follow_up_questions, ["换个城市看看？"])
+        # JSON 模式兜底拿到了完整结构化回答，仍算正常完成（降级只记事件，不改状态）
+        self.assertEqual(resp.status, "completed")
 
     async def test_greeting_after_history_skips_synthesis_and_preserves_intent(self) -> None:
         fake_llm = _FakeChatModel(
@@ -346,7 +361,9 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
             events.append(ev)
 
         ev_types = [e["type"] for e in events]
-        self.assertEqual(ev_types, ["status", "answer", "done"])
+        core_types = [t for t in ev_types if t not in ("skills", "agent_route")]
+        self.assertEqual(core_types, ["status", "answer", "done"])
+        self.assertIn("agent_route", ev_types)
         self.assertEqual(fake_llm._structured_runner.calls, [])
         answer_ev = next(e for e in events if e["type"] == "answer")
         self.assertEqual(answer_ev["trace"], [])
@@ -965,6 +982,415 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fake_llm_budget._structured_runner.calls, [])
             self.assertEqual(len(resp_budget.answer.recommendations), 1)
             self.assertEqual(resp_budget.answer.recommendations[0].name, "早停验证展览")
+
+    async def test_events_query_params_follow_radar_contract_across_tools(self) -> None:
+        # Mirrors Rust's EventsQuery (src/server/routes/events.rs): bools arrive as true/false only.
+        allowed = {
+            "city", "status", "limit", "keyword", "is_free", "district",
+            "category", "price_tier", "offset",
+        }
+        seen: list[dict[str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/events":
+                seen.append(dict(request.url.params))
+            return httpx.Response(200, json={"total": 0, "items": []})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            tools = {t.name: t for t in build_radar_tools("http://127.0.0.1:8000", client=client)}
+            await tools["search_events"].ainvoke(
+                {"city": "北京", "keyword": "漫展", "is_free": True}
+            )
+            await tools["run_python_analysis"].ainvoke(
+                {"code": "RESULT = len(EVENTS)", "city": "北京", "keyword": "漫展", "is_free": True}
+            )
+            # No rag_pipeline injected -> both fall back to the structured /api/events interface
+            await tools["semantic_search_events"].ainvoke(
+                {"query": "漫展", "city": "北京", "is_free": True}
+            )
+            await tools["plan_tot_itinerary"].ainvoke({"city": "北京", "theme": "漫展"})
+
+        self.assertEqual(len(seen), 4)
+        for params in seen:
+            self.assertTrue(set(params) <= allowed, params)
+            self.assertEqual(params["status"], "active")
+            self.assertNotIn("q", params)
+            if "is_free" in params:
+                self.assertIn(params["is_free"], ("true", "false"))
+        # run_python_analysis used to send q= / is_free=1, which Rust silently ignored or rejected
+        self.assertEqual(seen[1]["keyword"], "漫展")
+        self.assertEqual(seen[1]["is_free"], "true")
+
+    async def test_run_python_analysis_reports_upstream_error_instead_of_empty_sample(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, json={"error": "upstream down"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            tools = {t.name: t for t in build_radar_tools("http://127.0.0.1:8000", client=client)}
+            data = json.loads(
+                await tools["run_python_analysis"].ainvoke(
+                    {"code": "RESULT = len(EVENTS)", "city": "北京", "is_free": True}
+                )
+            )
+
+        # The model must see the failure, not an ok:true computed over zero events
+        self.assertFalse(data["ok"])
+        self.assertIn("error", data)
+        self.assertNotIn("result", data)
+
+    async def test_distinct_analysis_steps_are_progress_not_convergence(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "total": 2,
+                    "items": [
+                        {"id": 41, "name": "免费展览甲", "start_date": "2026-12-12",
+                         "end_date": "2026-12-13", "district": "朝阳", "venue": "馆甲",
+                         "price_text": "免费", "is_free": True, "url": "https://example.com/41"},
+                        {"id": 42, "name": "付费市集乙", "start_date": "2026-12-12",
+                         "end_date": "2026-12-13", "district": "海淀", "venue": "馆乙",
+                         "price_text": "¥80", "is_free": False, "url": "https://example.com/42"},
+                    ],
+                },
+            )
+
+        # Two sandbox steps in a row: no event lists in their output, but each result is new information
+        fake_llm = _FakeChatModel(
+            tool_responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "a1", "name": "run_python_analysis", "args": {
+                        "code": "RESULT = {'free': sum(1 for e in EVENTS if e['is_free'])}",
+                        "city": "北京",
+                    }}],
+                ),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "a2", "name": "run_python_analysis", "args": {
+                        "code": "RESULT = {'paid': sum(1 for e in EVENTS if not e['is_free'])}",
+                        "city": "北京",
+                    }}],
+                ),
+                AIMessage(content="统计完成"),
+            ],
+            structured_result=AgentStructuredAnswer(
+                summary="免费 1 场、付费 1 场。", recommendations=[]
+            ),
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            tools = build_radar_tools("http://127.0.0.1:8000", client=client)
+            resp = await run_graph_sync(
+                AgentChatRequest(
+                    message="统计北京免费活动占比",
+                    context=AgentChatContext(city="北京", activeTab="intel"),
+                ),
+                llm=fake_llm,
+                tools=tools,
+                checkpointer=MemorySaver(),
+            )
+
+        # Used to stop after the second sandbox call with converged_early ("连续 2 轮未获取到新的有效信息")
+        self.assertEqual(resp.stop_reason, "completed")
+        self.assertEqual(len(resp.trace), 2)
+        self.assertEqual(len(fake_llm.tool_call_history), 3)
+        self.assertEqual(resp.answer.summary, "免费 1 场、付费 1 场。")
+
+    def test_tot_and_handoff_shapes_are_visible_to_runtime_controls(self) -> None:
+        tot = {
+            "ok": True,
+            "best_branch": {
+                "id": "geo_compact",
+                "label": "同区极近顺路路线",
+                "total_score": 70.0,
+                "breakdown": {"geo": 20.0},
+                "highlights": ["全程朝阳同区"],
+                "slots": [
+                    {"slot": "周六上午", "event_id": 51, "name": "艺术展甲", "date": "2026-12-12",
+                     "district": "朝阳", "venue": "馆甲", "price": "免费", "url": "https://example.com/51"},
+                    {"slot": "周六下午", "event_id": 52, "name": "市集乙", "date": "2026-12-12",
+                     "district": "朝阳", "venue": "馆乙", "price": "¥80", "url": "https://example.com/52"},
+                ],
+            },
+            "alternatives": [
+                {"id": "value_diverse", "label": "高性价比多元体验路线", "total_score": 60.0,
+                 "status": "alternative", "reason": "含免费活动", "events": ["讲座丙"]},
+            ],
+        }
+        tot_json = json.dumps(tot, ensure_ascii=False)
+
+        # Convergence: route events (best + alternatives) are fingerprints; the same plan again is not new
+        self.assertEqual(
+            extract_observation_fingerprints("plan_tot_itinerary", tot_json, True),
+            {"event:id:51", "event:id:52", "event:name:讲座丙"},
+        )
+        tracker = ConvergenceTracker()
+        tracker.record_step("", [("plan_tot_itinerary", tot_json, True)])
+        tracker.record_step("", [("plan_tot_itinerary", tot_json, True)])
+        self.assertEqual(tracker.no_progress_streak, 1)
+        tracker.record_step("", [("plan_tot_itinerary", tot_json, True)])
+        self.assertFalse(is_converging(tracker).is_converging)
+
+        # Different sandbox results are progress; repeating one is not. A handoff is progress too.
+        a1 = json.dumps({"ok": True, "result": {"free": 1}})
+        a2 = json.dumps({"ok": True, "result": {"free": 2}})
+        self.assertNotEqual(
+            extract_observation_fingerprints("run_python_analysis", a1, True),
+            extract_observation_fingerprints("run_python_analysis", a2, True),
+        )
+        fresh = ConvergenceTracker()
+        fresh.record_step("", [("run_python_analysis", a1, True)])
+        self.assertTrue(is_converging(fresh).is_converging)
+        fresh.record_step("", [("run_python_analysis", a2, True)])
+        self.assertTrue(is_converging(fresh).is_converging)
+        self.assertIn(
+            "handoff:planner",
+            extract_observation_fingerprints(
+                "handoff_to_agent",
+                json.dumps({"ok": True, "handoff": True, "target_agent": "planner"}),
+                True,
+            ),
+        )
+
+        # Grounding: a planned route is real tool output, so its events may be recommended; the made-up one is not
+        def rec(name: str) -> RecommendedEvent:
+            return RecommendedEvent(name=name, date="", district="", venue="", price="", reason="", url="")
+
+        sanitized, meta = sanitize_structured_answer(
+            AgentStructuredAnswer(summary="路线", recommendations=[rec("讲座丙"), rec("编造的活动")]),
+            [tot_json],
+        )
+        self.assertEqual([r.name for r in sanitized.recommendations], ["讲座丙"])
+        self.assertEqual(meta["stripped_recs"], 1)
+
+        # Partial results (timeout / budget) can now assemble the best route
+        partial = build_partial_result([tot_json], reason="本次检索耗时已接近超时上限")
+        self.assertEqual([r.name for r in partial.recommendations][:2], ["艺术展甲", "市集乙"])
+
+        # Oversized plans are trimmed structurally instead of being cut into invalid JSON
+        big = dict(tot)
+        big["plan_steps"] = [{"id": i, "title": f"第 {i} 步" * 12, "status": "done"} for i in range(4)]
+        big_json = json.dumps(big, ensure_ascii=False)
+        self.assertGreater(len(big_json), 900)
+        compact = json.loads(compress_observation("plan_tot_itinerary", big_json, max_chars=900))
+        self.assertNotIn("plan_steps", compact)
+        self.assertEqual(compact["omitted_plan_steps"], 4)
+        self.assertEqual(len(compact["best_branch"]["slots"]), 2)
+
+    async def test_synthesis_degrade_is_reported_as_partial(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "total": 1,
+                    "items": [
+                        {"id": 31, "name": "活动丁", "start_date": "2026-12-12",
+                         "end_date": "2026-12-12", "district": "朝阳", "venue": "馆丁",
+                         "price_text": "免费", "is_free": True, "url": "https://example.com/31"}
+                    ],
+                },
+            )
+
+        # Structured output raises and the JSON retry returns "{}", which is not a valid answer
+        fake_llm = _FakeChatModel(
+            tool_responses=[
+                AIMessage(
+                    content="先查一下",
+                    tool_calls=[{"id": "d1", "name": "search_events", "args": {"city": "北京"}}],
+                ),
+                AIMessage(content="草稿结论：找到 1 个活动"),
+            ],
+            structured_exc=RuntimeError("gateway down"),
+        )
+        events: list[dict[str, Any]] = []
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            tools = build_radar_tools("http://127.0.0.1:8000", client=client)
+            async for ev in run_graph_stream(
+                AgentChatRequest(message="北京有什么活动"),
+                llm=fake_llm,
+                tools=tools,
+                checkpointer=MemorySaver(),
+            ):
+                events.append(ev)
+
+        answer_ev = next(e for e in events if e["type"] == "answer")
+        # Both synthesis attempts failed: the caller must not see this as a clean completion
+        self.assertEqual(answer_ev["status"], "partial")
+        self.assertEqual(answer_ev["data"]["summary"], "草稿结论：找到 1 个活动")
+        degrade = next(
+            e for e in events
+            if e["type"] == "guardrail" and e.get("action") == "degrade"
+        )
+        self.assertEqual(degrade["stage"], "output")
+
+    async def test_resume_rebuilds_tools_for_the_user_stored_in_checkpoint(self) -> None:
+        tools = build_radar_tools("http://127.0.0.1:8000")
+        fake_llm = _FakeChatModel(
+            tool_responses=[
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "w1", "name": "trigger_city_crawl",
+                                 "args": {"city": "北京", "dry_run": True}}],
+                )
+            ],
+            structured_result=AgentStructuredAnswer(summary="不应到达", recommendations=[]),
+        )
+        checkpointer = MemorySaver()
+        resp = await run_graph_sync(
+            AgentChatRequest(
+                message="帮我触发一次北京采集试跑",
+                context=AgentChatContext(city="北京", userId="u-777"),
+            ),
+            llm=fake_llm,
+            tools=tools,
+            checkpointer=checkpointer,
+        )
+        self.assertEqual(resp.status, "interrupted")
+
+        fake_request = SimpleNamespace(
+            headers={},
+            app=SimpleNamespace(
+                state=SimpleNamespace(checkpointer=checkpointer, rag_pipeline=None, resilience=None)
+            ),
+        )
+        with patch("agent_service.server.build_radar_tools", wraps=build_radar_tools) as spy:
+            user_id = await agent_server._resume_user_id(fake_request, resp.run_id)
+            agent_server._build_request_runtime(fake_request, user_id=user_id)
+
+        # Tools close over user_id; resume used to rebuild them with the default user
+        self.assertEqual(user_id, "u-777")
+        self.assertEqual(spy.call_args.kwargs["user_id"], "u-777")
+
+    async def test_http_chat_and_resume_entry_points_assemble_runs_per_request(self) -> None:
+        captured_requests: list[str] = []
+        tool_user_ids: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_requests.append(f"{request.method} {request.url.path}")
+            return httpx.Response(404)
+
+        def turn() -> list[AIMessage]:
+            return [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_crawl",
+                            "name": "trigger_city_crawl",
+                            "args": {"city": "北京", "dry_run": True},
+                        }
+                    ],
+                ),
+                AIMessage(content="好的，尊重您的决定，未执行采集任务。"),
+            ]
+
+        fake_llm = _FakeChatModel(
+            tool_responses=[*turn(), *turn()],
+            structured_result=AgentStructuredAnswer(
+                summary="已取消触发北京采集任务，如需查询现有活动我可以继续帮您检索。",
+                recommendations=[],
+                weather_tip=None,
+                follow_up_questions=[],
+            ),
+        )
+        real_build = agent_server.build_radar_tools
+        real_settings = load_agent_settings
+
+        def settings_without_real_key(*args: Any, **kwargs: Any) -> Any:
+            # Throwaway value: the LLM is faked, this only turns needs_api_key off (CI has no key)
+            return dataclasses.replace(
+                real_settings(*args, **kwargs), api_key=os.urandom(8).hex()
+            )
+
+        def parse_sse(text: str) -> list[tuple[str, dict[str, Any]]]:
+            events: list[tuple[str, dict[str, Any]]] = []
+            for block in text.split("\n\n"):
+                name, payload = "", None
+                for line in block.splitlines():
+                    if line.startswith("event: "):
+                        name = line[len("event: ") :]
+                    elif line.startswith("data: "):
+                        payload = json.loads(line[len("data: ") :])
+                if name and payload is not None:
+                    events.append((name, payload))
+            return events
+
+        # In-memory stores so the endpoint test leaves no synthetic user/trace in data/*.sqlite
+        in_memory_stores = {
+            "checkpointer": MemorySaver(),
+            "tool_cache": ReadOnlyToolCache(),
+            "memory_backend": None,
+            "idempotency_store": None,
+            "trace_store": None,
+            "profile_store": None,
+            "skill_registry": None,
+            "rag_pipeline": None,
+            "resilience": None,
+        }
+        chat_body = {
+            "message": "帮我触发一次北京采集试跑",
+            "context": {"city": "北京", "userId": "u-http"},
+        }
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as radar_client:
+
+            def build_tools(base: str, **kwargs: Any) -> list[Any]:
+                tool_user_ids.append(str(kwargs.get("user_id")))
+                return real_build(base, client=radar_client, **kwargs)
+
+            with patch("agent_service.server.create_chat_model", return_value=fake_llm), patch(
+                "agent_service.server.build_radar_tools", side_effect=build_tools
+            ), patch(
+                "agent_service.server.load_agent_settings", side_effect=settings_without_real_key
+            ):
+                with TestClient(agent_server.app) as client:
+                    state = agent_server.app.state
+                    real_stores = {k: getattr(state, k) for k in in_memory_stores}
+                    for key, value in in_memory_stores.items():
+                        setattr(state, key, value)
+                    try:
+                        # SSE: chat pauses for approval, resume rejects it
+                        stream = client.post("/api/agent/chat", json=chat_body)
+                        self.assertEqual(stream.status_code, 200)
+                        events = parse_sse(stream.text)
+                        self.assertEqual(events[-1][0], "done")
+                        interrupts = [
+                            data["data"] for name, data in events if name == "interrupt"
+                        ]
+                        self.assertEqual(len(interrupts), 1)
+                        self.assertEqual(interrupts[0]["tool_name"], "trigger_city_crawl")
+                        self.assertFalse([name for name, _ in events if name == "error"])
+
+                        resumed = client.post(
+                            "/api/agent/resume",
+                            json={"run_id": interrupts[0]["run_id"], "decision": "reject"},
+                        )
+                        self.assertEqual(resumed.status_code, 200)
+                        events = parse_sse(resumed.text)
+                        answers = [data for name, data in events if name == "answer"]
+                        self.assertEqual(len(answers), 1)
+                        self.assertEqual(answers[0]["status"], "completed")
+                        self.assertIn("已取消", answers[0]["data"]["summary"])
+                        self.assertEqual(answers[0]["trace"][0]["approval_status"], "rejected")
+                        self.assertFalse([name for name, _ in events if name == "error"])
+
+                        # Non-streaming pair shares the same assembly
+                        paused = client.post("/api/agent/chat/sync", json=chat_body).json()
+                        self.assertEqual(paused["status"], "interrupted")
+                        resumed = client.post(
+                            "/api/agent/resume/sync",
+                            json={"run_id": paused["interrupt"]["run_id"], "decision": "reject"},
+                        )
+                        self.assertEqual(resumed.status_code, 200)
+                        self.assertEqual(resumed.json()["status"], "completed")
+                        self.assertEqual(resumed.json()["trace"][0]["approval_status"], "rejected")
+                    finally:
+                        for key, value in real_stores.items():
+                            setattr(state, key, value)
+
+        self.assertEqual(captured_requests, [])
+        # Resume must rebuild tools for the user stored in the checkpoint, not the default one
+        self.assertEqual(tool_user_ids, ["u-http"] * 4)
 
 
 if __name__ == "__main__":

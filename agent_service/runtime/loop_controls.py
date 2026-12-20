@@ -5,7 +5,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
-from typing import Any
+from typing import Any, Iterator
 
 from langchain_core.messages import BaseMessage
 from langchain_core.tools import BaseTool
@@ -192,6 +192,20 @@ def compress_observation(
                 return candidate
         compact = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
 
+    # ToT 行程没有 items：超限时先丢固定文案 plan_steps 和备选路线，而不是把 JSON 截断成坏片段
+    if isinstance(cleaned.get("best_branch"), dict):
+        for drop_key, counter in (
+            ("plan_steps", "omitted_plan_steps"),
+            ("alternatives", "omitted_alternatives"),
+        ):
+            dropped = cleaned.get(drop_key)
+            if isinstance(dropped, list) and dropped:
+                cleaned[counter] = len(dropped)
+                del cleaned[drop_key]
+                compact = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+                if len(compact) <= max_chars:
+                    return compact
+
     return _truncate_head_tail(compact, max_chars)
 
 
@@ -339,12 +353,49 @@ class TokenBudget:
 
 def _event_fingerprint(item: dict[str, Any]) -> str:
     ev_id = item.get("id")
+    if ev_id is None:
+        ev_id = item.get("event_id")
     if ev_id is not None and str(ev_id).strip():
         return f"event:id:{ev_id}"
     name = str(item.get("name") or "").strip().lower()
     if name:
         return f"event:name:{name}"
     return ""
+
+
+def iter_observation_events(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Yield every event dict inside one tool observation, across all shapes tools return them in.
+
+    Single place that knows where events live in a tool result (list tools, city overview, ToT
+    itinerary). Convergence tracking, output grounding, partial-result assembly and compression all
+    read through it, so a new result shape only has to be registered here once.
+    """
+    for list_key in ("items", "urgent"):
+        arr = data.get(list_key)
+        if isinstance(arr, list):
+            for item in arr:
+                if isinstance(item, dict):
+                    yield item
+
+    weekends = data.get("weekends")
+    if isinstance(weekends, list):
+        for wk in weekends:
+            if isinstance(wk, dict) and isinstance(wk.get("sample_items"), list):
+                for item in wk["sample_items"]:
+                    if isinstance(item, dict):
+                        yield item
+
+    # ToT itinerary: the best route carries full event dicts, alternatives only carry event names
+    alternatives = data.get("alternatives")
+    for branch in [data.get("best_branch"), *(alternatives if isinstance(alternatives, list) else [])]:
+        if not isinstance(branch, dict):
+            continue
+        for slot in branch.get("slots") or []:
+            if isinstance(slot, dict):
+                yield slot
+        for name in branch.get("events") or []:
+            if isinstance(name, str) and name.strip():
+                yield {"name": name}
 
 
 def extract_observation_fingerprints(
@@ -365,24 +416,10 @@ def extract_observation_fingerprints(
         return set()
 
     fps: set[str] = set()
-    for list_key in ("items", "urgent"):
-        arr = data.get(list_key)
-        if isinstance(arr, list):
-            for item in arr:
-                if isinstance(item, dict):
-                    fp = _event_fingerprint(item)
-                    if fp:
-                        fps.add(fp)
-
-    weekends = data.get("weekends")
-    if isinstance(weekends, list):
-        for wk in weekends:
-            if isinstance(wk, dict) and isinstance(wk.get("sample_items"), list):
-                for item in wk["sample_items"]:
-                    if isinstance(item, dict):
-                        fp = _event_fingerprint(item)
-                        if fp:
-                            fps.add(fp)
+    for item in iter_observation_events(data):
+        fp = _event_fingerprint(item)
+        if fp:
+            fps.add(fp)
 
     if tool_name == "get_weekend_weather" and data.get("available"):
         city = str(data.get("city") or "").strip()
@@ -402,6 +439,21 @@ def extract_observation_fingerprints(
         dry_run = bool(data.get("dry_run"))
         msg = str(data.get("message") or "").strip()
         fps.add(f"task:{tool_name}:{city}:{dry_run}:{msg}")
+
+    if tool_name == "run_python_analysis" and data.get("ok"):
+        # 沙箱结果不含活动列表：以计算结果本身作为「新信息」指纹，重复同一计算才算无进展
+        try:
+            result_key = json.dumps(
+                data.get("result"), ensure_ascii=False, sort_keys=True, default=str
+            )
+        except Exception:
+            result_key = ""
+        if result_key:
+            digest = hashlib.sha256(result_key.encode("utf-8")).hexdigest()[:16]
+            fps.add(f"analysis:{digest}")
+
+    if tool_name == "handoff_to_agent" and data.get("handoff"):
+        fps.add(f"handoff:{str(data.get('target_agent') or '').strip().lower()}")
 
     return fps
 
@@ -499,6 +551,7 @@ def build_partial_result(
     recs: list[RecommendedEvent] = []
     seen_names: set[str] = set()
     weather_tip: str | None = None
+    action_notes: list[str] = []
 
     def _add_event(item: dict[str, Any]) -> None:
         if len(recs) >= 4:
@@ -535,20 +588,8 @@ def build_partial_result(
         if not isinstance(data, dict):
             continue
 
-        for list_key in ("items", "urgent"):
-            arr = data.get(list_key)
-            if isinstance(arr, list):
-                for item in arr:
-                    if isinstance(item, dict):
-                        _add_event(item)
-
-        weekends = data.get("weekends")
-        if isinstance(weekends, list):
-            for wk in weekends:
-                if isinstance(wk, dict) and isinstance(wk.get("sample_items"), list):
-                    for item in wk["sample_items"]:
-                        if isinstance(item, dict):
-                            _add_event(item)
+        for item in iter_observation_events(data):
+            _add_event(item)
 
         if weather_tip is None:
             tw = data.get("this_weekend")
@@ -559,6 +600,18 @@ def build_partial_result(
             elif data.get("weather_summary"):
                 weather_tip = str(data["weather_summary"]).strip()
 
+        if data.get("ok") and isinstance(data.get("message"), str) and data["message"].strip():
+            msg_txt = data["message"].strip()
+            tags: list[str] = []
+            city_val = str(data.get("city") or "").strip()
+            if city_val:
+                tags.append(city_val)
+            if "dry_run" in data:
+                tags.append("试跑" if data.get("dry_run") else "正式")
+            note = f"{msg_txt}（{' · '.join(tags)}）" if tags else msg_txt
+            if note not in action_notes:
+                action_notes.append(note)
+
     parts: list[str] = []
     clean_reason = (reason or "").strip()
     if clean_reason:
@@ -567,6 +620,9 @@ def build_partial_result(
     clean_draft = (draft_text or "").strip()
     if clean_draft:
         parts.append(clean_draft)
+
+    if action_notes:
+        parts.extend(action_notes)
 
     if recs and weather_tip:
         parts.append(f"已为你整理检索到的 {len(recs)} 项活动和周末天气提示。")
@@ -582,7 +638,9 @@ def build_partial_result(
         summary=summary,
         recommendations=recs,
         weather_tip=weather_tip,
-        follow_up_questions=["换个关键词或城区再试试？"] if not recs else [],
+        follow_up_questions=(
+            ["换个关键词或城区再试试？"] if (not recs and not action_notes) else []
+        ),
     )
     sanitized, _ = sanitize_structured_answer(raw_answer, observations)
     return sanitized

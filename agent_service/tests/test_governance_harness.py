@@ -30,6 +30,7 @@ from agent_service.eval.replay import (
 from agent_service.graph import run_graph_sync
 from agent_service.retrieval import (
     CrossEncoderAPIReranker,
+    EmbeddingUnavailableError,
     EventIndexStore,
     LocalHashEmbeddingProvider,
     OpenAICompatibleEmbeddingProvider,
@@ -154,13 +155,15 @@ class GovernanceAndHarnessTests(unittest.IsolatedAsyncioTestCase):
                 client=client,
                 circuit_breaker=emb_br,
             )
-            await emb.embed_texts(["测试1"])
-            await emb.embed_texts(["测试2"])
+            for text in ("测试1", "测试2"):
+                with self.assertRaises(EmbeddingUnavailableError):
+                    await emb.embed_texts([text])
             self.assertEqual(emb_br.state, "open")
             self.assertEqual(emb_calls, 2)
-            # 3rd call must fast-fail to local hash without hitting HTTP
-            vec3 = await emb.embed_texts(["测试3"])
-            self.assertEqual(len(vec3), 1)
+            # 3rd call must fast-fail without hitting HTTP — and without substituting
+            # same-dimension hash vectors, which are incomparable with the indexed ones
+            with self.assertRaises(EmbeddingUnavailableError):
+                await emb.embed_texts(["测试3"])
             self.assertEqual(emb_calls, 2)
 
         rerank_calls = 0

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import re
 import time
 import uuid
 from typing import Any, AsyncGenerator, Optional
@@ -13,6 +15,7 @@ from ..retrieval.personalization import UserProfileStore
 from ..runtime.idempotency import IdempotencyStore
 from ..runtime.loop_controls import ConvergenceTracker, TokenBudget
 from ..runtime.tracing import RunTracer, TraceStore
+from ..skills import SkillRegistry
 from ..schemas import (
     AgentChatRequest,
     AgentResumeRequest,
@@ -24,6 +27,8 @@ from ..schemas import (
 from ..tools.cache import ReadOnlyToolCache
 from .builder import build_agent_graph
 from .state import AgentGraphState
+
+logger = logging.getLogger(__name__)
 
 
 def _extract_interrupt_value(chunk: Any) -> Optional[dict[str, Any]]:
@@ -98,7 +103,7 @@ async def _stream_graph_execution(
                 )
                 trace_store.save_trace(rec)
             except Exception:
-                pass
+                logger.warning("Trace 落盘失败（不影响本次回答）", exc_info=True)
 
 
 async def run_graph_stream(
@@ -118,17 +123,28 @@ async def run_graph_stream(
     trace_store: Optional[TraceStore] = None,
     profile_store: Optional[UserProfileStore] = None,
     user_role: Optional[str] = None,
+    skill_registry: Optional[SkillRegistry] = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Run the compiled LangGraph ReAct workflow and yield SSE-compatible events."""
     run_id = uuid.uuid4().hex[:16]
     city = (req.context.city or "北京").strip() or "北京"
     user_id = (req.context.userId or "default").strip() or "default"
     eff_role = str(user_role or req.context.userRole or "admin").strip().lower() or "admin"
+    raw_msg = req.message.strip()
+    plan_prefix = re.match(r"^/plan(?:\s+([\s\S]+))$", raw_msg, re.IGNORECASE)
+    if plan_prefix:
+        effective_input = plan_prefix.group(1).strip()
+        effective_plan_mode = True
+    else:
+        effective_input = raw_msg
+        effective_plan_mode = bool(
+            req.plan_mode if req.plan_mode is not None else req.context.planMode
+        )
     tracer = RunTracer(
         run_id=run_id,
         user_id=user_id,
         city=city,
-        user_input=req.message.strip(),
+        user_input=effective_input,
     )
     graph = build_agent_graph(
         llm=llm,
@@ -139,6 +155,7 @@ async def run_graph_stream(
         idempotency_store=idempotency_store,
         tracer=tracer,
         profile_store=profile_store,
+        skill_registry=skill_registry,
     )
     config = {"configurable": {"thread_id": run_id}}
 
@@ -171,7 +188,7 @@ async def run_graph_stream(
         "page_summary": req.context.pageSummary,
         "filters": req.context.filters,
         "user_location": normalized_user_loc,
-        "user_input": req.message.strip(),
+        "user_input": effective_input,
         "history": [h.model_dump() for h in req.history],
         "recalled_memories": [],
         "step": 0,
@@ -200,6 +217,20 @@ async def run_graph_stream(
         "execution_plan": [],
         "reasoning_text": "",
         "tot_plan": None,
+        "plan_mode": effective_plan_mode,
+        "plan_approved": False,
+        "plan_revision": 1,
+        "plan_feedback": "",
+        "plan_decision": "",
+        "plan_payload": None,
+        "memories_text": "",
+        "profile_summary": "",
+        "reasoning_plan_text": "",
+        "active_skills": list(req.context.activeSkills or []),
+        "matched_skills": [],
+        "active_agent": "discovery",
+        "active_agent_label": "活动发现专家",
+        "handoff_history": [],
     }
 
     async for ev in _stream_graph_execution(
@@ -223,6 +254,7 @@ async def resume_graph_stream(
     idempotency_store: Optional[IdempotencyStore] = None,
     trace_store: Optional[TraceStore] = None,
     profile_store: Optional[UserProfileStore] = None,
+    skill_registry: Optional[SkillRegistry] = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Resume a paused LangGraph thread via Command(resume=...) with idempotency protection."""
     idem_key = (resume_req.idempotencyKey or "").strip()
@@ -257,6 +289,7 @@ async def resume_graph_stream(
         idempotency_store=idempotency_store,
         tracer=tracer,
         profile_store=profile_store,
+        skill_registry=skill_registry,
     )
     config = {"configurable": {"thread_id": resume_req.run_id}}
 
@@ -296,6 +329,7 @@ async def resume_graph_stream(
                 else None
             ),
             "trace_id": tracer.trace_id,
+            "resumed_at": time.monotonic(),
         }
     )
     last_answer_ev: Optional[dict[str, Any]] = None
@@ -332,6 +366,10 @@ async def _collect_sync_response(
     run_id: str = ""
     trace_id: str = ""
     recalled_memories: int = 0
+    active_agent: str = ""
+    active_agent_label: str = ""
+    matched_skills: list[str] = []
+    handoff_history: list[dict[str, Any]] = []
 
     async for event in stream:
         ev_type = event.get("type")
@@ -341,6 +379,15 @@ async def _collect_sync_response(
             and event.get("action") == "deny"
         ):
             status = "blocked"
+        elif ev_type == "agent_route":
+            active_agent = str(event.get("agent") or active_agent)
+            active_agent_label = str(event.get("label") or active_agent_label)
+        elif ev_type == "skills":
+            matched_skills = [
+                str(s.get("name") or "")
+                for s in (event.get("items") or [])
+                if isinstance(s, dict) and s.get("name")
+            ]
         elif ev_type == "interrupt":
             status = "interrupted"
             final_interrupt = InterruptPayload.model_validate(event["data"])
@@ -358,6 +405,14 @@ async def _collect_sync_response(
             run_id = str(event.get("run_id") or run_id)
             trace_id = str(event.get("trace_id") or trace_id)
             recalled_memories = int(event.get("recalled_memories") or 0)
+            if event.get("active_agent"):
+                active_agent = str(event["active_agent"])
+            if event.get("active_agent_label"):
+                active_agent_label = str(event["active_agent_label"])
+            if isinstance(event.get("matched_skills"), list):
+                matched_skills = [str(s) for s in event["matched_skills"] if s]
+            if isinstance(event.get("handoff_history"), list):
+                handoff_history = list(event["handoff_history"])
         elif ev_type == "error":
             raise RuntimeError(str(event.get("message") or "Agent 执行失败"))
 
@@ -374,6 +429,10 @@ async def _collect_sync_response(
             run_id=run_id,
             trace_id=trace_id,
             recalled_memories=recalled_memories,
+            active_agent=active_agent,
+            active_agent_label=active_agent_label,
+            matched_skills=matched_skills,
+            handoff_history=handoff_history,
         )
 
     if final_answer is None:
@@ -395,6 +454,10 @@ async def _collect_sync_response(
         run_id=run_id,
         trace_id=trace_id,
         recalled_memories=recalled_memories,
+        active_agent=active_agent,
+        active_agent_label=active_agent_label,
+        matched_skills=matched_skills,
+        handoff_history=handoff_history,
     )
 
 
@@ -415,6 +478,7 @@ async def run_graph_sync(
     trace_store: Optional[TraceStore] = None,
     profile_store: Optional[UserProfileStore] = None,
     user_role: Optional[str] = None,
+    skill_registry: Optional[SkillRegistry] = None,
 ) -> AgentSyncResponse:
     return await _collect_sync_response(
         run_graph_stream(
@@ -433,6 +497,7 @@ async def run_graph_sync(
             trace_store=trace_store,
             profile_store=profile_store,
             user_role=user_role,
+            skill_registry=skill_registry,
         )
     )
 
@@ -448,6 +513,7 @@ async def resume_graph_sync(
     idempotency_store: Optional[IdempotencyStore] = None,
     trace_store: Optional[TraceStore] = None,
     profile_store: Optional[UserProfileStore] = None,
+    skill_registry: Optional[SkillRegistry] = None,
 ) -> AgentSyncResponse:
     return await _collect_sync_response(
         resume_graph_stream(
@@ -460,6 +526,7 @@ async def resume_graph_sync(
             idempotency_store=idempotency_store,
             trace_store=trace_store,
             profile_store=profile_store,
+            skill_registry=skill_registry,
         )
     )
 
@@ -484,6 +551,7 @@ async def get_graph_run_state(checkpointer: Any, run_id: str) -> Optional[dict[s
     return {
         "run_id": run_id,
         "trace_id": str(values.get("trace_id") or ""),
+        "user_id": str(values.get("user_id") or "default"),
         "status": status,
         "next_nodes": next_nodes,
         "step": int(values.get("step") or 0),
