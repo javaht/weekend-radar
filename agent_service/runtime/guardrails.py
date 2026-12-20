@@ -117,7 +117,7 @@ def evaluate_tool_policy(
     tool_args: dict[str, Any],
     seen_calls: list[str],
     total_calls: int,
-    max_tool_calls: int = 6,
+    max_tool_calls: int = 50,
     tool_defaults: dict[str, dict[str, Any]] | None = None,
     seen_interactive_tools: set[str] | list[str] | None = None,
     user_role: str = "admin",

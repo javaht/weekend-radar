@@ -680,7 +680,7 @@ def make_policy_gate_node(*, tool_defaults: dict[str, dict[str, Any]]):
         temp_seen = list(state.get("seen_calls") or [])
         seen_interactive = list(state.get("seen_interactive_tools") or [])
         temp_total = int(state.get("total_tool_calls") or 0)
-        max_tool_calls = int(state.get("max_tool_calls") or 6)
+        max_tool_calls = int(state.get("max_tool_calls") or 50)
         existing_loc = state.get("user_location")
 
         ready_batch: list[dict[str, Any]] = []

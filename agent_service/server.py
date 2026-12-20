@@ -295,6 +295,7 @@ def _chat_run_kwargs(
         "tools": rt.tools,
         "checkpointer": st.checkpointer,
         "max_steps": rt.settings.max_steps,
+        "max_tool_calls": rt.settings.max_tool_calls,
         "token_budget": rt.settings.token_budget,
         "max_wall_time": rt.settings.max_wall_time,
         "context_max_tokens": rt.settings.context_max_tokens,
