@@ -178,6 +178,29 @@ class EvaluateOfficialTests(unittest.IsolatedAsyncioTestCase):
         # the other three still score, and the composite ignores the skipped one
         self.assertAlmostEqual(report["ragas_score"], 1.0)
 
+    async def test_hung_metric_times_out_without_hanging_other_metrics(self):
+        import asyncio
+        import tempfile
+
+        class _HungMetric:
+            async def ascore(self, **kwargs: Any) -> Any:
+                await asyncio.sleep(2.0)
+                return type("MetricResult", (), {"value": 1.0})()
+
+        metrics = _stub_metrics(context_precision=_HungMetric())
+        with tempfile.TemporaryDirectory() as tmp:
+            report = await ro.evaluate_ragas_official_async(
+                settings=_settings(),
+                dataset_path=_dataset(Path(tmp), cases=1),
+                metrics=metrics,
+                per_metric_timeout_s=0.05,
+            )
+        self.assertIsNone(report["averages"]["context_precision"])
+        self.assertIn("TimeoutError", report["errors"]["context_precision"])
+        self.assertEqual(report["averages"]["context_recall"], 1.0)
+        self.assertEqual(report["averages"]["faithfulness"], 1.0)
+        self.assertEqual(report["averages"]["answer_relevancy"], 1.0)
+
 
 class ReportRenderingTests(unittest.TestCase):
     def test_markdown_marks_skipped_metrics_with_a_dash(self):
@@ -229,6 +252,15 @@ class BuildMetricsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(set(metrics), set(ro.METRIC_NAMES))
         self.assertTrue(hasattr(metrics["answer_relevancy"], "ascore"))
+
+    def test_configures_max_tokens_on_instructor_llm(self):
+        emb = _embedding_settings(model="")
+        default_metrics = ro.build_ragas_metrics(_settings(), client=object(), embedding_settings=emb)
+        self.assertEqual(default_metrics["faithfulness"].llm.model_args["max_tokens"], 4096)
+        custom_metrics = ro.build_ragas_metrics(
+            _settings(), client=object(), embedding_settings=emb, max_tokens=2048
+        )
+        self.assertEqual(custom_metrics["faithfulness"].llm.model_args["max_tokens"], 2048)
 
     async def test_real_metrics_accept_our_arguments_and_reach_the_model_call(self):
         """End-to-end against the real library, with an endpoint that does not exist.

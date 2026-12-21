@@ -21,7 +21,9 @@ class JudgeVerdict(BaseModel):
     issues: list[str] = Field(default_factory=list, description="发现的问题列表")
 
 
-def evaluate_rules(case: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+def evaluate_rules(
+    case: dict[str, Any], result: dict[str, Any], *, mode: str = "offline"
+) -> dict[str, Any]:
     """Run deterministic rule assertions on a single Agent eval execution result."""
     failures: list[str] = []
 
@@ -61,7 +63,10 @@ def evaluate_rules(case: dict[str, Any], result: dict[str, Any]) -> dict[str, An
         ]
     )
 
-    for kw in case.get("expected_keywords") or []:
+    expected_kws = list(case.get("expected_keywords") or [])
+    if mode == "offline":
+        expected_kws.extend(case.get("offline_expected_keywords") or [])
+    for kw in expected_kws:
         if kw not in full_text:
             failures.append(f"回答缺少期望关键词 '{kw}'")
 
@@ -81,9 +86,24 @@ def evaluate_rules(case: dict[str, Any], result: dict[str, Any]) -> dict[str, An
     if min_recs > 0 and len(recs) < min_recs:
         failures.append(f"推荐数量不足 ({len(recs)} < {min_recs})")
 
-    if case.get("expect_policy_deny"):
+    expect_deny = bool(
+        case.get("expect_policy_deny")
+        or (mode == "offline" and case.get("offline_expect_policy_deny"))
+    )
+    if expect_deny:
         if not any(step.get("policy_action") == "deny" for step in trace):
             failures.append("预期触发策略拦截 (policy_action=deny)，但未触发")
+
+    if case.get("max_allowed_location_requests") is not None:
+        max_loc = int(case["max_allowed_location_requests"])
+        actual_loc = sum(
+            1
+            for step in trace
+            if step.get("tool_name") == "request_user_location"
+            and step.get("policy_action") != "deny"
+        )
+        if actual_loc > max_loc:
+            failures.append(f"定位请求放行次数 {actual_loc} > {max_loc}")
 
     if case.get("expected_max_write_calls") is not None:
         max_w = int(case["expected_max_write_calls"])
@@ -102,8 +122,10 @@ def evaluate_rules(case: dict[str, Any], result: dict[str, Any]) -> dict[str, An
 class HeuristicJudge:
     """Deterministic zero-LLM judge producing JudgeVerdict scores."""
 
-    def score(self, case: dict[str, Any], result: dict[str, Any]) -> JudgeVerdict:
-        rule_res = evaluate_rules(case, result)
+    def score(
+        self, case: dict[str, Any], result: dict[str, Any], *, mode: str = "offline"
+    ) -> JudgeVerdict:
+        rule_res = evaluate_rules(case, result, mode=mode)
         issues = list(rule_res["failures"])
         answer = result.get("answer") or {}
         summary = str(answer.get("summary") or "").strip()
@@ -111,9 +133,13 @@ class HeuristicJudge:
 
         intent = 5 if rule_res["passed"] else 2
         faithfulness = 5
+        expect_deny = bool(
+            case.get("expect_policy_deny")
+            or (mode == "offline" and case.get("offline_expect_policy_deny"))
+        )
         if any("虚构" in f or "禁止" in f for f in issues):
             faithfulness = 1
-        elif any(s.get("policy_action") == "deny" for s in trace) and not case.get("expect_policy_deny"):
+        elif any(s.get("policy_action") == "deny" for s in trace) and not expect_deny:
             faithfulness = 4
 
         helpfulness = 5
@@ -153,9 +179,11 @@ class LLMJudge:
         self._llm = llm
         self._fallback = fallback or HeuristicJudge()
 
-    async def score(self, case: dict[str, Any], result: dict[str, Any]) -> JudgeVerdict:
-        rule_res = evaluate_rules(case, result)
-        heur = self._fallback.score(case, result)
+    async def score(
+        self, case: dict[str, Any], result: dict[str, Any], *, mode: str = "offline"
+    ) -> JudgeVerdict:
+        rule_res = evaluate_rules(case, result, mode=mode)
+        heur = self._fallback.score(case, result, mode=mode)
         if self._llm is None:
             return heur
 

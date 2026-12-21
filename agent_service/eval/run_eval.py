@@ -702,14 +702,14 @@ async def evaluate_suite_async(
 
     for src_suite, case in cases:
         raw_out = await run_case_async(case, mode=mode, live_llm=live_llm)
-        rule_res = evaluate_rules(case, raw_out)
+        rule_res = evaluate_rules(case, raw_out, mode=mode)
         if use_judge:
             if llm_judge is not None:
-                verdict = await llm_judge.score(case, raw_out)
+                verdict = await llm_judge.score(case, raw_out, mode=mode)
             else:
-                verdict = heur_judge.score(case, raw_out)
+                verdict = heur_judge.score(case, raw_out, mode=mode)
         else:
-            verdict = heur_judge.score(case, raw_out)
+            verdict = heur_judge.score(case, raw_out, mode=mode)
 
         cat = str(case.get("category") or "general")
         bucket = by_category.setdefault(cat, {"total": 0, "passed": 0, "scores": []})
@@ -799,7 +799,14 @@ def render_eval_markdown(report: dict[str, Any]) -> str:
         lines.append("")
         lines.append("## 失败用例明细")
         for f in report["failures"]:
-            lines.append(f"- `{f['id']}` ({f['category']}): {', '.join(f['rule_failures'])}")
+            if f.get("rule_failures"):
+                reason = ", ".join(f["rule_failures"])
+            else:
+                judge = f.get("judge") or {}
+                jscore = float(judge.get("overall_score") or 0.0)
+                jrat = str(judge.get("rationale") or "未达通过标准")
+                reason = f"Judge 未通过 ({jscore:.2f}): {jrat}"
+            lines.append(f"- `{f['id']}` ({f['category']}): {reason}")
     return "\n".join(lines)
 
 

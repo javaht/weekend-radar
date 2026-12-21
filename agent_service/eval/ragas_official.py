@@ -40,6 +40,8 @@ from ..retrieval import (
 from .ragas_eval import BENCHMARK_EVENTS, DATASETS_DIR, _synthesize_grounded_answer, load_jsonl
 
 METRIC_NAMES = ("context_precision", "context_recall", "faithfulness", "answer_relevancy")
+DEFAULT_MAX_TOKENS = 4096
+DEFAULT_METRIC_TIMEOUT_S = 120.0
 
 
 def _ragas_imports() -> tuple[dict[str, Any], Any]:
@@ -117,6 +119,7 @@ def build_ragas_metrics(
     client: Any = None,
     embedding_settings: Any = None,
     embedding_client: Any = None,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> dict[str, Any]:
     """Build the official metric objects bound to the project's model endpoints.
 
@@ -137,7 +140,9 @@ def build_ragas_metrics(
                 base_url=settings.base_url, api_key=settings.api_key or "not-needed"
             )
         )
-    ragas_llm = InstructorLLM(model=settings.model, client=client, provider="openai")
+    ragas_llm = InstructorLLM(
+        model=settings.model, client=client, provider="openai", max_tokens=max_tokens
+    )
 
     metrics: dict[str, Any] = {
         "context_precision": metric_classes["context_precision"](llm=ragas_llm),
@@ -169,6 +174,8 @@ async def evaluate_ragas_official_async(
     dataset_path: Path | None = None,
     max_cases: int = 0,
     metrics: Any = None,
+    per_metric_timeout_s: float = DEFAULT_METRIC_TIMEOUT_S,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> dict[str, Any]:
     """Run the official RAGAS metrics over the retrieval benchmark.
 
@@ -176,7 +183,7 @@ async def evaluate_ragas_official_async(
     object exposing ``async ascore(**kwargs) -> MetricResult`` with a ``.value``.
     """
     if metrics is None:
-        metrics = build_ragas_metrics(settings)
+        metrics = build_ragas_metrics(settings, max_tokens=max_tokens)
 
     path = dataset_path or (DATASETS_DIR / "retrieval_eval.jsonl")
     queries = load_jsonl(path)
@@ -203,8 +210,15 @@ async def evaluate_ragas_official_async(
 
         async def _score(name: str, **kwargs: Any) -> Optional[float]:
             try:
-                result = await metrics[name].ascore(**kwargs)
+                coro = metrics[name].ascore(**kwargs)
+                if per_metric_timeout_s > 0:
+                    result = await asyncio.wait_for(coro, timeout=per_metric_timeout_s)
+                else:
+                    result = await coro
                 return float(getattr(result, "value", result))
+            except (asyncio.TimeoutError, TimeoutError):
+                errors[name] = f"TimeoutError: exceeded {per_metric_timeout_s:.0f}s"
+                return None
             except Exception as exc:  # one bad case must not sink the whole run
                 errors[name] = f"{type(exc).__name__}: {exc}"[:200]
                 return None
@@ -282,13 +296,23 @@ async def evaluate_ragas_official_async(
 
 
 def evaluate_ragas_official(
-    *, dataset_path: Path | None = None, max_cases: int = 0
+    *,
+    dataset_path: Path | None = None,
+    max_cases: int = 0,
+    per_metric_timeout_s: float = DEFAULT_METRIC_TIMEOUT_S,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> dict[str, Any]:
     settings = load_agent_settings()
     if not settings.api_key:
         raise RuntimeError("未配置模型密钥：官方 ragas 指标需要调用大模型")
     return asyncio.run(
-        evaluate_ragas_official_async(settings=settings, dataset_path=dataset_path, max_cases=max_cases)
+        evaluate_ragas_official_async(
+            settings=settings,
+            dataset_path=dataset_path,
+            max_cases=max_cases,
+            per_metric_timeout_s=per_metric_timeout_s,
+            max_tokens=max_tokens,
+        )
     )
 
 
@@ -319,9 +343,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="print the full JSON report instead of markdown")
     parser.add_argument("--output", type=str, default="", help="write the report to this file")
     parser.add_argument("--max-cases", type=int, default=0, help="only evaluate the first N cases (0 = all)")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_METRIC_TIMEOUT_S,
+        help="per-metric timeout in seconds (0 disables timeout)",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help="max completion tokens passed to ragas InstructorLLM",
+    )
     args = parser.parse_args(argv)
 
-    report = evaluate_ragas_official(max_cases=args.max_cases)
+    report = evaluate_ragas_official(
+        max_cases=args.max_cases,
+        per_metric_timeout_s=args.timeout,
+        max_tokens=args.max_tokens,
+    )
     rendered = (
         json.dumps(report, ensure_ascii=False, indent=2)
         if args.json
