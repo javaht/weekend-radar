@@ -1,0 +1,17 @@
+[Unit]
+Description=Weekend Radar LangGraph Agent Sidecar
+After=network.target weekend-radar.service
+Wants=weekend-radar.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/weekend-radar
+ExecStart=/opt/weekend-radar/.venv-agent/bin/python -m uvicorn agent_service.server:app --host 127.0.0.1 --port 8001
+UnsetEnvironment=http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

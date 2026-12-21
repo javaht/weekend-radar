@@ -1,0 +1,16 @@
+[Unit]
+Description=Weekend Radar API and Web UI Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/weekend-radar
+ExecStart=/opt/weekend-radar/weekend-radar --serve --host 127.0.0.1 --port 8000
+UnsetEnvironment=http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
