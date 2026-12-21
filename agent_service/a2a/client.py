@@ -7,7 +7,12 @@ import httpx
 
 
 class A2AClient:
-    """Lightweight async A2A client for discovering remote Agent Cards and delegating tasks."""
+    """Lightweight async A2A client for discovering remote Agent Cards and delegating tasks.
+
+    Reference client for this project's A2A server. It has no production callers yet —
+    only the test suite uses it — so treat it as an example of how to call the server
+    rather than a maintained dependency.
+    """
 
     def __init__(
         self,

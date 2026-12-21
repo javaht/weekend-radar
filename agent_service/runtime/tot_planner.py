@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
+logger = logging.getLogger(__name__)
+
 _OUTDOOR_KEYWORDS = ("户外", "露营", "草坪", "徒步", "公园", "郊游", "马拉松", "骑行", "跑步", "室外")
 _INDOOR_KEYWORDS = ("室内", "美术馆", "博物馆", "科技馆", "展厅", "剧场", "livehouse", "沙龙", "会议", "商场")
-_ADVERSE_WEATHER_KEYWORDS = ("雨", "雪", "大风", "寒潮", "暴雨", "大雨", "中雨", "阵雨", "低温", "-")
+# No bare "-" here: weather summaries carry dates ("2026-12-21 晴 5~10℃"), so a hyphen
+# keyword made every sunny day look adverse and pushed all routes indoors.
+_ADVERSE_WEATHER_KEYWORDS = ("雨", "雪", "大风", "寒潮", "暴雨", "大雨", "中雨", "阵雨", "低温")
 
 _THEME_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("exhibition", ("看展", "展览", "美术馆", "艺术展", "画展", "摄影展", "博物馆", "博物院", "特展", "文物", "文博", "展")),
@@ -80,6 +85,14 @@ def _matched_theme_targets(
 
 
 def _infer_indoor(ev: dict[str, Any]) -> bool:
+    """Whether an event is indoors.
+
+    An event with no indoor or outdoor signal is treated as **outdoor** (unknown), not
+    indoor. Defaulting to indoor made every unlabelled event score full marks on the
+    weather axis, so a rainy-day route could be filled with events whose venue type was
+    never established. Callers that need a tri-state should read ``ev["indoor"]`` for the
+    explicit case and treat the inferred default as unknown.
+    """
     raw = ev.get("indoor")
     if isinstance(raw, bool):
         return raw
@@ -91,7 +104,7 @@ def _infer_indoor(ev: dict[str, Any]) -> bool:
         return False
     if any(k in blob for k in _INDOOR_KEYWORDS):
         return True
-    return True
+    return False
 
 
 def _infer_free(ev: dict[str, Any]) -> bool:
@@ -140,6 +153,12 @@ def _norm_event(raw: dict[str, Any], idx: int) -> dict[str, Any]:
 def _load_nearby_pairs(
     graph_store: Optional[Any], event_ids: list[int]
 ) -> set[tuple[int, int]]:
+    """Read NEARBY pairs for the given events.
+
+    Returns an empty set when the graph is unavailable — that is a legitimate degraded
+    path (routing then falls back to district/venue matching), so a failure is logged
+    rather than raised, but it must not be invisible.
+    """
     if graph_store is None or len(event_ids) < 2:
         return set()
     try:
@@ -171,6 +190,7 @@ def _load_nearby_pairs(
                 continue
         return pairs
     except Exception:
+        logger.warning("读取 GraphRAG NEARBY 关系失败，行程规划退化为按城区/场馆匹配", exc_info=True)
         return set()
 
 
@@ -593,6 +613,9 @@ async def propose_branches_with_llm(
             ]
         )
     except Exception:
+        # Built-in strategies still run without model proposals, so this is a degraded
+        # path rather than a failure — but a silent one would hide a broken planner LLM.
+        logger.warning("模型提议行程策略失败，仅使用内置策略", exc_info=True)
         return []
     content = getattr(resp, "content", resp)
     if isinstance(content, list):

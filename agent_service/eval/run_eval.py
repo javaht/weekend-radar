@@ -14,6 +14,7 @@ from langgraph.checkpoint.memory import MemorySaver
 
 from ..config import create_chat_model, load_agent_settings
 from ..graph import resume_graph_sync, run_graph_sync
+from ..graph.builder import build_agent_graph
 from ..retrieval import (
     AgenticRAGPipeline,
     EventIndexStore,
@@ -675,7 +676,27 @@ async def run_case_async(
                 checkpointer=checkpointer,
             )
 
-    return resp.model_dump()
+    out = resp.model_dump()
+    # The trace only carries one-line observation summaries, so the raw tool results that
+    # grounding assertions need live in the checkpoint. Without them the judge cannot tell
+    # whether a recommendation came from a tool or was invented.
+    out["observations"] = await _collect_observations(checkpointer, resp.run_id)
+    return out
+
+
+async def _collect_observations(checkpointer: Any, run_id: str) -> list[str]:
+    """Read raw tool observations back from the run's checkpoint."""
+    if not run_id:
+        return []
+    try:
+        graph = build_agent_graph(llm=None, tools=[], checkpointer=checkpointer)
+        snapshot = await graph.aget_state({"configurable": {"thread_id": run_id}})
+    except Exception:
+        return []
+    values = snapshot.values if snapshot else None
+    if not values:
+        return []
+    return [str(x) for x in (values.get("observations") or [])]
 
 
 async def evaluate_suite_async(
@@ -696,6 +717,7 @@ async def evaluate_suite_async(
 
     heur_judge = HeuristicJudge()
     llm_judge = LLMJudge(judge_llm, fallback=heur_judge) if judge_llm is not None else None
+    judge_kind = "llm" if llm_judge is not None else "heuristic"
 
     results: list[dict[str, Any]] = []
     by_category: dict[str, dict[str, Any]] = {}
@@ -703,11 +725,8 @@ async def evaluate_suite_async(
     for src_suite, case in cases:
         raw_out = await run_case_async(case, mode=mode, live_llm=live_llm)
         rule_res = evaluate_rules(case, raw_out, mode=mode)
-        if use_judge:
-            if llm_judge is not None:
-                verdict = await llm_judge.score(case, raw_out, mode=mode)
-            else:
-                verdict = heur_judge.score(case, raw_out, mode=mode)
+        if use_judge and llm_judge is not None:
+            verdict = await llm_judge.score(case, raw_out, mode=mode)
         else:
             verdict = heur_judge.score(case, raw_out, mode=mode)
 
@@ -751,6 +770,7 @@ async def evaluate_suite_async(
     return {
         "suite": suite,
         "mode": mode,
+        "judge_kind": judge_kind,
         "total": total,
         "passed": passed_count,
         "failed": total - passed_count,
@@ -782,11 +802,21 @@ def evaluate_suite(
 
 
 def render_eval_markdown(report: dict[str, Any]) -> str:
+    judge_kind = str(report.get("judge_kind") or "heuristic")
+    if judge_kind == "heuristic":
+        judge_note = (
+            "- Judge：**规则断言**（HeuristicJudge，离线零 LLM）。分数上限为 "
+            f"{HeuristicJudge.MAX_DIMENSION_SCORE}/5，代表「规则可检查的项无违规」，"
+            "**不代表回答质量**；质量评分需用 `--judge llm`。"
+        )
+    else:
+        judge_note = "- Judge：**LLM-as-a-Judge**（LLMJudge，真实模型评分）。"
     lines = [
         f"# Weekend Radar Agent 评测报告（suite={report['suite']}, mode={report['mode']}）",
         "",
         f"- 总用例数：{report['total']} · 通过：{report['passed']} · 失败：{report['failed']}",
         f"- 总体通过率：{report['pass_rate'] * 100:.1f}% · Judge 平均分：{report['avg_judge_score']:.2f} / 5.0",
+        judge_note,
         "",
         "| 分类 | 用例数 | 通过数 | 通过率 | Judge 均分 |",
         "| --- | ---: | ---: | ---: | ---: |",
@@ -814,16 +844,34 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Weekend Radar Agent evaluation suite")
     parser.add_argument("--suite", choices=["all", "agent_eval", "bad_cases"], default="all")
     parser.add_argument("--mode", choices=["offline", "live"], default="offline")
+    parser.add_argument(
+        "--judge",
+        choices=["heuristic", "llm"],
+        default="heuristic",
+        help="heuristic=零 LLM 规则断言（分数不代表质量）；llm=真实模型 LLM-as-a-Judge",
+    )
     parser.add_argument("--no-judge", action="store_true")
     parser.add_argument("--markdown", action="store_true")
     parser.add_argument("--output", type=str, default="")
     parser.add_argument("--min-pass-rate", type=float, default=None)
     args = parser.parse_args(argv)
 
+    judge_llm = None
+    if args.judge == "llm" and not args.no_judge:
+        settings = load_agent_settings()
+        if settings.needs_api_key:
+            print(
+                "错误：--judge llm 需要可用的 LLM 网关密钥（config.local.ini 或 RADAR_LLM_KEY）。",
+                file=sys.stderr,
+            )
+            return 2
+        judge_llm = create_chat_model(settings)
+
     report = evaluate_suite(
         suite=args.suite,
         mode=args.mode,
         use_judge=not args.no_judge,
+        judge_llm=judge_llm,
     )
     rendered = render_eval_markdown(report) if args.markdown else json.dumps(report, ensure_ascii=False, indent=2)
     if args.output:

@@ -13,7 +13,7 @@
 
 1. **Rust 核心服务（默认 `:8000`）**：单二进制（Tokio + Axum + Reqwest + Rusqlite），负责多源采集、状态差分（新增/取消/改址/降价）、定时队列、天气查询、Webhook 推送、ICS/RSS 订阅与静态前端托管（`web/dist`）。
 2. **Vue 3 前端（`web/`）**：提供活动情报浏览（`IntelView`）、洞察图表（`InsightsView`）、任务与定时中控（`ConsoleView`）、配置面板（`SettingsView`）以及右下角 **Agent 智能问答弹窗**（`AgentChatWidget.vue`）。
-3. **Python LangGraph Agent 边车 + 标准 MCP Server（默认 `:8001`）**：基于 FastAPI + LangGraph `StateGraph`，提供工具调用、HITL 人工审批与交互式中断、混合检索 + 重排 + HyDE + 轻量 GraphRAG、记忆与用户画像、自适应 CoT / Beam-Search ToT 行程规划、评测与治理韧性，并通过 `stdio` 与 `POST /mcp` 对外暴露标准 MCP 服务。
+3. **Python LangGraph Agent 边车 + 标准 MCP Server（默认 `:8001`）**：基于 FastAPI + LangGraph `StateGraph`，提供工具调用、HITL 人工审批与交互式中断、混合检索 + 重排 + HyDE + 轻量 GraphRAG、记忆与用户画像、关键词触发的推理模式路由与多策略行程打分、评测与治理韧性，并通过 `stdio` 与 `POST /mcp` 对外暴露 MCP 子集服务（见 6.3）。
 
 ```mermaid
 flowchart LR
@@ -72,16 +72,16 @@ flowchart LR
 ### Phase 4：模块化重构、UI 精简与治理韧性（`780bd74`、`6a7ba02`~`0890015`、`b561a82`）
 - **目录模块化**：拆分原单文件 `graph.py` 为 `agent_service/graph/`，工具聚合至 `agent_service/tools/`，运行时与治理聚合至 `agent_service/runtime/`。
 - **前端精简与持久化**：任务中控合并「手动运行」与「定时任务」为单卡（共享城市与推送范围，字段与按钮同行，删除冗余探测/结果/说明文案）；首页筛选栏紧凑等宽、自定义下拉箭头保证文案完整显示；页脚移除冗余技术栈标签；Agent 聊天记录通过 `localStorage` 跨刷新持久化（`46b77fd`）。
-- **治理与 Agent Harness**：Token Bucket 限流与 3 态熔断器（`resilience.py`）、3 级 RBAC（`rbac.py`）、4 指标轻量 RAGAS 离线门禁（`ragas_eval.py`）、基于真实 Trace 的快照回放与坏例导出（`replay.py`）、4 门禁 GitHub Actions CI（`agent-ci.yml`）。
+- **治理与 Agent Harness**：Token Bucket 限流与 3 态熔断器（`resilience.py`）、3 级 RBAC（`rbac.py`）、4 项离线代理指标门禁（`offline_proxy_metrics.py`，零 LLM，**不是 RAGAS**；真实 RAGAS 见 `ragas_official.py`）、基于真实 Trace 的快照回放与坏例导出（`replay.py`）、4 门禁 GitHub Actions CI（`agent-ci.yml`）。
 
-### Phase 5：标准 MCP Server 与 Plan-and-Execute / 自适应 CoT / 轻量 ToT（`b3cd1ee`）
+### Phase 5：MCP Server 子集、交互式计划确认、关键词推理路由与多策略行程打分（`b3cd1ee`）
 - **标准 MCP Server（`agent_service/mcp_server.py`）**：零依赖 JSON-RPC 2.0 实现（协议版本 `2025-03-26`），同时支持 `stdio` 与 `POST /mcp` Streamable HTTP，供 Cursor / Claude / Antigravity 直接查询雷达数据。
-- **自适应 CoT / ToT 路由与思考链解析（`runtime/reasoning.py`）**：零 LLM 确定性路由器根据复杂度切换 `direct` / `cot` / `tot`，并生成执行计划；支持 `<think>...</think>` 与 `reasoning_content` 双协议流式解析。
-- **轻量 ToT 行程规划（`runtime/tot_planner.py` + `plan_tot_itinerary`）**：基于天气约束与 GraphRAG `NEARBY` 顺路边执行 Beam Search 展开、打分与剪枝，输出最优行程与备选对比；前端 `AgentChatWidget.vue` 展示可折叠「思考过程/执行计划」与 ToT 路线对比卡片。
+- **推理模式路由与思考链解析（`runtime/reasoning.py`）**：零 LLM 关键词路由器按命中线索切换 `direct` / `cot` / `tot`，并生成模板化执行计划（**不是模型规划**）；支持 `<think>...</think>` 与 `reasoning_content` 双协议流式解析。
+- **多策略行程打分（`runtime/tot_planner.py` + `plan_tot_itinerary`）**：3 条内置策略 + 可选模型提议的策略，各自贪心选活动后按天气/预算/同区/GraphRAG `NEARBY` 统一打分排序，输出最优与备选对比。**不是 Beam Search**：没有束宽、没有部分状态回溯，`explored_nodes` 是候选计数而非搜索节点数。前端 `AgentChatWidget.vue` 展示可折叠「思考过程/执行计划」与路线对比卡片。
 
 ### Phase 6：Multi-Agent、动态 Skills、安全 Sandbox、A2A 协议与交互式 Plan 模式
 - **动态 Skill 加载器（`skills/` + `agent_service/skills/`）**：支持 `SKILL.md` Frontmatter + Markdown SOP 热加载、启停、`/skill-name` 显式调用与渐进式披露（SOP 正文仅注入 `HumanMessage`，保护 Prefix KV Cache）。内置 4 个专题技能：`rainy-day-guide`、`family-kids-weekend`、`free-expo-hunter`、`weekend-budget-audit`。
-- **Multi-Agent（Supervisor / Router / Handoff，`agent_service/graph/multi_agent.py`）**：新增 `supervisor` 节点，零 LLM 确定性分派给 `discovery`（活动发现专家）/ `planner`（行程规划专家）/ `ops`（雷达运维专家），按专家隔离绑定工具子集，并支持 `handoff_to_agent` 显式交接（单轮最多 2 次防乒乓）。
+- **专家角色路由（`agent_service/graph/multi_agent.py`）**：`supervisor` 节点按关键词表零 LLM 分派给 `discovery` / `planner` / `ops` 三个**角色**，按角色隔离绑定工具子集并注入对应 directive。`handoff_to_agent` 只切换 `active_agent` 与 directive（单轮最多 2 次防乒乓），**不换模型、不换上下文**——是单模型多角色，不是多智能体。
 - **交互式 Plan 模式（`plan_review` 节点 + 前端 Plan 开关/确认卡）**：`plan_mode=true` 时先在只读阶段生成结构化 `PlanApprovalPayload` 并暂停，支持 `approve_plan`（批准执行）、`revise_plan`（附修改意见重拟）与 `cancel_plan`（取消退出）。
 - **安全 Python 沙箱（`agent_service/runtime/sandbox.py` + `run_python_analysis`）**：AST 静态白名单校验（禁 `os/subprocess/open/eval/__*__`）+ 隔离子进程（`-I` + `RLIMIT_CPU/FSIZE/NOFILE` + 超时强杀），用于精准统计、占比、均价与预算组合计算。
 - **标准 A2A 协议（`agent_service/a2a/`）**：提供 `GET /.well-known/agent.json` Agent Card 发现、SQLite `A2ATaskStore`、`POST /a2a` JSON-RPC 2.0（`message/send`、`message/stream`、`tasks/get`、`tasks/list`、`tasks/cancel`）以及 `A2AClient` 异步客户端；Agent 内部中断原生映射为 A2A `input-required` 状态。
@@ -130,8 +130,8 @@ weekend-radar/
 │   │   ├── tracing.py           # RunTracer 链路追踪存储
 │   │   ├── resilience.py        # TokenBucketRateLimiter + 3 态 CircuitBreaker
 │   │   ├── rbac.py              # 3 级 RBAC (viewer / operator / admin)
-│   │   ├── reasoning.py         # 自适应 CoT/ToT 路由器 + 双协议思考链流式解析
-│   │   └── tot_planner.py       # 天气感知 Beam-Search ToT 多日行程规划器
+│   │   ├── reasoning.py         # 关键词推理模式路由器 + 双协议思考链流式解析
+│   │   └── tot_planner.py       # 天气感知多策略行程打分规划器（非 Beam Search）
 │   ├── retrieval/               # 检索与图谱层
 │   │   ├── embeddings.py        # OpenAI 兼容 Embedding 提供商 + 本地哈希降级
 │   │   ├── vector_store.py      # EventIndexStore（SQLite FTS5 + sqlite-vec）
@@ -144,12 +144,13 @@ weekend-radar/
 │   ├── eval/                    # 评测与 Agent Harness
 │   │   ├── run_eval.py          # Agent Eval + Bad Case 回归入口
 │   │   ├── retrieval_eval.py    # 7 组检索消融实验
-│   │   ├── ragas_eval.py        # 4 指标轻量 RAGAS 离线评测
+│   │   ├── offline_proxy_metrics.py  # 4 项离线代理指标（非 RAGAS）
+│   │   ├── ragas_official.py    # 官方 ragas 库指标（需真实模型）
 │   │   ├── judge.py             # Heuristic / LLM-as-a-Judge 评分器
 │   │   ├── benchmark.py         # 延迟与 Token 基准测试
 │   │   ├── replay.py            # Trace 快照回放与坏例导出
 │   │   └── datasets/            # agent_eval.jsonl / bad_cases.jsonl / retrieval_eval.jsonl
-│   └── tests/                   # 9 个单元测试模块（78 条用例）
+│   └── tests/                   # 13 个单元测试模块（161 条用例）
 │
 ├── web/src/                     # Vue 3 SPA
 │   ├── App.vue                  # 顶栏布局与精简页脚
@@ -201,7 +202,7 @@ flowchart TD
 | `get_weekend_weather` | 只读 / `viewer` | 调用 `GET /api/weather`，查询周末天气与室内外建议 |
 | `plan_weekend_combo` | 只读 / `viewer` | 调用 `POST /api/plan/combo`，生成基础周末组合 |
 | `semantic_search_events` | 只读 / `viewer` | Hybrid RAG（向量 + BM25 + RRF + 重排 + 按需 HyDE + GraphRAG） |
-| `plan_tot_itinerary` | 只读 / `viewer` | 结合天气与 GraphRAG 顺路边执行 Beam-Search ToT 多日行程规划 |
+| `plan_tot_itinerary` | 只读 / `viewer` | 结合天气与 GraphRAG 顺路边对多条策略行程打分排序，输出最优与备选 |
 | `run_python_analysis` | 沙箱只读 / `viewer` | 隔离 Python 子进程（AST 白名单 + 资源限额），精算活动统计/均价/预算组合 |
 | `handoff_to_agent` | 编排只读 / `viewer` | 在 `discovery` / `planner` / `ops` 间显式交接子任务（单轮上限 2 次） |
 | `request_user_location` | 交互中断 / `viewer` | 触发前端定位权限申请并等待坐标/城区回传 |
@@ -223,20 +224,20 @@ flowchart TD
 - **用户画像（`agent_service/retrieval/personalization.py`）**：`UserProfileStore` 维护城市/区域/品类/预算等偏好，用于召回个性化加权。
 - **幂等与链路追踪（`agent_service/runtime/`）**：`IdempotencyStore` 防止重复写操作；`RunTracer` 持久化每次运行的步骤耗时、工具调用与 Token 消耗。
 
-### 4.5 自适应 CoT / ToT 推理与双协议解析
+### 4.5 推理模式路由与双协议解析
 - `classify_reasoning_mode`（`agent_service/runtime/reasoning.py`）为**零 LLM 确定性路由器**：
   - 含规划动词 + 多时段/顺路/对比线索 → `tot`（引导调用 `plan_tot_itinerary` 并生成 4 步执行计划）
   - 命中 ≥2 项约束（天气/预算/区域/品类/人群/筛选/定位）→ `cot`（生成 3 步推理引导）
   - 其余短查询 → `direct`（零额外开销）
 - `strip_think_tags` 与流式解析器同时兼容 `<think>...</think>` 标签与 DeepSeek/OpenAI 风格的 `reasoning_content` 字段，将思考过程与正文分离推流到前端可折叠面板。
-- `tot_planner.py` 在候选活动池上结合天气（不利天气优先室内）、预算、同区/GraphRAG `NEARBY` 顺路边执行 Beam Search，输出最优方案与被剪枝的备选路线对比。
+- `tot_planner.py` 在候选活动池上结合天气（不利天气优先室内）、预算、同区/GraphRAG `NEARBY` 顺路边，对每条策略各做一次确定性选择与打分，输出最优方案与备选路线对比（无树搜索）。
 
 ### 4.6 安全护栏、RBAC 与韧性保护
 - **Guardrails（`runtime/guardrails.py`）**：输入侧 Prompt Injection 拦截与策略拦截；输出侧事实落地校验与密钥脱敏。
 - **3 级 RBAC（`runtime/rbac.py`）**：
   - `viewer`：只读查询、检索、规划与交互中断工具
   - `operator`：在 `viewer` 基础上增加写工具（`trigger_city_crawl`、`send_weekend_digest`）、`retrieval:sync`、`traces:read`
-  - `admin`：全量权限（含 `embedding:write`、`embedding:secret`、`traces:all`、`memory:admin`）
+  - `admin`：全量权限（含 `embedding:write`、`embedding:secret`、跨用户读 Trace 的 `traces:all`）；按用户隔离的记忆/画像访问由 `check_user_scope` 判定，不走权限字符串
   - **向后兼容规则**：未配置 `AGENT_RBAC_TOKENS` 且无 `X-Agent-Role` 请求头时，`resolve_request_role` 默认返回 `admin`（保持单人本地/私网免鉴权体验）；配置 `AGENT_RBAC_TOKENS` 后切换为严格令牌映射模式。
 - **限流与熔断（`runtime/resilience.py`）**：线程安全的按 Key `TokenBucketRateLimiter`（限流返回 `429`）以及 3 态 `CircuitBreaker`（`closed` → `open` → `half_open`），保护 LLM / Embedding / Rerank / Radar 等外部依赖并在故障时平滑降级。
 
@@ -303,10 +304,10 @@ GitHub Actions 工作流 [.github/workflows/agent-ci.yml](./.github/workflows/ag
 
 | 门禁 | 命令 | 最新验证基线（`b3cd1ee`） |
 | --- | --- | --- |
-| 1. 单元测试 | `python3 -m unittest discover -s agent_service/tests -v` | **56 / 56 OK** |
+| 1. 单元测试 | `python3 -m unittest discover -s agent_service/tests -v` | 161 条；其中 4 条 `test_ragas_official` 依赖官方 ragas 库（`requirements.txt` 已含 `ragas>=0.4.0`），未安装时 ERROR |
 | 2. Agent 离线评测 & Bad Case | `python3 -m agent_service.eval.run_eval --suite all --mode offline --markdown --min-pass-rate 0.95` | **42 / 42 (100.0%, Judge 5.00/5.0)** |
 | 3. 7 组检索消融实验 | `python3 -m agent_service.eval.retrieval_eval --min-recall5 0.90 --min-ndcg5 0.93` | `hybrid_rerank`: R@5 `0.912`, MRR `1.000`, NDCG@5 `0.957`<br>`hybrid_rerank + hyde + graph_rag`: R@5 **`0.950`** (+0.038), MRR `1.000`, NDCG@5 **`0.971`** (+0.014) |
-| 4. RAGAS 4 指标离线门禁 | `python3 -m agent_service.eval.ragas_eval --mode offline --min-faithfulness 0.85 --min-context-precision 0.85` | Context Precision `0.879`、Context Recall `0.983`、Faithfulness `0.947`、Answer Relevancy `0.647`、Overall `0.864` |
+| 4. 离线代理指标门禁（非 RAGAS） | `python3 -m agent_service.eval.offline_proxy_metrics --mode offline --min-faithfulness 0.85 --min-context-precision 0.85` | Context Precision `0.879`、Context Recall `0.983`、Faithfulness `0.947`、Answer Relevancy `0.647`、Overall `0.864` |
 
 另提供 Trace 回放与坏例导出工具：`python3 -m agent_service.eval.replay`（支持将线上/本地异常 Trace 一键转为 `bad_cases.jsonl` 回归用例）。
 
@@ -343,12 +344,16 @@ cargo run -- --self-test
 
 ## 9. 能力成熟度盘点与后续演进方向
 
-### 9.1 Agent 工程能力矩阵（去重共 28 项）
+### 9.1 Agent 工程能力矩阵
 
-| 状态 | 数量 | 覆盖项 |
-| --- | --- | --- |
-| ✅ 已完成 | 27 | Function Calling / Tool Use、ReAct、Agent Loop、Prompt Engineering、结构化输出、成本与延迟优化（SSE/Token/KV Cache/并发）、Plan-and-Execute（含交互式 Plan 模式）、CoT / ToT / Reasoning、Memory、Context Engineering、State / Checkpointer、Workflow / DAG、Multi-Agent、Subagent / Supervisor / Router / Handoff、Skill / 插件动态加载、Sandbox / 代码执行、Hybrid Search / Rerank、Agentic RAG + GraphRAG + HyDE、Evaluation / Benchmark / Bad Case / RAGAS / LLM-as-a-Judge、Agent Harness（CI + Trace Replay）、Agent Runtime、HITL 人机协同、Observability / Tracing、Guardrails / Prompt Injection / RBAC、Retry / Fallback / 限流熔断、MCP、A2A |
-| 🟡 部分完成 | 1 | RAG 文档解析与切分（结构化活动库全链路已完成；非结构化 PDF / Markdown 长文档解析切分按需补充） |
+按「实现深度」而非「是否有同名代码」分级。命名存在但实现深度不足的项单列，避免把
+"写了模块"误读成"具备能力"。
+
+| 状态 | 覆盖项 |
+| --- | --- |
+| ✅ 实现完整、可验证 | Function Calling / Tool Use、ReAct、Agent Loop、Prompt Engineering、结构化输出（含多级降级）、成本与延迟优化（SSE/预算/KV Cache/只读并发与缓存）、Memory、Context Engineering、State / Checkpointer、Workflow / DAG、Skill 动态加载与渐进式披露、Sandbox 代码执行（AST + 干净模块 + 审计钩子三层）、Hybrid Search / Rerank / RRF、Agentic RAG + GraphRAG + HyDE、Bad Case 回归与规则评测、Agent Harness（CI 门禁 + Trace Replay）、Agent Runtime、HITL 人机协同、Observability / Tracing、Guardrails / RBAC / 输出接地、Retry / Fallback / 限流熔断 |
+| 🟡 有实现但深度不足 | **专家角色路由**（单模型 + 3 套 directive + 工具子集，`handoff` 不换模型不换上下文，不是多智能体）、**多策略行程打分**（3 条固定策略贪心选活动后统一打分，无束宽无回溯，不是 Beam Search / ToT）、**交互式计划确认**（计划由关键词模板生成，非模型规划）、**推理模式路由**（零 LLM 关键词计数，非自适应 CoT）、**离线代理指标**（零 LLM 近似，非 RAGAS；官方 RAGAS 需真实模型、不在 CI）、**注入检测**（正则首轮过滤，可被改写绕过；已覆盖工具返回内容）、**MCP / A2A**（协议子集，见 6.3 与 Phase 6） |
+| ⬜ 未实现 | RAG 文档解析与切分（结构化活动库全链路已完成；非结构化 PDF / Markdown 长文档按需补充）、`tasks/resubscribe` / push notification / 逐级流式进度、真实模型的质量评分基线（`--judge llm` 已可用但尚未纳入 CI） |
 
 ### 9.2 优先级路线图
 

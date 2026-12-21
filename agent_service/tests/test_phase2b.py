@@ -320,7 +320,6 @@ class Phase2BTests(unittest.IsolatedAsyncioTestCase):
             h = health_res.json()
             for feat in (
                 "long_term_memory",
-                "unified_tool_errors",
                 "idempotency_recovery",
                 "end_to_end_tracing",
             ):

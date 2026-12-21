@@ -435,8 +435,8 @@ class InteractiveInterruptsTests(unittest.IsolatedAsyncioTestCase):
     def test_fastapi_location_endpoints_and_health_features(self) -> None:
         with TestClient(app) as client:
             h = client.get("/api/agent/health").json()
-            self.assertIn("interactive_clarification", h["features"])
-            self.assertIn("location_permission", h["features"])
+            self.assertIn("request_user_location", h["tools"])
+            self.assertIn("ask_user_clarification", h["tools"])
             self.assertIn("request_user_location", h["tools"])
             self.assertIn("ask_user_clarification", h["tools"])
 

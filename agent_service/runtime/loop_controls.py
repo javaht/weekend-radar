@@ -140,7 +140,12 @@ def compress_observation(
     raw_output: str,
     max_chars: int = 2400,
 ) -> str:
-    """压缩送入上下文的工具观察结果（保留关键结构，原始完整文本仍由 state.observations 保存用于护栏校验）。"""
+    """压缩送入上下文的工具观察结果（保留关键结构，原始完整文本仍由 state.observations 保存用于护栏校验）。
+
+    ``tool_name`` is accepted for call-site readability and future per-tool strategies;
+    the current implementation is shape-driven (it inspects the JSON keys) and does not
+    branch on it.
+    """
     _ = tool_name
     text = raw_output or ""
     if max_chars <= 0:
@@ -372,14 +377,27 @@ class TokenBudget:
     ) -> "TokenBudget":
         if not isinstance(data, dict) or not data:
             return cls(max_total_tokens=default_max_total_tokens)
+
+        def _int(key: str, fallback: int) -> int:
+            # ``or`` would rewrite an explicit 0 into the fallback: max_total_tokens=0 means
+            # "no budget limit" and reserve_for_synthesis=0 means "no synthesis reserve",
+            # so only a missing or None value may fall back.
+            raw = data.get(key)
+            if raw is None:
+                return fallback
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                return fallback
+
         return cls(
-            max_total_tokens=int(data.get("max_total_tokens") or default_max_total_tokens),
-            reserve_for_synthesis=int(data.get("reserve_for_synthesis") or 3000),
-            prompt_tokens=int(data.get("prompt_tokens") or 0),
-            completion_tokens=int(data.get("completion_tokens") or 0),
-            total_tokens=int(data.get("total_tokens") or 0),
-            estimated_calls=int(data.get("estimated_calls") or 0),
-            cached_tokens=int(data.get("cached_tokens") or 0),
+            max_total_tokens=_int("max_total_tokens", default_max_total_tokens),
+            reserve_for_synthesis=_int("reserve_for_synthesis", 3000),
+            prompt_tokens=_int("prompt_tokens", 0),
+            completion_tokens=_int("completion_tokens", 0),
+            total_tokens=_int("total_tokens", 0),
+            estimated_calls=_int("estimated_calls", 0),
+            cached_tokens=_int("cached_tokens", 0),
         )
 
 
@@ -492,11 +510,18 @@ def extract_observation_fingerprints(
 
 @dataclass
 class ConvergenceTracker:
-    """轻量收敛状态跟踪器：记录已知信息指纹、无进展连击次数与近期思考文本。"""
+    """轻量收敛状态跟踪器：记录已知信息指纹、无进展连击次数与近期思考文本。
+
+    Failed steps are counted separately from no-progress steps: a failed tool call is an
+    error the model may legitimately retry with corrected arguments, so treating it as
+    "no new information" would cut the loop off before it can recover. The separate
+    ``failed_streak`` still bounds that retrying.
+    """
 
     known_fingerprints: list[str] = field(default_factory=list)
     no_progress_streak: int = 0
     recent_thoughts: list[str] = field(default_factory=list)
+    failed_streak: int = 0
 
     def record_step(
         self,
@@ -505,13 +530,21 @@ class ConvergenceTracker:
     ) -> int:
         known_set = set(self.known_fingerprints)
         step_fps: set[str] = set()
+        any_failed = False
         for tool_name, raw_output, ok in step_observations:
+            if not ok:
+                any_failed = True
             step_fps |= extract_observation_fingerprints(tool_name, raw_output, ok)
 
         new_fps = sorted(step_fps - known_set)
         if new_fps:
             self.known_fingerprints.extend(new_fps)
             self.no_progress_streak = 0
+            self.failed_streak = 0
+        elif any_failed:
+            # A failed attempt is not evidence of spinning; the model may fix its args
+            # and retry. Only repeated failures with nothing new are a dead end.
+            self.failed_streak += 1
         else:
             self.no_progress_streak += 1
 
@@ -528,6 +561,7 @@ class ConvergenceTracker:
             "known_fingerprints": list(self.known_fingerprints),
             "no_progress_streak": self.no_progress_streak,
             "recent_thoughts": list(self.recent_thoughts),
+            "failed_streak": self.failed_streak,
         }
 
     @classmethod
@@ -538,6 +572,7 @@ class ConvergenceTracker:
             known_fingerprints=list(data.get("known_fingerprints") or []),
             no_progress_streak=int(data.get("no_progress_streak") or 0),
             recent_thoughts=list(data.get("recent_thoughts") or []),
+            failed_streak=int(data.get("failed_streak") or 0),
         )
 
 
@@ -551,12 +586,24 @@ def is_converging(
     tracker: ConvergenceTracker,
     max_no_progress_steps: int = 2,
     thought_similarity_threshold: float = 0.88,
+    max_failed_steps: int = 3,
 ) -> ConvergenceResult:
-    """判断循环是否仍在有效收敛：连续无新增信息或高度重复空转则返回 False 触发提前退出。"""
+    """判断循环是否仍在有效收敛：连续无新增信息或高度重复空转则返回 False 触发提前退出。
+
+    Failures get their own, looser budget (``max_failed_steps``): a single failed tool call
+    is usually a bad argument the model can correct, so it must not stop the loop the way a
+    genuinely redundant step does. Only repeated failures with nothing new are a dead end.
+    """
     if max_no_progress_steps > 0 and tracker.no_progress_streak >= max_no_progress_steps:
         return ConvergenceResult(
             is_converging=False,
             reason=f"连续 {tracker.no_progress_streak} 轮未获取到新的有效信息，提前收敛并基于已有结果作答。",
+        )
+
+    if max_failed_steps > 0 and tracker.failed_streak >= max_failed_steps:
+        return ConvergenceResult(
+            is_converging=False,
+            reason=f"连续 {tracker.failed_streak} 轮工具调用失败且无新增信息，停止重试并基于已有结果作答。",
         )
 
     if tracker.no_progress_streak >= 1 and len(tracker.recent_thoughts) >= 2:

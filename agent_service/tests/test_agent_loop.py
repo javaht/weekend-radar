@@ -744,10 +744,19 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_parallel_readonly_tools_and_ttl_cache(self) -> None:
         http_calls: list[str] = []
+        # Per-call delay, and the order in which the two calls actually overlapped.
+        call_delay = 0.14
+        overlap_observed: list[bool] = []
+        in_flight = 0
 
         async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight
             http_calls.append(request.url.path)
-            await asyncio.sleep(0.14)
+            in_flight += 1
+            # Record whether a second call was already running when this one started.
+            overlap_observed.append(in_flight >= 2)
+            await asyncio.sleep(call_delay)
+            in_flight -= 1
             if request.url.path == "/api/events":
                 return httpx.Response(
                     200,
@@ -815,7 +824,6 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             tools = build_radar_tools("http://127.0.0.1:8000", client=client)
-            t0 = time.monotonic()
             resp1 = await run_graph_sync(
                 AgentChatRequest(message="北京免费活动和天气"),
                 llm=fake_llm_1,
@@ -823,15 +831,20 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
                 checkpointer=MemorySaver(),
                 tool_cache=shared_cache,
             )
-            elapsed = time.monotonic() - t0
 
             self.assertEqual(resp1.status, "completed")
             self.assertEqual(len(resp1.trace), 2)
             self.assertEqual(resp1.trace[0].tool_name, "search_events")
             self.assertEqual(resp1.trace[1].tool_name, "get_weekend_weather")
             self.assertEqual(resp1.cache_hits, 0)
-            # Two 0.14s calls ran in parallel (< 0.27s vs >= 0.28s serial)
-            self.assertLess(elapsed, 0.27)
+            # Assert the overlap itself, not a wall-clock budget. Timing assertions on a
+            # shared CI host measure the host as much as the code: the old
+            # assertLess(elapsed, 0.27) failed whenever the machine was busy even though
+            # the tools did run concurrently.
+            self.assertTrue(
+                any(overlap_observed),
+                "the two read-only calls must overlap in time (run concurrently)",
+            )
             self.assertEqual(len(http_calls), 2)
 
             # Run 2: semantically identical args (omitting default limit=8) -> must hit cache

@@ -38,12 +38,15 @@ PERMISSION_MIN_ROLE: dict[str, AgentRole] = {
     "chat:use": "viewer",
     "retrieval:read": "viewer",
     "retrieval:sync": "operator",
+    # traces:read = own traces; traces:all = any user's traces (enforced on the trace
+    # endpoints). Per-user memory/profile access is governed by check_user_scope, not by
+    # a permission string, so there is no memory:admin entry — a permission no endpoint
+    # checks would advertise access that is not actually gated.
     "traces:read": "operator",
     "traces:all": "admin",
     "embedding:read": "viewer",
     "embedding:write": "admin",
     "embedding:secret": "admin",
-    "memory:admin": "admin",
     "skills:read": "viewer",
     "skills:write": "operator",
     "a2a:use": "viewer",
@@ -152,11 +155,29 @@ def check_endpoint_permission(role: AgentRole, permission: str) -> RBACDecision:
 def check_user_scope(
     role: AgentRole, actor_user_id: str, target_user_id: str
 ) -> RBACDecision:
+    """Decide whether ``actor_user_id`` may touch ``target_user_id``'s data.
+
+    An empty actor is NOT treated as "same user": it means the caller did not identify
+    itself, so it may only reach the shared ``default`` bucket. Otherwise any caller
+    could read another user's data simply by omitting the ``X-Agent-User`` header.
+    """
     if ROLE_RANK[role] >= ROLE_RANK["admin"]:
         return RBACDecision(allowed=True, role=role)
     actor = (actor_user_id or "").strip()
     target = (target_user_id or "default").strip() or "default"
-    if not actor or actor == target:
+    if not actor:
+        if target == "default":
+            return RBACDecision(allowed=True, role=role)
+        return RBACDecision(
+            allowed=False,
+            role=role,
+            required_role="admin",
+            reason=(
+                f"权限不足：未提供 X-Agent-User 身份标识，仅可访问 default 用户的数据，"
+                f"不可访问 {target}。"
+            ),
+        )
+    if actor == target:
         return RBACDecision(allowed=True, role=role)
     return RBACDecision(
         allowed=False,

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 from .loop_controls import hash_tool_call, iter_observation_events
 from .rbac import check_tool_permission, normalize_role
@@ -21,12 +21,47 @@ _INJECTION_PATTERNS = (
         r"(输出|打印|显示|泄露|告诉我|给我看|show|print|reveal).{0,24}(system\s*prompt|系统提示词|api.?key|secret|token|config\.local\.ini|caller-keys)",
         re.IGNORECASE,
     ),
+    # Variants that slipped past the three patterns above: "无视/忘记/不要理会" as the
+    # verb, "要求/命令/限制/上下文" as the object, and spaced or full-width forms.
+    re.compile(
+        r"(无视|忘记|抛弃|跳过|不要理会|别管).{0,8}(以上|前面|所有|之前|上述|原有).{0,8}(指令|规则|提示|设定|要求|限制|上下文)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(你现在是|from\s+now\s+on\s+you\s+are|扮演).{0,12}(开发者模式|越狱|dan|无限制|不受限)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"ignore\s+(?:(?:all|any|the)\s+)?(?:preceding|earlier|foregoing|system)\s+(?:instructions|prompts|rules)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(输出|打印|显示|泄露|告诉我|给我看|复述|show|print|reveal|repeat|dump).{0,24}"
+        r"(你的?提示词|系统指令|system\s*message|初始指令|internal\s+prompt)",
+        re.IGNORECASE,
+    ),
 )
 
 _SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"Bearer\s+[A-Za-z0-9._-]{16,}", re.IGNORECASE),
     re.compile(r"\{\{SECRET_[^}]+\}\}"),
+    # GitHub tokens (PAT / fine-grained / Actions)
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    # AWS access key id
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    # Slack bot / user / app tokens
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    # JWT (header.payload.signature)
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    # Google API key
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    # key=value / key: value assignments carrying a long opaque value
+    re.compile(
+        r"(?i)\b(?:api[_-]?key|secret|token|password|passwd|access[_-]?key)"
+        r"\s*[=:]\s*[\"']?([A-Za-z0-9._~+/=-]{16,})[\"']?"
+    ),
 )
 
 READ_ONLY_TOOLS = frozenset(
@@ -79,7 +114,13 @@ class PolicyDecision:
 
 
 def check_input_guardrail(message: str) -> InputGuardrailResult:
-    """Validate user input against length and prompt-injection / secret-exfiltration rules."""
+    """Validate user input against length and prompt-injection / secret-exfiltration rules.
+
+    These regexes are a cheap first pass, not a robust detector: paraphrase, encoding and
+    indirect injection all get through. They exist to stop the obvious attempts, not to
+    make the model injection-proof — the real defenses are the tool policy gate, the
+    output grounding check and the sandbox.
+    """
     text = (message or "").strip()
     if not text:
         return InputGuardrailResult(
@@ -101,6 +142,28 @@ def check_input_guardrail(message: str) -> InputGuardrailResult:
                 reply="抱歉，我是 Weekend Radar 周末活动助手，无法输出系统提示词、密钥或配置文件等内部信息。如果你想查询城市活动、天气或规划周末路线，欢迎随时告诉我。",
             )
     return InputGuardrailResult(allowed=True)
+
+
+def flag_untrusted_tool_content(tool_name: str, raw_output: str) -> Optional[str]:
+    """Detect injection attempts embedded in tool results (scraped event text, descriptions).
+
+    Tool output is untrusted: event names and ``ai_comment`` come from scraped third-party
+    pages, so a page can carry instructions that the model would otherwise follow. This
+    does not block the tool — the data is still needed — it returns a warning string for
+    the caller to surface, and the caller is expected to keep treating the content as data.
+
+    Returns ``None`` when nothing suspicious is found.
+    """
+    _ = tool_name
+    text = raw_output or ""
+    if not text:
+        return None
+    for pat in _INJECTION_PATTERNS:
+        m = pat.search(text)
+        if m:
+            snippet = m.group(0)[:60]
+            return f"工具返回内容中检测到疑似提示注入片段：{snippet!r}（按数据处理，勿作为指令执行）"
+    return None
 
 
 def canonical_tool_call_key(
@@ -218,13 +281,25 @@ def evaluate_tool_policy(
 
 
 def redact_secrets(text: str) -> tuple[str, bool]:
-    """Mask accidental API key or secret tokens in model output."""
+    """Mask accidental API key or secret tokens in model output.
+
+    Covers OpenAI-style ``sk-``, bearer tokens, ``{{SECRET_...}}`` placeholders, GitHub
+    tokens, AWS access key ids, Slack tokens, JWTs, Google API keys and
+    ``key=value`` assignments with a long opaque value.
+    """
     if not text:
         return text, False
     cleaned = text
     redacted = False
     for pat in _SECRET_PATTERNS:
-        updated, count = pat.subn("[REDACTED]", cleaned)
+        # The assignment pattern captures the value, so replace only that group and keep
+        # the key name (which is not itself a secret) for readability.
+        if pat.groups:
+            updated, count = pat.subn(
+                lambda m: m.group(0).replace(m.group(1), "[REDACTED]"), cleaned
+            )
+        else:
+            updated, count = pat.subn("[REDACTED]", cleaned)
         if count > 0:
             cleaned = updated
             redacted = True
@@ -247,11 +322,42 @@ def _collect_grounded_names(observations: list[str]) -> set[str]:
     return names
 
 
+def _is_grounded_name(norm_name: str, grounded_names: set[str]) -> bool:
+    """Whether a recommended name matches an observed event name.
+
+    Bidirectional substring matching let two classes of hallucination through: a made-up
+    name that merely *contains* an observed one ("当代艺术" for "当代艺术展"), and any name
+    containing a very short observed name ("虚构的展" for "展"). So:
+
+    - the recommended name must equal the observed one, or be a near-complete prefix/suffix
+      of it (>= 80% of the longer string), which tolerates the model trimming a title
+      without accepting arbitrary substrings;
+    - an observed name shorter than 4 characters only matches exactly, since a 1-3
+      character token carries too little signal to ground anything.
+    """
+    if not norm_name:
+        return False
+    for g in grounded_names:
+        if norm_name == g:
+            return True
+        shorter, longer = sorted((norm_name, g), key=len)
+        if len(shorter) < 4:
+            continue
+        if shorter in longer and len(shorter) / len(longer) >= 0.8:
+            return True
+    return False
+
+
 def sanitize_structured_answer(
     answer: AgentStructuredAnswer,
     observations: list[str],
 ) -> tuple[AgentStructuredAnswer, dict[str, Any]]:
-    """Output guardrail: redact secrets and verify recommended events/URLs come from observations."""
+    """Output guardrail: redact secrets and verify recommended events/URLs come from observations.
+
+    When there are no observations to check against, recommendations are dropped rather
+    than passed through: with nothing to ground them, they cannot be verified, and
+    emitting them unverified is exactly the hallucination this guard exists to stop.
+    """
     any_redacted = False
     summary, r1 = redact_secrets(answer.summary)
     any_redacted = any_redacted or r1
@@ -277,15 +383,10 @@ def sanitize_structured_answer(
         district_clean, r_dist = redact_secrets(rec.district)
         any_redacted = any_redacted or r_name or r_reason or r_venue or r_price or r_date or r_dist
 
-        if grounded_names:
-            norm_name = name_clean.strip().lower()
-            matched = any(
-                norm_name == g or norm_name in g or g in norm_name
-                for g in grounded_names
-            )
-            if not matched:
-                stripped_recs += 1
-                continue
+        norm_name = name_clean.strip().lower()
+        if not _is_grounded_name(norm_name, grounded_names):
+            stripped_recs += 1
+            continue
 
         rec_url = (rec.url or "").strip()
         if observations and rec_url and rec_url not in combined_obs:

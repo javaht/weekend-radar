@@ -151,6 +151,11 @@ class AgentSettings:
     max_tool_calls: int = 50
     token_budget: int = 524288
     max_wall_time: float = 90.0
+    # Compaction threshold, not a claim about the model's window. 256k exceeds the real
+    # context of most models this project targets (64k-128k), so with the default the
+    # compactor never runs and an over-long conversation fails at the gateway instead of
+    # being trimmed here. Set AGENT_CONTEXT_MAX_TOKENS to your model's actual
+    # window minus the reply budget.
     context_max_tokens: int = 262144
     reasoning_effort: str = "auto"
     # 定时评测（LLM-as-a-Judge）：每天 eval_schedule_time 跑一次 live 评测并入库

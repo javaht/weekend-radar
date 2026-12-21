@@ -160,7 +160,13 @@ def compact_messages_for_llm(
     max_context_tokens: int = 262144,
     stale_tool_max_chars: int = 600,
 ) -> tuple[list[BaseMessage], dict[str, int]]:
-    """Non-destructively compact older ToolMessages/history when approaching context token limit."""
+    """Non-destructively compact older ToolMessages/history when approaching context token limit.
+
+    ``max_context_tokens`` is a threshold for when to start trimming, not a statement about
+    the model's real window: the default (256k) is above the window of most models this
+    project targets, so compaction effectively never triggers unless the caller passes a
+    realistic limit. See ``AgentSettings.context_max_tokens``.
+    """
     est = estimate_tokens(messages)
     if est <= max_context_tokens or not messages:
         return list(messages), {
@@ -218,11 +224,15 @@ def compact_messages_for_llm(
         middle = list(working[start_hist:last_human_idx])
         tail = list(working[last_human_idx:])
 
-        while middle and estimate_tokens([*prefix, *middle, *tail]) > max_context_tokens:
-            middle.pop(0)
-            dropped_history_msgs += 1
+        # Drop whole turns, never individual messages: an AIMessage carrying tool_calls must
+        # keep its ToolMessages, otherwise the next model call fails on an orphaned
+        # tool_call_id. A turn is a HumanMessage plus everything up to the next HumanMessage.
+        turns = _split_into_turns(middle)
+        while turns and estimate_tokens([*prefix, *_flatten(turns), *tail]) > max_context_tokens:
+            dropped = turns.pop(0)
+            dropped_history_msgs += len(dropped)
 
-        working = [*prefix, *middle, *tail]
+        working = [*prefix, *_flatten(turns), *tail]
         est = estimate_tokens(working)
 
     return working, {
@@ -230,3 +240,27 @@ def compact_messages_for_llm(
         "dropped_history_msgs": dropped_history_msgs,
         "estimated_tokens": est,
     }
+
+
+def _split_into_turns(messages: list[BaseMessage]) -> list[list[BaseMessage]]:
+    """Group messages into turns that must be dropped together.
+
+    A turn starts at a HumanMessage and absorbs everything up to the next one, so an
+    AIMessage with tool_calls always stays paired with its ToolMessages. Messages before
+    the first HumanMessage (e.g. an orphaned AI turn from an earlier compaction) form
+    their own leading group and are dropped first.
+    """
+    turns: list[list[BaseMessage]] = []
+    current: list[BaseMessage] = []
+    for msg in messages:
+        if isinstance(msg, HumanMessage) and current:
+            turns.append(current)
+            current = []
+        current.append(msg)
+    if current:
+        turns.append(current)
+    return turns
+
+
+def _flatten(turns: list[list[BaseMessage]]) -> list[BaseMessage]:
+    return [msg for turn in turns for msg in turn]

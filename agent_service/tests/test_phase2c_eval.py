@@ -69,7 +69,12 @@ class Phase2CEvalTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertGreaterEqual(report["total"], 30)
         self.assertEqual(report["failed"], 0, msg=f"Eval failures: {report['failures']}")
-        self.assertGreaterEqual(report["avg_judge_score"], 4.5)
+        # The offline judge is rules-only and caps at HeuristicJudge.MAX_DIMENSION_SCORE, so
+        # it must NOT reach a perfect score — that ceiling is what keeps a rules pass from
+        # being mistaken for a quality measurement. Assert the ceiling, not 4.5.
+        self.assertLess(report["avg_judge_score"], 5.0)
+        self.assertGreaterEqual(report["avg_judge_score"], 3.5)
+        self.assertIn("规则", render_eval_markdown(report))
 
     async def test_llm_judge_structured_and_heuristic_fallback(self) -> None:
         case = {

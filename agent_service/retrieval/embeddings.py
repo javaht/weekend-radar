@@ -328,7 +328,14 @@ def create_embedding_provider(
     project_root: Optional[Path] = None,
     circuit_breaker: Optional[Any] = None,
 ) -> EmbeddingProvider:
-    """Create remote OpenAI-compatible provider from [embedding] config/env, else LocalHashEmbeddingProvider."""
+    """Create remote OpenAI-compatible provider from [embedding] config/env, else LocalHashEmbeddingProvider.
+
+    A configured ``model`` with no reachable ``base_url`` raises instead of silently
+    falling back to hash vectors: the two live in incompatible vector spaces, so a silent
+    fallback writes hash vectors into an index that may already hold remote ones (and the
+    reverse), which AGENTS.md forbids. Leaving ``model`` empty is the supported way to ask
+    for hash vectors.
+    """
     emb = load_embedding_settings(project_root=project_root)
     if emb.model:
         base_url = emb.base_url
@@ -346,6 +353,12 @@ def create_embedding_provider(
                 timeout=emb.timeout,
                 circuit_breaker=circuit_breaker,
             )
+        raise EmbeddingUnavailableError(
+            f"已配置 embedding 模型 '{emb.model}'，但 [embedding] base_url 与 [llm] base_url 均为空，"
+            "无法确定向量服务地址。为避免把本地哈希向量写入远端向量索引，本次启动中止；"
+            "请补全 base_url，或清空 model 以明确使用本地哈希向量。"
+        )
 
     local_dim = int(emb.dimension) if emb.dimension else 256
     return LocalHashEmbeddingProvider(dimension=local_dim)
+

@@ -13,6 +13,16 @@ from .vector_store import EventIndexStore, RetrievedEvent
 
 _TAG_SPLIT_RE = re.compile(r"[,，、/|;\s]+")
 
+# SQLite caps the number of bound parameters per statement (999 on older builds, 32766
+# since 3.32). An `IN (...)` list built from a whole city's event ids can exceed the
+# lower limit, so long id lists are executed in chunks.
+_MAX_SQL_PARAMS = 500
+
+
+def _chunked(items: list[Any], size: int = _MAX_SQL_PARAMS) -> list[list[Any]]:
+    """Split ``items`` into batches that fit inside SQLite's parameter limit."""
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
 
 def _split_tags(raw_tags: Any) -> list[str]:
     if not raw_tags:
@@ -196,21 +206,22 @@ class EventGraphStore:
                     )
                 )
 
-            bucket_ids = {b[0] for b in bucket_events}
-            if bucket_ids:
-                placeholders = ",".join("?" for _ in bucket_ids)
+            bucket_ids = [b[0] for b in bucket_events]
+            for chunk in _chunked(bucket_ids):
+                placeholders = ",".join("?" for _ in chunk)
                 conn.execute(
                     f"DELETE FROM graph_edges WHERE rel_type = 'NEARBY' AND src_id IN ({placeholders})",
-                    tuple(bucket_ids),
+                    tuple(chunk),
                 )
                 conn.execute(
                     f"DELETE FROM graph_edges WHERE rel_type = 'NEARBY' AND dst_id IN ({placeholders})",
-                    tuple(bucket_ids),
+                    tuple(chunk),
                 )
 
             if len(bucket_events) < 2:
                 continue
 
+            edge_rows: list[tuple[str, str, float, str]] = []
             for idx, (nid_a, venue_a, sd_a, ed_a) in enumerate(bucket_events):
                 candidates: list[tuple[float, str, bool]] = []
                 for jdx, (nid_b, venue_b, sd_b, ed_b) in enumerate(bucket_events):
@@ -228,20 +239,18 @@ class EventGraphStore:
                         {"same_venue": same_venue, "district": district},
                         ensure_ascii=False,
                     )
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO graph_edges(src_id, dst_id, rel_type, weight, attrs_json)
-                        VALUES (?, ?, 'NEARBY', ?, ?)
-                        """,
-                        (nid_a, nid_b, w, meta),
-                    )
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO graph_edges(src_id, dst_id, rel_type, weight, attrs_json)
-                        VALUES (?, ?, 'NEARBY', ?, ?)
-                        """,
-                        (nid_b, nid_a, w, meta),
-                    )
+                    edge_rows.append((nid_a, nid_b, w, meta))
+                    edge_rows.append((nid_b, nid_a, w, meta))
+
+            # One executemany per bucket instead of two executes per edge.
+            if edge_rows:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO graph_edges(src_id, dst_id, rel_type, weight, attrs_json)
+                    VALUES (?, ?, 'NEARBY', ?, ?)
+                    """,
+                    edge_rows,
+                )
 
     @staticmethod
     def _prune_orphan_entities(conn: sqlite3.Connection) -> None:
@@ -289,29 +298,30 @@ class EventGraphStore:
 
                     if target_event_ids:
                         ev_node_ids = [f"event:{eid}" for eid in target_event_ids]
-                        placeholders = ",".join("?" for _ in ev_node_ids)
-                        prev_rows = conn.execute(
-                            f"SELECT city, attrs_json FROM graph_nodes WHERE node_id IN ({placeholders})",
-                            tuple(ev_node_ids),
-                        ).fetchall()
-                        for prev_city, prev_attrs_raw in prev_rows:
-                            try:
-                                prev_attrs = json.loads(prev_attrs_raw or "{}")
-                            except Exception:
-                                prev_attrs = {}
-                            pd = str(prev_attrs.get("district") or "").strip()
-                            pc = str(prev_city or "").strip()
-                            if pc and pd:
-                                affected_buckets.add((pc, pd))
+                        for chunk in _chunked(ev_node_ids):
+                            placeholders = ",".join("?" for _ in chunk)
+                            prev_rows = conn.execute(
+                                f"SELECT city, attrs_json FROM graph_nodes WHERE node_id IN ({placeholders})",
+                                tuple(chunk),
+                            ).fetchall()
+                            for prev_city, prev_attrs_raw in prev_rows:
+                                try:
+                                    prev_attrs = json.loads(prev_attrs_raw or "{}")
+                                except Exception:
+                                    prev_attrs = {}
+                                pd = str(prev_attrs.get("district") or "").strip()
+                                pc = str(prev_city or "").strip()
+                                if pc and pd:
+                                    affected_buckets.add((pc, pd))
 
-                        conn.execute(
-                            f"DELETE FROM graph_edges WHERE src_id IN ({placeholders}) OR dst_id IN ({placeholders})",
-                            tuple(ev_node_ids) + tuple(ev_node_ids),
-                        )
-                        conn.execute(
-                            f"DELETE FROM graph_nodes WHERE node_id IN ({placeholders})",
-                            tuple(ev_node_ids),
-                        )
+                            conn.execute(
+                                f"DELETE FROM graph_edges WHERE src_id IN ({placeholders}) OR dst_id IN ({placeholders})",
+                                tuple(chunk) + tuple(chunk),
+                            )
+                            conn.execute(
+                                f"DELETE FROM graph_nodes WHERE node_id IN ({placeholders})",
+                                tuple(chunk),
+                            )
 
                     for raw in events:
                         raw_id = (
@@ -686,27 +696,37 @@ class EventGraphStore:
                             matched_entities.append((str(ent_nid), str(ent_type), lbl, w))
 
                     ent_labels_by_ev: dict[int, list[str]] = defaultdict(list)
+                    rel_of_type = {
+                        "Venue": "AT_VENUE",
+                        "District": "IN_DISTRICT",
+                        "Category": "HAS_CATEGORY",
+                        "Tag": "HAS_TAG",
+                    }
+                    # Batch the incoming-edge lookup by rel_type instead of one query per
+                    # matched entity (that was N+1 against a graph of this size).
+                    by_rel: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
                     for ent_nid, ent_type, lbl, w in matched_entities:
-                        rel = {
-                            "Venue": "AT_VENUE",
-                            "District": "IN_DISTRICT",
-                            "Category": "HAS_CATEGORY",
-                            "Tag": "HAS_TAG",
-                        }[ent_type]
-                        inc_rows = conn.execute(
-                            """
-                            SELECT src_id FROM graph_edges
-                            WHERE dst_id = ? AND rel_type = ?
-                            """,
-                            (ent_nid, rel),
-                        ).fetchall()
-                        for (src_nid,) in inc_rows:
-                            eid = _parse_event_id_from_node(str(src_nid))
-                            if eid is None:
-                                continue
-                            scores[eid] += w
-                            if lbl not in ent_labels_by_ev[eid]:
-                                ent_labels_by_ev[eid].append(lbl)
+                        by_rel[rel_of_type[ent_type]].append((ent_nid, lbl, w))
+
+                    for rel, ent_specs in by_rel.items():
+                        nid_to_spec = {nid: (lbl, w) for nid, lbl, w in ent_specs}
+                        for chunk in _chunked(list(nid_to_spec.keys())):
+                            placeholders = ",".join("?" for _ in chunk)
+                            inc_rows = conn.execute(
+                                f"""
+                                SELECT src_id, dst_id FROM graph_edges
+                                WHERE rel_type = ? AND dst_id IN ({placeholders})
+                                """,
+                                (rel, *chunk),
+                            ).fetchall()
+                            for src_nid, dst_nid in inc_rows:
+                                lbl, w = nid_to_spec[str(dst_nid)]
+                                eid = _parse_event_id_from_node(str(src_nid))
+                                if eid is None:
+                                    continue
+                                scores[eid] += w
+                                if lbl not in ent_labels_by_ev[eid]:
+                                    ent_labels_by_ev[eid].append(lbl)
                     for eid, labels in ent_labels_by_ev.items():
                         _add_reason(eid, f"图谱实体命中: {'/'.join(labels[:3])}")
             finally:
@@ -779,16 +799,21 @@ class EventGraphStore:
                 nearby_by_nid: Counter[str] = Counter()
                 if events_by_nid:
                     nids = list(events_by_nid.keys())
-                    placeholders = ",".join("?" for _ in nids)
-                    nb_rows = conn.execute(
-                        f"""
-                        SELECT src_id, dst_id FROM graph_edges
-                        WHERE rel_type = 'NEARBY'
-                          AND src_id IN ({placeholders})
-                          AND dst_id IN ({placeholders})
-                        """,
-                        tuple(nids) + tuple(nids),
-                    ).fetchall()
+                    nb_rows: list[Any] = []
+                    # The statement binds nids twice, so chunk at half the parameter budget.
+                    for chunk in _chunked(nids, _MAX_SQL_PARAMS // 2):
+                        placeholders = ",".join("?" for _ in chunk)
+                        nb_rows.extend(
+                            conn.execute(
+                                f"""
+                                SELECT src_id, dst_id FROM graph_edges
+                                WHERE rel_type = 'NEARBY'
+                                  AND src_id IN ({placeholders})
+                                  AND dst_id IN ({placeholders})
+                                """,
+                                tuple(chunk) + tuple(chunk),
+                            ).fetchall()
+                        )
                     seen_pairs: set[tuple[str, str]] = set()
                     for s, d in nb_rows:
                         pair = (min(str(s), str(d)), max(str(s), str(d)))

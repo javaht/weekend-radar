@@ -28,7 +28,7 @@
 改动后按影响范围运行以下校验（与 `.github/workflows/agent-ci.yml` 对齐）：
 
 ```bash
-# 1. Agent 单元测试（当前基线 78/78）
+# 1. Agent 单元测试（161 条；4 条 test_ragas_official 需先 pip install -r agent_service/requirements.txt）
 python3 -m unittest discover -s agent_service/tests -v
 
 # 2. Agent 离线评测 & Bad Case 门禁
@@ -38,7 +38,7 @@ python3 -m agent_service.eval.run_eval --suite all --mode offline --markdown --m
 python3 -m agent_service.eval.retrieval_eval --min-recall5 0.90 --min-ndcg5 0.93
 
 # 4. RAGAS 4 指标离线门禁
-python3 -m agent_service.eval.ragas_eval --mode offline --min-faithfulness 0.85 --min-context-precision 0.85
+python3 -m agent_service.eval.offline_proxy_metrics --mode offline --min-faithfulness 0.85 --min-context-precision 0.85
 
 # 5. 前端构建（修改 web/ 时）
 cd web && npm run build

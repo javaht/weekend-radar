@@ -43,7 +43,6 @@ from .resilience import (
     CircuitBreaker,
     ResilienceRegistry,
     TokenBucketRateLimiter,
-    get_resilience_registry,
 )
 from .tot_planner import plan_tot_itinerary_from_events
 from .tracing import RunTracer, TraceStore
@@ -78,7 +77,6 @@ __all__ = [
     "evaluate_tool_policy",
     "extract_chunk_reasoning_delta",
     "extract_tool_defaults",
-    "get_resilience_registry",
     "hash_tool_call",
     "is_converging",
     "normalize_role",

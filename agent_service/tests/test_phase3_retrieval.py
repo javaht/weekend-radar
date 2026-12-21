@@ -525,7 +525,6 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
         with TestClient(app) as client:
             h = client.get("/api/agent/health").json()
             for feat in (
-                "evaluation_suite",
                 "hybrid_rag_search",
                 "user_profile_personalization",
             ):
@@ -706,9 +705,24 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(data["key_configured"])
                         self.assertEqual(data["provider_name"], "openai-compatible:BAAI/bge-m3")
 
-                        sec_res = client.get("/api/agent/embedding/secret")
+                        # /secret must not accept the single-user default-admin fallback:
+                        # without an explicit role it is refused even though nothing is configured.
+                        anon_res = client.get("/api/agent/embedding/secret")
+                        self.assertEqual(anon_res.status_code, 403)
+
+                        sec_res = client.get(
+                            "/api/agent/embedding/secret",
+                            headers={"X-Agent-Role": "admin"},
+                        )
                         self.assertEqual(sec_res.status_code, 200)
                         self.assertEqual(sec_res.json()["value"], "sk-api-test-key")
+
+                        # A non-admin role still cannot read the key
+                        viewer_res = client.get(
+                            "/api/agent/embedding/secret",
+                            headers={"X-Agent-Role": "viewer"},
+                        )
+                        self.assertEqual(viewer_res.status_code, 403)
 
                         get_res = client.get("/api/agent/embedding/config")
                         self.assertEqual(get_res.status_code, 200)

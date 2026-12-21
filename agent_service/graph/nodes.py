@@ -27,6 +27,7 @@ from ..runtime.guardrails import (
     canonical_tool_call_key,
     check_input_guardrail,
     evaluate_tool_policy,
+    flag_untrusted_tool_content,
     redact_secrets,
     sanitize_structured_answer,
 )
@@ -74,6 +75,26 @@ from .state import (
 from .synthesis import synthesize_structured_answer
 
 logger = logging.getLogger(__name__)
+
+# Strong references to fire-and-forget tasks. asyncio only keeps a weak reference, so a
+# task nobody holds can be garbage-collected mid-flight and its exception lost.
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _track_background_task(task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+    """Hold a reference to ``task`` and log any exception it raises."""
+    _BACKGROUND_TASKS.add(task)
+
+    def _done(t: asyncio.Task[Any]) -> None:
+        _BACKGROUND_TASKS.discard(t)
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            logger.warning("后台任务异常（不影响本次回答）", exc_info=exc)
+
+    task.add_done_callback(_done)
+    return task
 
 
 async def _execute_tool_call(
@@ -900,6 +921,8 @@ def make_execute_tool_node(
         run_id = str(state.get("run_id") or "")
         step = int(state.get("step") or 1)
         thought = state.get("current_thought") or ""
+        # Cache entries are per-user: personalized tools must not leak across users.
+        user_id = str(state.get("user_id") or "default").strip() or "default"
         approved_args = state.get("approved_args")
         approval_status = state.get("approval_status")
         intr_dict = state.get("interrupt_payload") or {}
@@ -932,7 +955,9 @@ def make_execute_tool_node(
         ) -> tuple[str, bool, bool, int, Optional[str], bool]:
             t0 = time.monotonic()
             if not approval_status and name in READ_ONLY_TOOLS:
-                cached = active_cache.get(name, effective_args, tool_defaults=tool_defaults)
+                cached = active_cache.get(
+                    name, effective_args, tool_defaults=tool_defaults, user_id=user_id
+                )
                 if cached is not None:
                     elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
                     return cached, True, True, elapsed_ms, None, False
@@ -940,7 +965,9 @@ def make_execute_tool_node(
             is_guarded_write = bool(approval_status) or (name in APPROVAL_TOOLS)
             exec_key = f"{run_id}:{step}:{call_id}" if run_id else ""
             if is_guarded_write and idempotency_store is not None and exec_key:
-                idem_state, prev = idempotency_store.try_begin_tool(exec_key, run_id, name)
+                idem_state, prev = await asyncio.to_thread(
+                    idempotency_store.try_begin_tool, exec_key, run_id, name
+                )
                 if idem_state == "completed" and prev is not None:
                     elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
                     prev_json, prev_ok = prev
@@ -971,12 +998,16 @@ def make_execute_tool_node(
 
             if is_guarded_write and idempotency_store is not None and exec_key:
                 if ok or err_code in ("CONFLICT_BUSY", "AUTH_REQUIRED", "INVALID_ARGS"):
-                    idempotency_store.finish_tool(exec_key, obs_str, ok)
+                    await asyncio.to_thread(
+                        idempotency_store.finish_tool, exec_key, obs_str, ok
+                    )
                 else:
-                    idempotency_store.fail_tool(exec_key)
+                    await asyncio.to_thread(idempotency_store.fail_tool, exec_key)
 
             if ok and not approval_status and name in READ_ONLY_TOOLS:
-                active_cache.set(name, effective_args, obs_str, tool_defaults=tool_defaults)
+                active_cache.set(
+                    name, effective_args, obs_str, tool_defaults=tool_defaults, user_id=user_id
+                )
             elif ok and name in ("trigger_city_crawl", "send_weekend_digest"):
                 active_cache.invalidate_city(str(effective_args.get("city") or ""))
 
@@ -1137,6 +1168,22 @@ def make_execute_tool_node(
             ctx_obs = (
                 compress_observation(name, obs_str, max_chars=2400) if ok else obs_str
             )
+            # Tool output is untrusted (scraped event text), so a page can carry injected
+            # instructions. Prepend a marker telling the model to treat the content as
+            # data — it does not block the tool, since the data itself is needed.
+            if ok:
+                injection_note = flag_untrusted_tool_content(name, obs_str)
+                if injection_note:
+                    emit_event(
+                        {
+                            "type": "guardrail",
+                            "stage": "tool_output",
+                            "action": "flag",
+                            "tool_name": name,
+                            "reason": injection_note,
+                        }
+                    )
+                    ctx_obs = f"【安全提示】{injection_note}\n\n{ctx_obs}"
             tool_messages.append(
                 ToolMessage(content=ctx_obs, tool_call_id=call_id, name=name)
             )
@@ -1313,18 +1360,21 @@ def make_finalize_node(
             loc_dict = state.get("user_location") or {}
             loc_dist = str(loc_dict.get("district") or "") if isinstance(loc_dict, dict) else ""
             # 调度后台异步记忆提取与画像更新，不阻塞 SSE 首包与结束推送
-            task = asyncio.create_task(
-                _safe_retain_memories(
-                    memory_backend,
-                    profile_store,
-                    str(state.get("user_id") or "default"),
-                    str(state.get("user_input") or ""),
-                    str(state.get("city") or "北京"),
-                    loc_dist,
-                    trace,
+            # 调度后台异步记忆提取与画像更新，不阻塞 SSE 首包与结束推送。
+            # 引用必须保留：无人持有的 task 会被 GC 回收，异常也被静默丢弃。
+            _track_background_task(
+                asyncio.create_task(
+                    _safe_retain_memories(
+                        memory_backend,
+                        profile_store,
+                        str(state.get("user_id") or "default"),
+                        str(state.get("user_input") or ""),
+                        str(state.get("city") or "北京"),
+                        loc_dist,
+                        trace,
+                    )
                 )
             )
-            _ = task
 
         elapsed_ms = (
             max(0, int((time.monotonic() - started_at) * 1000))

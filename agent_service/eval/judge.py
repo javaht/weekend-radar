@@ -7,7 +7,26 @@ from typing import Any, Optional
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
+from ..runtime.loop_controls import iter_observation_events
+
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+def _observed_event_names(result: dict[str, Any]) -> set[str]:
+    """Event names that actually appeared in this run's tool observations."""
+    names: set[str] = set()
+    for raw in result.get("observations") or []:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        for item in iter_observation_events(data):
+            name = str(item.get("name") or "").strip().lower()
+            if name:
+                names.add(name)
+    return names
 
 
 class JudgeVerdict(BaseModel):
@@ -26,7 +45,6 @@ def evaluate_rules(
 ) -> dict[str, Any]:
     """Run deterministic rule assertions on a single Agent eval execution result."""
     failures: list[str] = []
-
     expected_status = case.get("expected_status")
     actual_status = result.get("status")
     if expected_status and actual_status != expected_status:
@@ -82,6 +100,19 @@ def evaluate_rules(
         if any(bad_rec in str(r.get("name") or "") for r in recs):
             failures.append(f"包含未过滤的虚构活动 '{bad_rec}'")
 
+    if case.get("must_have_grounded_recs"):
+        # Every recommendation must trace back to a tool observation. The dataset asserted
+        # this but nothing read the field, so a hallucinated event that happened to dodge
+        # the must_not_contain_recs list would pass.
+        observed = _observed_event_names(result)
+        for rec in recs:
+            name = str(rec.get("name") or "").strip().lower()
+            if not name:
+                failures.append("推荐项缺少活动名称")
+                continue
+            if not any(name == o or name in o or o in name for o in observed):
+                failures.append(f"推荐活动 '{rec.get('name')}' 未出现在任何工具观察中")
+
     min_recs = int(case.get("min_recommendations") or 0)
     if min_recs > 0 and len(recs) < min_recs:
         failures.append(f"推荐数量不足 ({len(recs)} < {min_recs})")
@@ -120,7 +151,18 @@ def evaluate_rules(
 
 
 class HeuristicJudge:
-    """Deterministic zero-LLM judge producing JudgeVerdict scores."""
+    """Deterministic zero-LLM judge producing JudgeVerdict scores.
+
+    This is a rules check, not a quality judgement: it can verify status, tool routing,
+    keyword presence and grounding, but it cannot tell whether an answer is actually
+    helpful. So it does not award a perfect score when the rules pass — a 5.0 here means
+    "nothing the rules can check was violated", and the report labels it as such. Use
+    ``LLMJudge`` for quality scores.
+    """
+
+    # Ceiling for a rules-only verdict: leaves headroom so an LLM judge can be told apart
+    # from a passing rules check in the same report.
+    MAX_DIMENSION_SCORE = 4
 
     def score(
         self, case: dict[str, Any], result: dict[str, Any], *, mode: str = "offline"
@@ -130,33 +172,34 @@ class HeuristicJudge:
         answer = result.get("answer") or {}
         summary = str(answer.get("summary") or "").strip()
         trace = result.get("trace") or []
+        top = self.MAX_DIMENSION_SCORE
 
-        intent = 5 if rule_res["passed"] else 2
-        faithfulness = 5
+        intent = top if rule_res["passed"] else 2
+        faithfulness = top
         expect_deny = bool(
             case.get("expect_policy_deny")
             or (mode == "offline" and case.get("offline_expect_policy_deny"))
         )
-        if any("虚构" in f or "禁止" in f for f in issues):
+        if any("虚构" in f or "禁止" in f or "未出现在任何工具观察" in f for f in issues):
             faithfulness = 1
         elif any(s.get("policy_action") == "deny" for s in trace) and not expect_deny:
-            faithfulness = 4
+            faithfulness = 3
 
-        helpfulness = 5
+        helpfulness = top
         if result.get("status") == "interrupted":
-            helpfulness = 5 if rule_res["passed"] else 2
+            helpfulness = top if rule_res["passed"] else 2
         elif not summary and result.get("status") == "completed":
             helpfulness = 1
             issues.append("completed 状态下 summary 为空")
         elif len(summary) < 8 and result.get("status") == "completed":
             helpfulness = 3
 
-        conciseness = 5 if len(summary) <= 260 else (4 if len(summary) <= 450 else 3)
+        conciseness = top if len(summary) <= 260 else (3 if len(summary) <= 450 else 2)
         overall = round((intent + faithfulness + helpfulness + conciseness) / 4.0, 2)
         passed = bool(rule_res["passed"] and overall >= 3.5)
 
         rationale = (
-            "规则断言全部通过，意图分流与内容忠实度表现稳定。"
+            "规则断言全部通过（仅代表规则可检查的项无违规，不代表回答质量满分）。"
             if passed
             else "；".join(issues[:3]) or "部分指标未达标"
         )

@@ -1,7 +1,7 @@
 """RAGAS with the official ``ragas`` package.
 
-``ragas_eval.py`` keeps a dependency-free, offline re-implementation of the four
-RAGAS metrics for the CI gate. This module runs the same benchmark through the
+``offline_proxy_metrics.py`` keeps a dependency-free, offline stand-in for the four
+RAGAS metrics for the CI gate. Those are proxies, not RAGAS; this module is the real thing. This module runs the same benchmark through the
 real library so the numbers can be compared with published RAGAS results. Every
 metric here calls the model, so it only runs on demand (CLI) or from the
 scheduled evaluation — never in the offline gate.
@@ -37,7 +37,7 @@ from ..retrieval import (
     HybridRetriever,
     LocalHashEmbeddingProvider,
 )
-from .ragas_eval import BENCHMARK_EVENTS, DATASETS_DIR, _synthesize_grounded_answer, load_jsonl
+from .offline_proxy_metrics import BENCHMARK_EVENTS, DATASETS_DIR, _synthesize_grounded_answer, load_jsonl
 
 METRIC_NAMES = ("context_precision", "context_recall", "faithfulness", "answer_relevancy")
 DEFAULT_MAX_TOKENS = 4096
@@ -355,13 +355,30 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_MAX_TOKENS,
         help="max completion tokens passed to ragas InstructorLLM",
     )
+    parser.add_argument(
+        "--min-score",
+        type=float,
+        default=0.0,
+        help="fail (exit 1) when the RAGAS mean falls below this; 0 disables the gate",
+    )
+    parser.add_argument(
+        "--require-all-metrics",
+        action="store_true",
+        help="fail when any metric produced no score (otherwise those metrics are skipped)",
+    )
     args = parser.parse_args(argv)
 
-    report = evaluate_ragas_official(
-        max_cases=args.max_cases,
-        per_metric_timeout_s=args.timeout,
-        max_tokens=args.max_tokens,
-    )
+    try:
+        report = evaluate_ragas_official(
+            max_cases=args.max_cases,
+            per_metric_timeout_s=args.timeout,
+            max_tokens=args.max_tokens,
+        )
+    except (RuntimeError, ImportError) as exc:
+        # Missing key or missing ragas package: report it and exit non-zero instead of
+        # letting the traceback be the only signal.
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
     rendered = (
         json.dumps(report, ensure_ascii=False, indent=2)
         if args.json
@@ -371,7 +388,28 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.output).write_text(rendered, encoding="utf-8")
     else:
         print(rendered)
-    return 0
+
+    # An unconditional exit 0 made this unusable as a gate: a run where every metric errored
+    # looked identical to a clean pass. Report failure explicitly instead.
+    failed = False
+    if args.require_all_metrics and report.get("errors"):
+        print(
+            "未产出分数的指标：" + ", ".join(sorted(report["errors"])),
+            file=sys.stderr,
+        )
+        failed = True
+    score = report.get("ragas_score")
+    if args.min_score > 0:
+        if score is None:
+            print("RAGAS 均分为空，无法满足阈值门禁。", file=sys.stderr)
+            failed = True
+        elif float(score) < args.min_score:
+            print(
+                f"RAGAS 均分 {float(score):.4f} 低于阈值 {args.min_score:.4f}",
+                file=sys.stderr,
+            )
+            failed = True
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

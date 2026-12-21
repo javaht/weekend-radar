@@ -18,7 +18,7 @@ from ..schemas import AgentChatContext, AgentChatRequest, AgentStructuredAnswer
 from ..tools.cache import ReadOnlyToolCache
 from ..tools.registry import build_radar_tools
 from .judge import HeuristicJudge
-from .run_eval import _OfflineMockModel, _city_sample_rec, _fixture_transport
+from .run_eval import _city_sample_rec, _fixture_transport
 
 DATASETS_DIR = Path(__file__).resolve().parent / "datasets"
 
@@ -102,6 +102,20 @@ def _extract_old_tools(trace_record: dict[str, Any]) -> list[str]:
     return out
 
 
+def _tool_only_replay_model(
+    old_tools: list[str], city: str
+) -> "_TraceReplayModel":
+    """Fallback replay model for traces that recorded tool names but no per-step args.
+
+    ``_OfflineMockModel`` is built from an eval case's scripted responses and has no
+    constructor for a bare tool list, so calling it here raised TypeError and the replay
+    silently degraded to an error record. Reuse the trace replay model instead: it already
+    knows how to drive the graph from tool names.
+    """
+    steps = [{"tool_name": name, "tool_args": {"city": city}} for name in old_tools]
+    return _TraceReplayModel(steps, None, city)
+
+
 async def replay_trace_async(
     trace_record: dict[str, Any],
     *,
@@ -153,16 +167,7 @@ async def replay_trace_async(
                 if recorded_steps:
                     llm: Any = _TraceReplayModel(recorded_steps, recorded_answer, city)
                 else:
-                    llm = _OfflineMockModel(
-                        case={
-                            "id": f"replay_{trace_id}",
-                            "input": user_input,
-                            "city": city,
-                            "mock_tools": [
-                                {"name": t, "args": {"city": city}} for t in old_tools
-                            ],
-                        }
-                    )
+                    llm = _tool_only_replay_model(old_tools, city)
                 resp = await run_graph_sync(
                     req,
                     llm=llm,
@@ -182,7 +187,10 @@ async def replay_trace_async(
         )
         new_score = float(verdict.overall_score)
     except Exception as exc:
-        error_msg = str(exc)
+        # Keep the exception type: a bare str(exc) loses whether this was a TypeError from
+        # a wiring bug or a transient HTTP failure, which is exactly what replay exists to
+        # surface.
+        error_msg = f"{type(exc).__name__}: {exc}"
 
     regressed = (
         (old_status == "completed" and new_status in ("error", "blocked"))

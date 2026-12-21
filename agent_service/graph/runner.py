@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -101,7 +102,9 @@ async def _stream_graph_execution(
                     tool_trace=final_tool_trace,
                     final_answer=final_answer,
                 )
-                trace_store.save_trace(rec)
+                # save_trace is synchronous sqlite; keep it off the event loop so a slow
+                # write cannot delay the SSE 'done' frame or other concurrent runs.
+                await asyncio.to_thread(trace_store.save_trace, rec)
             except Exception:
                 logger.warning("Trace 落盘失败（不影响本次回答）", exc_info=True)
 
@@ -259,8 +262,11 @@ async def resume_graph_stream(
     """Resume a paused LangGraph thread via Command(resume=...) with idempotency protection."""
     idem_key = (resume_req.idempotencyKey or "").strip()
     if idem_key and idempotency_store is not None:
-        state_flag, cached_resp = idempotency_store.try_begin_resume(
-            idem_key, resume_req.run_id, resume_req.decision
+        state_flag, cached_resp = await asyncio.to_thread(
+            idempotency_store.try_begin_resume,
+            idem_key,
+            resume_req.run_id,
+            resume_req.decision,
         )
         if state_flag == "completed" and isinstance(cached_resp, dict):
             yield cached_resp
@@ -296,7 +302,7 @@ async def resume_graph_stream(
     snapshot = await graph.aget_state(config)
     if not snapshot or not snapshot.values:
         if idem_key and idempotency_store is not None:
-            idempotency_store.clear_resume(idem_key)
+            await asyncio.to_thread(idempotency_store.clear_resume, idem_key)
         yield {"type": "error", "message": "未找到对应的暂停会话（run_id 不存在）。"}
         yield {"type": "done"}
         return
@@ -311,7 +317,7 @@ async def resume_graph_stream(
     )
     if not has_interrupt:
         if idem_key and idempotency_store is not None:
-            idempotency_store.clear_resume(idem_key)
+            await asyncio.to_thread(idempotency_store.clear_resume, idem_key)
         yield {"type": "error", "message": "当前会话未处于暂停状态，无法重复恢复执行。"}
         yield {"type": "done"}
         return
@@ -345,10 +351,12 @@ async def resume_graph_stream(
                 last_answer_ev = ev
             yield ev
         if idem_key and idempotency_store is not None and last_answer_ev is not None:
-            idempotency_store.finish_resume(idem_key, last_answer_ev)
+            await asyncio.to_thread(
+                idempotency_store.finish_resume, idem_key, last_answer_ev
+            )
     except Exception:
         if idem_key and idempotency_store is not None:
-            idempotency_store.clear_resume(idem_key)
+            await asyncio.to_thread(idempotency_store.clear_resume, idem_key)
         raise
 
 
