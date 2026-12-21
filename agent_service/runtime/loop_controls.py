@@ -280,6 +280,7 @@ class TokenBudget:
         completion = 0
         total = 0
         cached = 0
+        cache_reported = False
 
         usage = getattr(ai_msg, "usage_metadata", None)
         if isinstance(usage, dict):
@@ -287,22 +288,29 @@ class TokenBudget:
             completion = int(usage.get("output_tokens") or 0)
             total = int(usage.get("total_tokens") or (prompt + completion))
             input_details = usage.get("input_token_details")
-            if isinstance(input_details, dict):
+            if isinstance(input_details, dict) and "cache_read" in input_details:
                 cached = _cached_tokens(input_details.get("cache_read"))
+                cache_reported = True
 
-        if total <= 0:
+        if total <= 0 or not cache_reported:
             resp_meta = getattr(ai_msg, "response_metadata", None)
             if isinstance(resp_meta, dict):
                 token_usage = resp_meta.get("token_usage") or resp_meta.get("usage")
                 if isinstance(token_usage, dict):
-                    prompt = int(token_usage.get("prompt_tokens") or token_usage.get("input_tokens") or 0)
-                    completion = int(token_usage.get("completion_tokens") or token_usage.get("output_tokens") or 0)
-                    total = int(token_usage.get("total_tokens") or (prompt + completion))
-                    prompt_details = token_usage.get("prompt_tokens_details")
-                    if cached <= 0 and isinstance(prompt_details, dict):
-                        cached = _cached_tokens(
-                            prompt_details.get("cached_tokens")
-                        ) or _cached_tokens(prompt_details.get("cache_read_tokens"))
+                    if total <= 0:
+                        prompt = int(token_usage.get("prompt_tokens") or token_usage.get("input_tokens") or 0)
+                        completion = int(token_usage.get("completion_tokens") or token_usage.get("output_tokens") or 0)
+                        total = int(token_usage.get("total_tokens") or (prompt + completion))
+                    if not cache_reported:
+                        prompt_details = token_usage.get("prompt_tokens_details")
+                        if isinstance(prompt_details, dict):
+                            cached = _cached_tokens(
+                                prompt_details.get("cached_tokens")
+                            ) or _cached_tokens(prompt_details.get("cache_read_tokens"))
+                        if cached <= 0:
+                            cached = _cached_tokens(
+                                token_usage.get("prompt_cache_hit_tokens")
+                            ) or _cached_tokens(token_usage.get("cached_tokens"))
 
         if total <= 0:
             prompt = estimate_tokens(input_messages or [])

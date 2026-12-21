@@ -78,10 +78,52 @@ class CacheHitAccountingTests(unittest.TestCase):
                     "output_tokens": 1,
                     "total_tokens": 101,
                     "input_token_details": {"cache_read": 0},
-                }
+                },
+                response_metadata={
+                    "token_usage": {
+                        "prompt_tokens_details": {"cached_tokens": 999},
+                    }
+                },
             )
         )
         self.assertEqual(budget.cached_tokens, 0)
+
+    def test_reads_response_metadata_cache_when_usage_metadata_lacks_details(self):
+        budget = TokenBudget()
+        budget.record_llm_call(
+            _msg(
+                usage_metadata={
+                    "input_tokens": 800,
+                    "output_tokens": 10,
+                    "total_tokens": 810,
+                },
+                response_metadata={
+                    "token_usage": {
+                        "prompt_tokens_details": {"cached_tokens": 512},
+                    }
+                },
+            )
+        )
+        self.assertEqual(budget.cached_tokens, 512)
+        self.assertEqual(budget.total_tokens, 810)
+
+    def test_reads_deepseek_prompt_cache_hit_tokens_when_usage_metadata_lacks_details(self):
+        budget = TokenBudget()
+        budget.record_llm_call(
+            _msg(
+                usage_metadata={
+                    "input_tokens": 600,
+                    "output_tokens": 20,
+                    "total_tokens": 620,
+                },
+                response_metadata={
+                    "token_usage": {
+                        "prompt_cache_hit_tokens": 384,
+                    }
+                },
+            )
+        )
+        self.assertEqual(budget.cached_tokens, 384)
 
     def test_negative_or_malformed_values_are_ignored(self):
         budget = TokenBudget()
