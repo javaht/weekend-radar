@@ -186,6 +186,41 @@ class ProposeBranchesWithLlmTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(called, [])
 
+    async def test_accepts_raw_radar_api_events_without_indoor_key(self):
+        seen: dict[str, Any] = {}
+
+        class _LLM:
+            async def ainvoke(self, messages: Any) -> Any:
+                seen["messages"] = messages
+                return type(
+                    "Msg",
+                    (),
+                    {"content": json.dumps({"strategies": [{"label": "798免费看展"}]})},
+                )()
+
+        raw_events = [
+            {
+                "id": 1,
+                "name": "798摄影展",
+                "district": "朝阳区",
+                "venue": "UCCA美术馆",
+                "price_text": "免费",
+                "category": "exhibition",
+            }
+        ]
+        out = await propose_branches_with_llm(
+            _LLM(),
+            request_text="周末看免费展",
+            city="北京",
+            days=1,
+            weather_summary="晴",
+            candidates=raw_events,
+        )
+        self.assertEqual([b["label"] for b in out], ["798免费看展"])
+        user_msg = seen["messages"][1].content
+        self.assertIn("798摄影展", user_msg)
+        self.assertIn("免费/室内", user_msg)
+
 
 class PlannerWithExtraBranchesTests(unittest.TestCase):
     def test_without_proposals_behaviour_and_output_are_unchanged(self):

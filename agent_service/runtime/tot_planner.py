@@ -401,9 +401,16 @@ LLM_BRANCH_PROMPT = """你是周末行程规划策略师。根据用户需求与
 - prefer_free / prefer_indoor 只有在该思路确实以它为首要目标时才为 true。"""
 
 
-def _candidate_digest(dedup: list[dict[str, Any]], limit: int = 18) -> str:
+def _candidate_digest(candidates: list[dict[str, Any]], limit: int = 18) -> str:
     lines = []
-    for ev in dedup[:limit]:
+    seen_names: set[str] = set()
+    for idx, raw in enumerate(candidates):
+        if not isinstance(raw, dict):
+            continue
+        ev = _norm_event(raw, idx)
+        if not ev["name"] or ev["name"] in seen_names:
+            continue
+        seen_names.add(ev["name"])
         flags = []
         if ev["is_free"]:
             flags.append("免费")
@@ -412,6 +419,8 @@ def _candidate_digest(dedup: list[dict[str, Any]], limit: int = 18) -> str:
         lines.append(
             f"- {ev['name']}｜{ev['category']}｜{ev['district'] or '城区未知'}｜{'/'.join(flags) or '付费/户外'}"
         )
+        if len(lines) >= limit:
+            break
     return "\n".join(lines)
 
 
