@@ -96,7 +96,14 @@ ResumeStreamFn = Callable[[AgentResumeRequest], AsyncGenerator[dict[str, Any], N
 
 
 class WeekendRadarA2AServer:
-    """Minimal zero-dependency A2A JSON-RPC 2.0 server backed by SQLite A2ATaskStore."""
+    """Minimal zero-dependency A2A JSON-RPC 2.0 server backed by SQLite A2ATaskStore.
+
+    Implements a **subset** of A2A 0.2.5: agent-card discovery, ``message/send``,
+    ``message/stream`` (SSE-framed, not incremental — see ``stream_jsonrpc``),
+    ``tasks/get``, ``tasks/cancel`` and a non-standard ``tasks/list``. Absent:
+    ``tasks/resubscribe``, push notification configuration, and per-step streaming
+    progress.
+    """
 
     def __init__(
         self,
@@ -151,6 +158,8 @@ class WeekendRadarA2AServer:
             version="1.0.0",
             protocolVersion="0.2.5",
             capabilities=AgentCapabilities(
+                # SSE-framed delivery of message/stream, not incremental: see
+                # stream_jsonrpc — the run completes before artifacts are emitted.
                 streaming=True,
                 pushNotifications=False,
                 stateTransitionHistory=True,
@@ -289,6 +298,16 @@ class WeekendRadarA2AServer:
             task = self.task_store.get_task(task_id)
             if task is None:
                 return _rpc_err(req_id, -32001, f"Task not found: {task_id}")
+            # Only a task that can still make progress may be canceled. Overwriting a
+            # terminal state rewrote history: a completed task became "canceled", which
+            # told the client its result was withdrawn when it was not.
+            cur_state = str((task.get("status") or {}).get("state") or "")
+            if cur_state in ("completed", "failed", "canceled"):
+                return _rpc_err(
+                    req_id,
+                    -32002,
+                    f"Task not cancelable: already in terminal state '{cur_state}'",
+                )
             task["status"] = A2ATaskStatus(state="canceled", timestamp=_utc_iso()).model_dump()
             saved = self.task_store.save_task(task)
             return _rpc_ok(req_id, saved)
@@ -375,6 +394,15 @@ class WeekendRadarA2AServer:
         run_chat_fn: Optional[RunChatFn] = None,
         resume_fn: Optional[ResumeChatFn] = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
+        """Emit A2A status/artifact events for ``message/stream``.
+
+        Not incremental: the whole run is executed synchronously via ``handle_jsonrpc``
+        and its result is emitted as a single artifact-update plus a final status-update.
+        Clients get valid A2A event shapes and correct terminal states, but no per-step
+        progress — the ``working`` event below is emitted before the run starts, not
+        between steps. The Agent Card advertises ``streaming: true``; treat that as
+        "SSE-framed delivery", not token- or step-level streaming.
+        """
         req_id = body.get("id") if isinstance(body, dict) else None
         params = body.get("params") if isinstance(body, dict) and isinstance(body.get("params"), dict) else {}
         msg_obj = params.get("message") if isinstance(params.get("message"), dict) else {}

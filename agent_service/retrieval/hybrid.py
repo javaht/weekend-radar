@@ -109,8 +109,13 @@ class HybridRetriever:
 
         limit = max(1, int(top_k))
         if mode == "bm25":
-            return self.index_store.bm25_search(
-                clean_q, city=city, district=district, is_free=is_free, top_k=limit
+            return await asyncio.to_thread(
+                self.index_store.bm25_search,
+                clean_q,
+                city=city,
+                district=district,
+                is_free=is_free,
+                top_k=limit,
             )
         if mode == "vector":
             return await self.index_store.vector_search(
@@ -118,8 +123,12 @@ class HybridRetriever:
             )
 
         candidate_k = max(limit * 2, 20)
+        # A shared :memory: connection must not be used from two threads at once, so the
+        # in-memory index runs the channels sequentially; file-backed indexes run them
+        # concurrently, each off the event loop.
         if getattr(self.index_store, "_mem_conn", None) is not None:
-            bm25_res = self.index_store.bm25_search(
+            bm25_res = await asyncio.to_thread(
+                self.index_store.bm25_search,
                 clean_q,
                 city=city,
                 district=district,

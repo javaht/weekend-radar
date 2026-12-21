@@ -212,13 +212,18 @@ class ResilienceRegistry:
             refill_per_sec=max(0.05, per_min / 60.0),
             name="chat_api",
         )
+        # Breakers for dependencies that actually pass one in: the radar HTTP API,
+        # embedding and rerank calls. The LLM gateway is NOT among them — create_chat_model
+        # returns a plain ChatOpenAI with no breaker hook, so registering one here would
+        # show a permanently-closed breaker in /health and imply protection that does not
+        # exist. Add it back only together with wiring in config.create_chat_model.
         self._breakers: dict[str, CircuitBreaker] = {
             dep: CircuitBreaker(
                 dep,
                 failure_threshold=failure_threshold,
                 recovery_timeout=recovery_timeout,
             )
-            for dep in ("radar_api", "llm_gateway", "embedding_api", "rerank_api")
+            for dep in ("radar_api", "embedding_api", "rerank_api")
         }
         self._lock = threading.Lock()
 
@@ -244,10 +249,3 @@ class ResilienceRegistry:
         with self._lock:
             for br in self._breakers.values():
                 br.reset()
-
-
-DEFAULT_RESILIENCE = ResilienceRegistry()
-
-
-def get_resilience_registry() -> ResilienceRegistry:
-    return DEFAULT_RESILIENCE

@@ -36,6 +36,8 @@ from .graph import (
 )
 from .runtime.idempotency import IdempotencyStore
 from .runtime.rbac import (
+    PERMISSION_MIN_ROLE,
+    ROLE_RANK,
     AgentRole,
     check_endpoint_permission,
     check_user_scope,
@@ -75,6 +77,26 @@ from .tools.cache import ReadOnlyToolCache
 from .tools.registry import build_radar_tools
 
 logger = logging.getLogger(__name__)
+
+# Strong references to fire-and-forget tasks: asyncio holds only a weak reference, so an
+# unreferenced task can be garbage-collected mid-flight and its exception lost.
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _track_background_task(task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+    """Hold a reference to ``task`` and log any exception it raises."""
+    _BACKGROUND_TASKS.add(task)
+
+    def _done(t: asyncio.Task[Any]) -> None:
+        _BACKGROUND_TASKS.discard(t)
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            logger.warning("后台任务异常", exc_info=exc)
+
+    task.add_done_callback(_done)
+    return task
 
 
 def _build_hyde_llm_factory(root: Path):
@@ -225,16 +247,13 @@ def _extract_write_token(request: Request) -> str | None:
 
 
 def _get_role(request: Request, context_role: Optional[str] = None) -> AgentRole:
-    role = resolve_request_role(request.headers)
-    if (
-        context_role
-        and not parse_token_role_map()
-        and not (request.headers.get("x-agent-role") or "").strip()
-    ):
-        c_low = context_role.strip().lower()
-        if c_low in ("viewer", "operator", "admin"):
-            return c_low  # type: ignore[return-value]
-    return role
+    """Resolve the caller's role from headers only.
+
+    ``context_role`` (the ``userRole`` field in the request body) is deliberately ignored:
+    it is attacker-controlled, so trusting it would let any caller self-assign admin.
+    """
+    _ = context_role
+    return resolve_request_role(request.headers)
 
 
 def _require_permission(request: Request, permission: str) -> AgentRole:
@@ -245,12 +264,66 @@ def _require_permission(request: Request, permission: str) -> AgentRole:
     return role
 
 
+def _require_explicit_permission(request: Request, permission: str) -> AgentRole:
+    """Permission check that does not accept the single-user default-admin fallback.
+
+    ``resolve_request_role`` returns ``admin`` when nothing is configured and no role
+    header is sent, which keeps the local single-user experience frictionless. That
+    fallback must not grant access to secret-bearing endpoints, so those require the
+    caller to actually assert a role (valid token in ``AGENT_RBAC_TOKENS`` or an
+    explicit ``X-Agent-Role`` header).
+    """
+    role = _require_permission(request, permission)
+    if parse_token_role_map():
+        return role
+    if (request.headers.get("x-agent-role") or "").strip().lower() in ("viewer", "operator", "admin"):
+        return role
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            f"接口 '{permission}' 需要显式身份：未配置 AGENT_RBAC_TOKENS 时，"
+            "必须携带 X-Agent-Role 请求头；生产环境请配置 AGENT_RBAC_TOKENS 以启用令牌鉴权。"
+        ),
+    )
+
+
+def _require_user_scope(request: Request, target_user_id: str) -> AgentRole:
+    """Reject cross-user access on per-user data endpoints (read or write)."""
+    role = resolve_request_role(request.headers)
+    actor_uid = (request.headers.get("x-agent-user") or "").strip()
+    scope_dec = check_user_scope(role, actor_uid, target_user_id)
+    if not scope_dec.allowed:
+        raise HTTPException(status_code=403, detail=scope_dec.reason)
+    return role
+
+
+def _client_ip(request: Request) -> str:
+    """Best-effort caller IP that a reverse proxy cannot be tricked into faking.
+
+    Behind nginx ``request.client.host`` is always the proxy's own address, which would
+    put every user in one rate-limit bucket. ``X-Real-IP`` is set by nginx to
+    ``$remote_addr``, overwriting anything the client sent, so it is the trustworthy
+    source. ``X-Forwarded-For`` is deliberately NOT used: nginx appends to it, so a
+    client-supplied value stays first in the list and would let a caller pick its own
+    bucket.
+    """
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    if real_ip:
+        return real_ip
+    return request.client.host if request.client else "unknown"
+
+
 def _enforce_rate_limit(request: Request, user_id: str = "") -> None:
+    """Rate-limit by the caller's IP address.
+
+    ``user_id`` is request-body data and therefore spoofable, so it must not widen the
+    bucket: keying on it let any caller bypass the limiter by rotating ids.
+    """
+    _ = user_id
     resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
     if resilience is None:
         return
-    client_host = request.client.host if request.client else "unknown"
-    rate_key = (user_id or "").strip() or client_host
+    rate_key = _client_ip(request) or "unknown"
     allowed, retry_after = resilience.check_chat_rate_limit(rate_key)
     if not allowed:
         raise HTTPException(
@@ -365,45 +438,38 @@ async def _sync_index_safely(index: Any, radar_db: Path, radar_api_base: str) ->
 async def health(request: Request) -> dict:
     settings = load_agent_settings()
     tools = build_radar_tools(settings.radar_api_base)
-    mem_backend = getattr(request.app.state, "memory_backend", None)
-    event_index = getattr(request.app.state, "event_index", None)
-    graph_store = getattr(request.app.state, "graph_store", None)
+    st = request.app.state
+    mem_backend = getattr(st, "memory_backend", None)
+    event_index = getattr(st, "event_index", None)
+    graph_store = getattr(st, "graph_store", None)
+
+    # Report what is actually wired up rather than a hardcoded capability list: a feature
+    # that is never probed cannot tell a caller whether it is working, only that the
+    # string was typed into the source.
+    components = {
+        "langgraph_state_graph": True,
+        "sqlite_checkpointer": getattr(st, "checkpointer", None) is not None,
+        "long_term_memory": mem_backend is not None,
+        "idempotency_recovery": getattr(st, "idempotency_store", None) is not None,
+        "end_to_end_tracing": getattr(st, "trace_store", None) is not None,
+        "hybrid_rag_search": getattr(st, "hybrid_retriever", None) is not None,
+        "hyde_retrieval": getattr(st, "hyde_generator", None) is not None,
+        "lightweight_graph_rag": graph_store is not None,
+        "user_profile_personalization": getattr(st, "profile_store", None) is not None,
+        "rate_limit_circuit_breaker": getattr(st, "resilience", None) is not None,
+        "dynamic_skills": getattr(st, "skill_registry", None) is not None,
+        "mcp_server": getattr(st, "mcp_server", None) is not None,
+        "a2a_protocol": getattr(st, "a2a_server", None) is not None,
+        "sandbox_code_execution": any(t.name == "run_python_analysis" for t in tools),
+    }
+
     return {
         "ok": True,
         "engine": "langgraph-react",
-        "features": [
-            "langgraph_state_graph",
-            "guardrails",
-            "native_interrupt_resume",
-            "sqlite_checkpointer",
-            "context_engineering",
-            "cost_latency_optimization",
-            "long_term_memory",
-            "unified_tool_errors",
-            "idempotency_recovery",
-            "end_to_end_tracing",
-            "interactive_clarification",
-            "location_permission",
-            "evaluation_suite",
-            "hybrid_rag_search",
-            "hyde_retrieval",
-            "lightweight_graph_rag",
-            "user_profile_personalization",
-            "rbac_permissions",
-            "rate_limit_circuit_breaker",
-            "ragas_evaluation",
-            "trace_replay_harness",
-            "mcp_server",
-            "adaptive_cot_reasoning",
-            "tot_itinerary_planner",
-            "plan_and_execute",
-            "multi_agent_supervisor",
-            "subagent_handoff",
-            "dynamic_skills",
-            "sandbox_code_execution",
-            "a2a_protocol",
-            "interactive_plan_mode",
-        ],
+        # Names of the wired components, for callers that only need the list.
+        "features": [name for name, ok in components.items() if ok],
+        # Full detail, including which ones are missing (e.g. during a degraded start).
+        "components": components,
         "subagents": ["discovery", "planner", "ops"],
         "skills_count": (
             len(request.app.state.skill_registry.list_skills())
@@ -425,17 +491,14 @@ async def health(request: Request) -> dict:
 
 @app.get("/api/agent/profile")
 async def get_user_profile(request: Request, user_id: str = "default") -> dict:
+    _require_user_scope(request, user_id)
     store: UserProfileStore = request.app.state.profile_store
     return store.get_profile(user_id).to_dict()
 
 
 @app.delete("/api/agent/profile")
 async def delete_user_profile(request: Request, user_id: str = "default") -> dict:
-    role = resolve_request_role(request.headers)
-    actor_uid = (request.headers.get("x-agent-user") or "").strip()
-    scope_dec = check_user_scope(role, actor_uid, user_id)
-    if not scope_dec.allowed:
-        raise HTTPException(status_code=403, detail=scope_dec.reason)
+    _require_user_scope(request, user_id)
     store: UserProfileStore = request.app.state.profile_store
     deleted = store.delete_profile(user_id)
     return {"ok": True, "user_id": user_id, "deleted": deleted}
@@ -522,6 +585,7 @@ async def search_retrieval_index(req: RetrievalSearchRequest, request: Request) 
 
 @app.get("/api/agent/embedding/config")
 async def get_embedding_config(request: Request) -> dict:
+    _require_permission(request, "embedding:read")
     root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
     emb = load_embedding_settings(project_root=root)
     provider = getattr(request.app.state, "embedding_provider", None)
@@ -539,7 +603,7 @@ async def get_embedding_config(request: Request) -> dict:
 
 @app.get("/api/agent/embedding/secret")
 async def reveal_embedding_secret(request: Request) -> dict:
-    _require_permission(request, "embedding:secret")
+    _require_explicit_permission(request, "embedding:secret")
     root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
     emb = load_embedding_settings(project_root=root)
     return {
@@ -553,6 +617,25 @@ async def update_embedding_config(
     req: EmbeddingConfigUpdateRequest, request: Request
 ) -> dict:
     _require_permission(request, "embedding:write")
+    # Swapping the provider tears down the shared index and replaces several app.state
+    # fields. Concurrent PUTs would interleave (one closing the index another just
+    # installed), so serialize the whole swap.
+    lock: asyncio.Lock = _embedding_config_lock(request)
+    async with lock:
+        return await _update_embedding_config_locked(req, request)
+
+
+def _embedding_config_lock(request: Request) -> asyncio.Lock:
+    lock = getattr(request.app.state, "embedding_config_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        request.app.state.embedding_config_lock = lock
+    return lock
+
+
+async def _update_embedding_config_locked(
+    req: EmbeddingConfigUpdateRequest, request: Request
+) -> dict:
     root = getattr(request.app.state, "project_root", None) or Path(__file__).resolve().parent.parent
     prev_provider = getattr(request.app.state, "embedding_provider", None)
     prev_name = getattr(prev_provider, "provider_name", "")
@@ -621,7 +704,11 @@ async def update_embedding_config(
             if active_index.count_docs() > 0 and new_graph.stats().get("nodes", 0) == 0:
                 new_graph.rebuild_from_index()
         else:
-            asyncio.create_task(_sync_index_safely(active_index, radar_db, radar_api_base))
+            _track_background_task(
+                asyncio.create_task(
+                    _sync_index_safely(active_index, radar_db, radar_api_base)
+                )
+            )
     else:
         active_index = getattr(request.app.state, "event_index", None)
 
@@ -822,6 +909,9 @@ async def get_run_checkpoint(run_id: str, request: Request) -> dict:
     state = await get_graph_run_state(request.app.state.checkpointer, run_id)
     if state is None:
         raise HTTPException(status_code=404, detail="未找到该运行会话")
+    # A checkpoint holds the full transcript (user input, tool args, answer), so it is
+    # scoped to the run's owner rather than readable by anyone who knows the run_id.
+    _require_user_scope(request, str(state.get("user_id") or "default"))
     return state
 
 
@@ -836,6 +926,7 @@ class CreateMemoryRequest(BaseModel):
 async def list_user_memories(
     request: Request, user_id: str = "default", limit: int = 30
 ) -> dict:
+    _require_user_scope(request, user_id)
     backend = request.app.state.memory_backend
     items = await backend.list_memories(user_id, limit=max(1, min(100, limit)))
     return {
@@ -847,11 +938,7 @@ async def list_user_memories(
 
 @app.post("/api/agent/memory")
 async def create_user_memory(req: CreateMemoryRequest, request: Request) -> dict:
-    role = resolve_request_role(request.headers)
-    actor_uid = (request.headers.get("x-agent-user") or "").strip()
-    scope_dec = check_user_scope(role, actor_uid, req.user_id)
-    if not scope_dec.allowed:
-        raise HTTPException(status_code=403, detail=scope_dec.reason)
+    _require_user_scope(request, req.user_id)
     content = req.content.strip()
     if not content:
         raise HTTPException(status_code=400, detail="记忆内容不能为空")
@@ -878,11 +965,7 @@ async def create_user_memory(req: CreateMemoryRequest, request: Request) -> dict
 async def delete_user_memory(
     memory_id: str, request: Request, user_id: str = "default"
 ) -> dict:
-    role = resolve_request_role(request.headers)
-    actor_uid = (request.headers.get("x-agent-user") or "").strip()
-    scope_dec = check_user_scope(role, actor_uid, user_id)
-    if not scope_dec.allowed:
-        raise HTTPException(status_code=403, detail=scope_dec.reason)
+    _require_user_scope(request, user_id)
     backend = request.app.state.memory_backend
     deleted = await backend.delete_memory(user_id, memory_id)
     if not deleted:
@@ -894,19 +977,31 @@ async def delete_user_memory(
 async def list_agent_traces(
     request: Request, limit: int = 20, user_id: Optional[str] = None
 ) -> dict:
-    _require_permission(request, "traces:read")
+    role = _require_permission(request, "traces:read")
     trace_store: TraceStore = request.app.state.trace_store
+    # Traces carry full prompts and tool arguments, so a non-admin caller may only list
+    # their own; without an X-Agent-User identity they get nothing rather than everyone's.
+    # Listing across users is the separate "traces:all" permission.
+    if ROLE_RANK[role] < ROLE_RANK[PERMISSION_MIN_ROLE["traces:all"]]:
+        actor_uid = (request.headers.get("x-agent-user") or "").strip()
+        if not actor_uid:
+            return {"items": []}
+        user_id = actor_uid
     items = trace_store.list_traces(limit=max(1, min(100, limit)), user_id=user_id)
     return {"items": items}
 
 
 @app.get("/api/agent/traces/{trace_id}")
 async def get_agent_trace(trace_id: str, request: Request) -> dict:
-    _require_permission(request, "traces:read")
+    role = _require_permission(request, "traces:read")
     trace_store: TraceStore = request.app.state.trace_store
     item = trace_store.get_trace(trace_id)
     if item is None:
         raise HTTPException(status_code=404, detail="未找到对应链路追踪记录")
+    if ROLE_RANK[role] < ROLE_RANK[PERMISSION_MIN_ROLE["traces:all"]]:
+        actor_uid = (request.headers.get("x-agent-user") or "").strip()
+        if not actor_uid or str(item.get("user_id") or "") != actor_uid:
+            raise HTTPException(status_code=403, detail="权限不足：仅可查看本人的链路追踪记录。")
     return item
 
 

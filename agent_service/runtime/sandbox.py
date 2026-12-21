@@ -9,6 +9,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
+# Pure-calculation modules only. ``operator`` is deliberately absent: attrgetter /
+# methodcaller / itemgetter resolve attribute names from *strings*, which the AST
+# check cannot see (``operator.attrgetter("__" + "globals__")`` passes any static scan).
 ALLOWED_MODULES = frozenset(
     {
         "math",
@@ -21,7 +24,6 @@ ALLOWED_MODULES = frozenset(
         "re",
         "decimal",
         "fractions",
-        "operator",
     }
 )
 
@@ -139,22 +141,25 @@ def validate_sandbox_code(code: str) -> tuple[bool, str, str]:
                     "SANDBOX_FORBIDDEN_CALL",
                     f"禁止调用危险函数 '{node.func.id}'。",
                 )
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            # Attribute names hidden in string literals (str.format specs, getattr-style
+            # helpers) bypass the ast.Attribute check above, so reject dunder literals too.
+            if "__" in node.value:
+                return (
+                    False,
+                    "SANDBOX_FORBIDDEN_DUNDER_LITERAL",
+                    "禁止出现含双下划线的字符串字面量（可用于绕过属性访问限制）。",
+                )
 
     return True, "", ""
 
 
 _CHILD_RUNNER = r"""
-import builtins
 import io
 import json
 import sys
-import traceback
+import types
 from contextlib import redirect_stdout
-
-ALLOWED_MODULES = {
-    "math", "statistics", "json", "collections", "datetime",
-    "itertools", "functools", "re", "decimal", "fractions", "operator",
-}
 
 def _apply_limits(cpu_sec):
     try:
@@ -173,14 +178,36 @@ def _apply_limits(cpu_sec):
     except Exception:
         pass
 
-def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    root = (name or "").split(".", 1)[0]
-    if level != 0 or root not in ALLOWED_MODULES:
-        raise ImportError(f"Module '{name}' is not allowed in sandbox")
-    return builtins.__import__(name, globals, locals, fromlist, level)
+def _build_clean_modules(allowed):
+    '''Import the whitelist, then expose sanitized copies without sys/os/module attributes.'''
+    clean = {}
+    for name in sorted(allowed):
+        try:
+            raw = __import__(name)
+        except Exception:
+            continue
+        wrapper = types.ModuleType(name)
+        for attr, val in vars(raw).items():
+            if attr.startswith("_"):
+                continue
+            if isinstance(val, types.ModuleType):
+                continue
+            try:
+                setattr(wrapper, attr, val)
+            except Exception:
+                pass
+        clean[name] = wrapper
+    return clean
+
+def _make_safe_import(clean):
+    def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+        root = (name or "").split(".", 1)[0]
+        if level != 0 or root not in clean:
+            raise ImportError("Module '%s' is not allowed in sandbox" % (name,))
+        return clean[root]
+    return _safe_import
 
 SAFE_BUILTINS = {
-    "__import__": _safe_import,
     "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
     "enumerate": enumerate, "filter": filter, "float": float, "frozenset": frozenset,
     "int": int, "isinstance": isinstance, "len": len, "list": list, "map": map,
@@ -189,6 +216,32 @@ SAFE_BUILTINS = {
     "sorted": sorted, "str": str, "sum": sum, "tuple": tuple, "zip": zip,
     "True": True, "False": False, "None": None,
 }
+
+# Runtime backstop: whatever the static check misses (attribute chains assembled at
+# runtime, real builtins reached through a function's __globals__), the audit hook
+# still refuses the operation itself.
+_DENY_PREFIXES = (
+    "os.", "subprocess.", "socket.", "ctypes.", "urllib.", "http.", "ftplib.",
+    "smtplib.", "telnetlib.", "webbrowser.", "imaplib.", "poplib.", "nntplib.",
+    "sqlite3.", "shutil.", "tempfile.", "glob.", "pathlib.", "syslog.", "pty.",
+    "fcntl.", "mmap.", "signal.", "multiprocessing.", "importlib.", "pickle.",
+    "marshal.", "runpy.", "code.", "pdb.", "bdb.", "zipimport.", "sys._getframe",
+    "sys.settrace", "sys.setprofile", "sys.addaudithook", "builtins.input",
+)
+_DENY_EXACT = frozenset({"open"})
+
+def _install_audit_hook(sandbox_filename):
+    def _hook(event, args):
+        if event in _DENY_EXACT or event.startswith(_DENY_PREFIXES):
+            raise PermissionError("sandbox denied audit event '%s'" % (event,))
+        if event in ("exec", "compile"):
+            target = args[0] if args else None
+            fname = getattr(target, "co_filename", None)
+            if fname is None and len(args) > 1:
+                fname = args[1]
+            if fname != sandbox_filename:
+                raise PermissionError("sandbox denied dynamic code execution")
+    sys.addaudithook(_hook)
 
 def _to_json_safe(obj, depth=0):
     if depth > 6:
@@ -208,10 +261,15 @@ def main():
     events = payload.get("events")
     ctx = payload.get("context")
     cpu_sec = max(1, int(payload.get("cpu_sec", 3)))
+    allowed = payload.get("allowed_modules") or []
     _apply_limits(cpu_sec)
 
+    clean_modules = _build_clean_modules(allowed)
+    builtins_dict = dict(SAFE_BUILTINS)
+    builtins_dict["__import__"] = _make_safe_import(clean_modules)
+
     env = {
-        "__builtins__": SAFE_BUILTINS,
+        "__builtins__": builtins_dict,
         "EVENTS": events if isinstance(events, list) else [],
         "CONTEXT": ctx if isinstance(ctx, dict) else {},
         "RESULT": None,
@@ -219,6 +277,7 @@ def main():
     buf = io.StringIO()
     try:
         compiled = compile(code, "<sandbox>", "exec")
+        _install_audit_hook("<sandbox>")
         with redirect_stdout(buf):
             exec(compiled, env, env)
         out_text = buf.getvalue()
@@ -229,7 +288,7 @@ def main():
             "ok": False,
             "stdout": buf.getvalue(),
             "error_code": "SANDBOX_RUNTIME_ERROR",
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": "%s: %s" % (type(exc).__name__, exc),
         }, ensure_ascii=False))
 
 if __name__ == "__main__":
@@ -264,6 +323,7 @@ def run_sandboxed_python(
             "events": list(events or [])[:200],
             "context": dict(context or {}),
             "cpu_sec": max(1, int(eff_timeout) + 1),
+            "allowed_modules": sorted(ALLOWED_MODULES),
         },
         ensure_ascii=False,
     )

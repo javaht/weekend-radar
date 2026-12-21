@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sqlite3
@@ -160,25 +161,6 @@ async def _fetch_api_enrichments(
     finally:
         if owned_client:
             await client.aclose()
-
-
-async def _fetch_derived_districts(
-    radar_api_base: str,
-    cities: set[str],
-    *,
-    http_client: Optional[httpx.AsyncClient] = None,
-) -> Optional[dict[int, str]]:
-    """Backward-compatible wrapper returning event id -> derived district."""
-    enriched = await _fetch_api_enrichments(
-        radar_api_base, cities, http_client=http_client
-    )
-    if enriched is None:
-        return None
-    return {
-        ev_id: info["district"]
-        for ev_id, info in enriched.items()
-        if info.get("district")
-    }
 
 
 @dataclass
@@ -816,7 +798,7 @@ class EventIndexStore:
         is_free: Optional[bool] = None,
         top_k: int = 20,
     ) -> list[RetrievedEvent]:
-        total = self.count_docs()
+        total = await asyncio.to_thread(self.count_docs)
         if total == 0:
             return []
 
@@ -829,23 +811,28 @@ class EventIndexStore:
         has_filters = bool((city or "").strip() or (district or "").strip() or is_free is not None)
         k_fetch = min(total, max(top_k * 5, 48) if has_filters else max(1, top_k))
 
-        conn = self._connect()
-        try:
-            rows = conn.execute(
-                """
-                SELECT d.event_id, d.name, d.city, d.district, d.venue,
-                       d.start_date, d.end_date, d.price_text, d.is_free,
-                       d.category, d.url, d.ai_comment, d.vibe_tags, d.doc_text,
-                       v.distance
-                FROM event_vec v
-                JOIN event_docs d ON d.event_id = v.event_id
-                WHERE v.embedding MATCH ? AND k = ?
-                ORDER BY v.distance ASC
-                """,
-                (sqlite_vec.serialize_float32(q_vec), k_fetch),
-            ).fetchall()
-        finally:
-            self._close_if_needed(conn)
+        # The KNN scan is synchronous sqlite work; run it off the event loop so a large
+        # index does not stall other SSE streams sharing this process.
+        def _knn() -> list[Any]:
+            conn = self._connect()
+            try:
+                return conn.execute(
+                    """
+                    SELECT d.event_id, d.name, d.city, d.district, d.venue,
+                           d.start_date, d.end_date, d.price_text, d.is_free,
+                           d.category, d.url, d.ai_comment, d.vibe_tags, d.doc_text,
+                           v.distance
+                    FROM event_vec v
+                    JOIN event_docs d ON d.event_id = v.event_id
+                    WHERE v.embedding MATCH ? AND k = ?
+                    ORDER BY v.distance ASC
+                    """,
+                    (sqlite_vec.serialize_float32(q_vec), k_fetch),
+                ).fetchall()
+            finally:
+                self._close_if_needed(conn)
+
+        rows = await asyncio.to_thread(_knn)
 
         results: list[RetrievedEvent] = []
         for row in rows:

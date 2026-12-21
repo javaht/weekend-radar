@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -175,6 +176,106 @@ class TestPythonSandbox(unittest.TestCase):
         res_to = run_sandboxed_python("while True:\n    pass\n", timeout_sec=0.5)
         self.assertFalse(res_to.ok)
         self.assertEqual(res_to.error_code, "SANDBOX_TIMEOUT")
+
+    def test_sandbox_blocks_module_attribute_escape(self) -> None:
+        """Whitelisted modules must not expose sys/os, which would reach the real interpreter."""
+        # Chain A: statistics.sys / fractions.sys -> sys.modules["os"] -> popen
+        for mod in ("statistics", "fractions"):
+            for attr in ("sys", "os"):
+                res = run_sandboxed_python(
+                    f"import {mod}\nRESULT = {mod}.{attr}.modules['os'].popen('id').read()",
+                    events=[],
+                )
+                self.assertFalse(res.ok, f"{mod}.{attr} must not be reachable")
+                self.assertIn("has no attribute", res.error)
+
+    def test_sandbox_blocks_operator_string_escape(self) -> None:
+        """operator.attrgetter resolves names from strings, so the AST scan cannot see them."""
+        # Chain B: attrgetter("__"+"globals__") -> real __builtins__ -> open / __import__("os")
+        escapes = [
+            'import operator\nRESULT = operator.attrgetter("__class__")(1)',
+            'import operator\nRESULT = operator.methodcaller("__subclasses__")(1)',
+            'import operator\ng = operator.attrgetter\n'
+            'RESULT = g("__" + "globals__")(len)["__builtins__"]["open"]("/etc/hosts").read()',
+            'import operator\nRESULT = operator.itemgetter("__class__")([1])',
+        ]
+        for bad_code in escapes:
+            ok, code, _ = validate_sandbox_code(bad_code)
+            self.assertFalse(ok, f"Should reject: {bad_code}")
+            self.assertEqual(code, "SANDBOX_FORBIDDEN_IMPORT")
+
+        # Dunder string literals are rejected regardless of how they are assembled
+        ok, code, _ = validate_sandbox_code('s = "__globals__"\nRESULT = s')
+        self.assertFalse(ok)
+        self.assertEqual(code, "SANDBOX_FORBIDDEN_DUNDER_LITERAL")
+
+    def test_sandbox_audit_hook_backstop(self) -> None:
+        """Even with the AST check bypassed, the child audit hook refuses the operation."""
+        import json as _json
+        import subprocess as _subprocess
+
+        from agent_service.runtime.sandbox import ALLOWED_MODULES, _CHILD_RUNNER
+
+        payload = _json.dumps(
+            {
+                "code": (
+                    "import statistics\n"
+                    "b = statistics.mean.__globals__['__builtins__']\n"
+                    "RESULT = {'x': b['open']('/etc/hosts').read()[:20]}\n"
+                ),
+                "events": [],
+                "context": {},
+                "cpu_sec": 3,
+                "allowed_modules": sorted(ALLOWED_MODULES),
+            },
+            ensure_ascii=False,
+        )
+        proc = _subprocess.run(
+            [sys.executable, "-I", "-c", _CHILD_RUNNER],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={},
+        )
+        out = _json.loads(proc.stdout.strip())
+        self.assertFalse(out["ok"])
+        self.assertIn("sandbox denied audit event", out["error"])
+
+    def test_sandbox_still_runs_whitelisted_computations(self) -> None:
+        """Every whitelisted module must keep working after the hardening."""
+        code = (
+            "import math, statistics, json, collections, datetime, itertools, functools, re, decimal, fractions\n"
+            "from collections import Counter, defaultdict\n"
+            "from decimal import Decimal\n"
+            "from fractions import Fraction\n"
+            "from datetime import date, timedelta\n"
+            "from itertools import chain\n"
+            "from functools import reduce\n"
+            "RESULT = {\n"
+            "  'mean': statistics.mean([1, 2, 3]),\n"
+            "  'sqrt': math.sqrt(9),\n"
+            "  'counter': dict(Counter('aab')),\n"
+            "  'dec': str(Decimal('1.1') + Decimal('2.2')),\n"
+            "  'frac': str(Fraction(1, 3) + Fraction(1, 6)),\n"
+            "  'date': str(date(2026, 1, 1) + timedelta(days=1)),\n"
+            "  'chain': list(chain([1, 2], [3])),\n"
+            "  'reduce': reduce(lambda a, b: a + b, [1, 2, 3]),\n"
+            "  're': bool(re.match(r'^ab', 'abc')),\n"
+            "  'json': json.dumps({'k': 1}),\n"
+            "  'dd': len(defaultdict(int)),\n"
+            "}\n"
+        )
+        res = run_sandboxed_python(code, events=[{"name": "x", "price": 10}], context={"city": "北京"})
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(res.result["mean"], 2)
+        self.assertEqual(res.result["sqrt"], 3.0)
+        self.assertEqual(res.result["counter"], {"a": 2, "b": 1})
+        self.assertEqual(res.result["dec"], "3.3")
+        self.assertEqual(res.result["frac"], "1/2")
+        self.assertEqual(res.result["date"], "2026-01-02")
+        self.assertEqual(res.result["reduce"], 6)
+        self.assertTrue(res.result["re"])
 
 
 class TestMultiAgentAndPlanMode(unittest.IsolatedAsyncioTestCase):
@@ -515,8 +616,31 @@ class TestA2AProtocolAndEndpoints(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(r_get["result"]["id"], task_id)
 
-        r_cancel = await srv.handle_jsonrpc(
+        # A task that already reached "completed" must NOT be cancelable: overwriting the
+        # terminal state told clients their result was withdrawn when it was not.
+        r_cancel_done = await srv.handle_jsonrpc(
             {"jsonrpc": "2.0", "id": 4, "method": "tasks/cancel", "params": {"id": task_id}}
+        )
+        self.assertIn("error", r_cancel_done)
+        self.assertEqual(r_cancel_done["error"]["code"], -32002)
+        still = await srv.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": 41, "method": "tasks/get", "params": {"id": task_id}}
+        )
+        self.assertEqual(still["result"]["status"]["state"], "completed")
+
+        # A non-terminal task cancels normally
+        submitted = srv.task_store.save_task(
+            {
+                "id": "a2a_pending_task",
+                "contextId": "ctx_pending",
+                "status": {"state": "submitted", "timestamp": ""},
+                "history": [],
+                "artifacts": [],
+                "metadata": {},
+            }
+        )
+        r_cancel = await srv.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": 42, "method": "tasks/cancel", "params": {"id": submitted["id"]}}
         )
         self.assertEqual(r_cancel["result"]["status"]["state"], "canceled")
 
@@ -545,12 +669,9 @@ class TestA2AProtocolAndEndpoints(unittest.IsolatedAsyncioTestCase):
         with TestClient(app) as client:
             h = client.get("/api/agent/health").json()
             for feat in (
-                "multi_agent_supervisor",
-                "subagent_handoff",
                 "dynamic_skills",
                 "sandbox_code_execution",
                 "a2a_protocol",
-                "interactive_plan_mode",
             ):
                 self.assertIn(feat, h["features"])
             self.assertEqual(h["subagents"], ["discovery", "planner", "ops"])

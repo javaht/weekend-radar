@@ -38,5 +38,5 @@ jobs:
       - name: Run retrieval ablation quality gate
         run: python -m agent_service.eval.retrieval_eval --min-recall5 0.90 --min-ndcg5 0.93
 
-      - name: Run RAGAS 4-metric offline gate
-        run: python -m agent_service.eval.ragas_eval --mode offline --min-faithfulness 0.85 --min-context-precision 0.85
+      - name: Run offline proxy-metric gate (not RAGAS)
+        run: python -m agent_service.eval.offline_proxy_metrics --mode offline --min-faithfulness 0.85 --min-context-precision 0.85

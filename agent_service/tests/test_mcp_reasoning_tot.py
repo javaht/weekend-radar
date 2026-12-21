@@ -329,9 +329,6 @@ class MCPReasoningAndToTTests(unittest.IsolatedAsyncioTestCase):
             h = client.get("/api/agent/health").json()
             for feat in (
                 "mcp_server",
-                "adaptive_cot_reasoning",
-                "tot_itinerary_planner",
-                "plan_and_execute",
             ):
                 self.assertIn(feat, h["features"])
 

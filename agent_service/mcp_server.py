@@ -146,7 +146,21 @@ def _jsonrpc_err(req_id: Any, code: int, message: str) -> dict[str, Any]:
 
 
 class WeekendRadarMCPServer:
-    """Standards-compliant JSON-RPC 2.0 MCP server exposing Weekend Radar tools, resources, and prompts."""
+    """JSON-RPC 2.0 MCP server exposing Weekend Radar tools, resources, and prompts.
+
+    Implements a **subset** of MCP ``2025-03-26`` — enough for Cursor / Claude /
+    Antigravity to list and call tools, read resources and render prompts. It is NOT a full
+    protocol implementation; the following are absent:
+
+    - JSON-RPC batching (only single request objects are accepted)
+    - protocol version negotiation in ``initialize`` (always answers ``2025-03-26``)
+    - ``resources/subscribe``, ``resources/unsubscribe``, ``completion/complete``,
+      ``logging/setLevel``
+    - Streamable HTTP transport details: no ``GET /mcp`` SSE stream, no ``Mcp-Session-Id``,
+      no ``DELETE`` session teardown, no ``Accept`` header validation
+    - ``assert`` is used for some runtime invariants, so a malformed request raises rather
+      than returning a JSON-RPC error in every case
+    """
 
     def __init__(
         self,
@@ -232,6 +246,21 @@ class WeekendRadarMCPServer:
             pass
         return ""
 
+    def _require_rag_pipeline(self) -> AgenticRAGPipeline:
+        """Return the RAG pipeline or raise a JSON-RPC-friendly error.
+
+        ``assert`` would be stripped under ``python -O`` and would surface as an
+        AssertionError instead of a protocol error, so state the failure explicitly.
+        """
+        if self.rag_pipeline is None:
+            raise ValueError("检索管道尚未就绪（rag_pipeline 未初始化），请稍后重试。")
+        return self.rag_pipeline
+
+    def _require_graph_store(self) -> EventGraphStore:
+        if self.graph_store is None:
+            raise ValueError("活动图谱尚未就绪（graph_store 未初始化），请稍后重试。")
+        return self.graph_store
+
     async def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         await self._ensure_local_retrieval()
 
@@ -239,7 +268,7 @@ class WeekendRadarMCPServer:
             query = str(args.get("query") or "").strip()
             if not query:
                 raise ValueError("query 参数不能为空")
-            assert self.rag_pipeline is not None
+            self._require_rag_pipeline()
             return await self.rag_pipeline.search(
                 query=query,
                 city=str(args.get("city") or "北京"),
@@ -271,7 +300,7 @@ class WeekendRadarMCPServer:
                     resp.raise_for_status()
                     return resp.json()
             except Exception:
-                assert self.rag_pipeline is not None
+                self._require_rag_pipeline()
                 return await self.rag_pipeline.search(
                     query=keyword or f"{city} 周末活动",
                     city=city,
@@ -297,7 +326,7 @@ class WeekendRadarMCPServer:
             theme = str(args.get("theme") or "").strip()
             weather_summary = await self._fetch_weather_summary(city)
 
-            assert self.rag_pipeline is not None
+            self._require_rag_pipeline()
             rag_res = await self.rag_pipeline.search(
                 query=theme or f"{city} 周末 展览 市集 演出 活动",
                 city=city,
@@ -320,7 +349,7 @@ class WeekendRadarMCPServer:
         if name == "get_city_graph_summary":
             city = str(args.get("city") or "北京")
             district = str(args.get("district") or "")
-            assert self.graph_store is not None
+            self._require_graph_store()
             return {
                 "ok": True,
                 **self.graph_store.get_community_summary(city=city, district=district),
@@ -407,7 +436,7 @@ class WeekendRadarMCPServer:
             if uri.startswith("radar://graph/"):
                 await self._ensure_local_retrieval()
                 city = uri[len("radar://graph/") :].strip() or "北京"
-                assert self.graph_store is not None
+                self._require_graph_store()
                 summary = {
                     **self.graph_store.get_community_summary(city=city),
                     "stats": self.graph_store.stats(),

@@ -113,7 +113,14 @@ def grade_retrieval(
     min_results: int = 2,
     min_top_score: float = 0.25,
 ) -> dict[str, Any]:
-    """Assess whether retrieved candidates are sufficient, weak, or empty for self-correction."""
+    """Assess whether retrieved candidates are sufficient, weak, or empty for self-correction.
+
+    ``min_top_score`` applies only to absolute relevance scores (cross-encoder
+    ``relevance_score``). The heuristic reranker normalizes against its best candidate, so
+    its top score is >= 0.52 by construction and a fixed 0.25 threshold can never fire
+    there — which is intentional, since it keeps HyDE off the everyday precise-query path.
+    """
+    _ = query
     count = len(results)
     if count == 0:
         return {
@@ -127,12 +134,20 @@ def grade_retrieval(
         max(float(r.rerank_score or 0.0), float(r.vec_score or 0.0), float(r.final_score or 0.0))
         for r in results
     )
-    if count < min_results or top_score < min_top_score:
+    if count < min_results:
         return {
             "grade": "weak",
             "count": count,
             "top_score": round(top_score, 4),
-            "reason": f"候选数量较少({count})或相关性偏低({top_score:.2f})",
+            "reason": f"候选数量较少({count})，不足以支撑可靠回答",
+        }
+
+    if _is_absolute_score_reranker(results) and top_score < min_top_score:
+        return {
+            "grade": "weak",
+            "count": count,
+            "top_score": round(top_score, 4),
+            "reason": f"Cross-Encoder 相关性偏低({top_score:.2f})",
         }
 
     return {
@@ -141,6 +156,18 @@ def grade_retrieval(
         "top_score": round(top_score, 4),
         "reason": "检索结果充足且相关性良好",
     }
+
+
+def _is_absolute_score_reranker(results: list[RetrievedEvent]) -> bool:
+    """True when scores came from a cross-encoder (absolute relevance), not normalization.
+
+    The heuristic reranker never emits a cross-encoder marker, so that marker is a
+    reliable discriminator.
+    """
+    return any(
+        any("Cross-Encoder" in reason for reason in (r.rerank_reasons or []))
+        for r in results
+    )
 
 
 class AgenticRAGPipeline:
@@ -294,6 +321,22 @@ class AgenticRAGPipeline:
                 grade_info = grade_retrieval(active_query, ranked)
                 grade_history.append(grade_info["grade"])
 
+        # The caller's explicit district / is_free are hard constraints. Relaxed results do
+        # not satisfy them, so say so in the payload: without this the model can present
+        # out-of-district or paid events as if they matched what the user asked for.
+        constraint_note = ""
+        if relaxed_filters:
+            parts: list[str] = []
+            if "district" in relaxed_filters and eff_district:
+                parts.append(f"城区（用户要求 {eff_district}）")
+            if "is_free" in relaxed_filters and eff_is_free is not None:
+                parts.append("免费" if eff_is_free else "付费")
+            if parts:
+                constraint_note = (
+                    f"以下结果未满足用户指定的{'、'.join(parts)}条件，"
+                    "回答时必须说明这是放宽条件后的替代推荐，不得当作符合原条件的活动。"
+                )
+
         # Self-correction step 2: broaden to city-wide featured events if still empty
         if grade_info["grade"] == "empty" and max_retries >= 2:
             used_fallback = True
@@ -326,12 +369,15 @@ class AgenticRAGPipeline:
             "city": target_city,
             "query": rw["original_query"],
             "rewritten_query": active_query,
-            "total": len(ranked),
+            # ``total`` is the number of candidates after fusion and rerank, not the number
+            # of events matching the query in the index — say so in the key name.
+            "candidate_count": len(ranked),
             "returned": len(final_items),
             "items": [it.to_dict() for it in final_items],
             "rag_trace": {
                 "queries_tried": queries_tried,
                 "relaxed_filters": relaxed_filters,
+                "constraint_note": constraint_note,
                 "grade_history": grade_history,
                 "used_fallback": used_fallback,
                 "hyde_used": hyde_used,

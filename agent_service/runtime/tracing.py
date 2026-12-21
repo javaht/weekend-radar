@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from .guardrails import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -258,7 +261,12 @@ class TraceStore:
                         prompt_tokens = int(tu.get("prompt_tokens") or 0)
                         cached_tokens = int(tu.get("cached_tokens") or 0)
                 except Exception:
-                    pass
+                    # A single corrupt payload must not hide the whole trace list, but it
+                    # should be visible: silently showing zeros makes a broken row look
+                    # like a run that never called a model.
+                    logger.warning(
+                        "Trace %s 的 payload_json 解析失败，列表项字段降级为 0", r[0], exc_info=True
+                    )
                 items.append(
                     {
                         "trace_id": r[0],
@@ -372,14 +380,23 @@ class RunTracer:
         duration_ms: int = 0,
         status: str = "ok",
         attributes: dict[str, Any] | None = None,
+        parent_span_id: Optional[str] = None,
     ) -> None:
+        """Append a completed span.
+
+        Spans are a flat list: every call sites records after the work is done, so there
+        is no open parent to attach to, and ``parent_span_id`` defaults to the run root.
+        Pass ``parent_span_id`` explicitly when a caller does know the enclosing span
+        (e.g. tool spans inside an agent step). Timing still nests correctly because
+        ``start_ms`` is derived from ``duration_ms``.
+        """
         end_ms = self._rel_ms()
         dur = max(0, int(duration_ms))
         start_ms = max(0, end_ms - dur)
         self.spans.append(
             TraceSpan(
                 span_id=uuid.uuid4().hex[:12],
-                parent_span_id=self._root_span_id,
+                parent_span_id=parent_span_id or self._root_span_id,
                 name=name,
                 kind=kind,
                 start_ms=start_ms,

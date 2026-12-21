@@ -1,12 +1,31 @@
 from __future__ import annotations
 
+import functools
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional, TypeVar
 
 ToolExecState = Literal["acquired", "in_progress", "completed"]
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _serialized(fn: _F) -> _F:
+    """Serialize a store operation on the shared :memory: connection.
+
+    File-backed stores open a private connection per call, so the lock is uncontended
+    there; it only matters for the single shared in-memory connection.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(self: "IdempotencyStore", *args: Any, **kwargs: Any) -> Any:
+        with self._mem_lock:
+            return fn(self, *args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
 
 
 class IdempotencyStore:
@@ -29,6 +48,9 @@ class IdempotencyStore:
 
         self.stale_in_progress_seconds = stale_in_progress_seconds
         self._mem_conn: Optional[sqlite3.Connection] = None
+        # A shared :memory: connection is reachable from every thread, so guard it; the
+        # file-backed path opens a private connection per call and needs no lock.
+        self._mem_lock = threading.RLock()
         if self._db_path == ":memory:":
             self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._init_schema()
@@ -53,6 +75,7 @@ class IdempotencyStore:
     def __del__(self) -> None:
         self.close()
 
+    @_serialized
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
@@ -87,6 +110,7 @@ class IdempotencyStore:
         finally:
             self._close_if_needed(conn)
 
+    @_serialized
     def try_begin_tool(
         self, exec_key: str, run_id: str, tool_name: str
     ) -> tuple[ToolExecState, Optional[tuple[str, bool]]]:
@@ -115,15 +139,25 @@ class IdempotencyStore:
                     if status == "completed":
                         return "completed", (str(result_json or ""), bool(ok_int))
                     if (now - float(updated_at)) >= self.stale_in_progress_seconds:
-                        conn.execute(
-                            "UPDATE tool_executions SET status = 'in_progress', updated_at = ? WHERE exec_key = ?",
-                            (now, exec_key),
+                        # Take over only if the row is still the stale one we just read. Without
+                        # the updated_at guard two callers reading the same stale row would both
+                        # win the UPDATE and run the write tool twice.
+                        cur = conn.execute(
+                            """
+                            UPDATE tool_executions
+                            SET status = 'in_progress', updated_at = ?
+                            WHERE exec_key = ? AND status = 'in_progress' AND updated_at = ?
+                            """,
+                            (now, exec_key, float(updated_at)),
                         )
-                        return "acquired", None
+                        if cur.rowcount == 1:
+                            return "acquired", None
+                        return "in_progress", None
                     return "in_progress", None
         finally:
             self._close_if_needed(conn)
 
+    @_serialized
     def finish_tool(self, exec_key: str, result_json: str, ok: bool) -> None:
         now = time.time()
         conn = self._connect()
@@ -140,6 +174,7 @@ class IdempotencyStore:
         finally:
             self._close_if_needed(conn)
 
+    @_serialized
     def fail_tool(self, exec_key: str) -> None:
         conn = self._connect()
         try:
@@ -151,6 +186,7 @@ class IdempotencyStore:
         finally:
             self._close_if_needed(conn)
 
+    @_serialized
     def try_begin_resume(
         self, idempotency_key: str, run_id: str, decision: str
     ) -> tuple[ToolExecState, Optional[dict[str, Any]]]:
@@ -184,15 +220,24 @@ class IdempotencyStore:
                         except Exception:
                             return "completed", None
                     if (now - float(updated_at)) >= self.stale_in_progress_seconds:
-                        conn.execute(
-                            "UPDATE resume_requests SET status = 'in_progress', updated_at = ? WHERE idempotency_key = ?",
-                            (now, idempotency_key),
+                        # Same guarded takeover as try_begin_tool: only the caller whose
+                        # UPDATE actually changed the row may proceed.
+                        cur = conn.execute(
+                            """
+                            UPDATE resume_requests
+                            SET status = 'in_progress', updated_at = ?
+                            WHERE idempotency_key = ? AND status = 'in_progress' AND updated_at = ?
+                            """,
+                            (now, idempotency_key, float(updated_at)),
                         )
-                        return "acquired", None
+                        if cur.rowcount == 1:
+                            return "acquired", None
+                        return "in_progress", None
                     return "in_progress", None
         finally:
             self._close_if_needed(conn)
 
+    @_serialized
     def finish_resume(self, idempotency_key: str, response_dict: dict[str, Any]) -> None:
         if not idempotency_key:
             return
@@ -211,6 +256,7 @@ class IdempotencyStore:
         finally:
             self._close_if_needed(conn)
 
+    @_serialized
     def clear_resume(self, idempotency_key: str) -> None:
         if not idempotency_key:
             return

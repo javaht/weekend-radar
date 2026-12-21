@@ -1,3 +1,23 @@
+"""Offline *proxy* metrics for the retrieval benchmark — NOT RAGAS.
+
+These four numbers are cheap, deterministic, zero-LLM stand-ins that keep CI fast and
+hermetic. They are deliberately NOT comparable to published RAGAS results:
+
+- context_precision: Average Precision over the labelled relevant ids
+- context_recall:    fraction of relevant ids retrieved
+- faithfulness:      substring match of answer fields against the retrieved contexts
+- answer_relevancy:  local hash-vector cosine plus bigram overlap with the query
+
+The last two are the weak ones: faithfulness is a rule check that a synthesized-from-context
+answer passes by construction, and answer_relevancy reuses the same synonym table the
+retriever uses, so it measures lexical overlap rather than relevance.
+
+For real RAGAS numbers use ``ragas_official.py``, which runs the actual ``ragas`` package
+against the model. This module keeps the historical ``RAGASScores`` / ``ragas_score`` names
+only so existing reports and the scheduled evaluator keep working; read them as
+"proxy metric", not "RAGAS".
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -369,21 +389,26 @@ async def evaluate_ragas_async(
 def render_ragas_markdown(report: dict[str, Any]) -> str:
     av = report.get("averages") or {}
     lines = [
-        f"# Weekend Radar RAGAS 四维评测报告（mode={report['mode']}, 查询={report['query_count']}条）",
+        f"# Weekend Radar 离线代理指标报告（mode={report['mode']}, 查询={report['query_count']}条）",
         "",
-        "| 指标 | 分数 |",
+        "> 这些是零 LLM 的**代理指标**，不是 RAGAS，数值不可与公开 RAGAS 结果对比。",
+        "> 真实 RAGAS 请运行 `python3 -m agent_service.eval.ragas_official`。",
+        "",
+        "| 代理指标 | 分数 |",
         "| --- | ---: |",
-        f"| Context Precision | {av.get('context_precision', 0.0):.3f} |",
-        f"| Context Recall | {av.get('context_recall', 0.0):.3f} |",
-        f"| Faithfulness | {av.get('faithfulness', 0.0):.3f} |",
-        f"| Answer Relevancy | {av.get('answer_relevancy', 0.0):.3f} |",
-        f"| **RAGAS 综合均分** | **{av.get('ragas_score', 0.0):.3f}** |",
+        f"| Context Precision (AP@K) | {av.get('context_precision', 0.0):.3f} |",
+        f"| Context Recall (召回占比) | {av.get('context_recall', 0.0):.3f} |",
+        f"| Faithfulness (子串规则) | {av.get('faithfulness', 0.0):.3f} |",
+        f"| Answer Relevancy (哈希余弦+bigram) | {av.get('answer_relevancy', 0.0):.3f} |",
+        f"| **代理综合均分** | **{av.get('ragas_score', 0.0):.3f}** |",
     ]
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run lightweight RAGAS 4-metric evaluation")
+    parser = argparse.ArgumentParser(
+        description="Run the offline proxy metrics (zero-LLM; not RAGAS)"
+    )
     parser.add_argument("--mode", choices=["offline", "live"], default="offline")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--output", type=str, default="")
