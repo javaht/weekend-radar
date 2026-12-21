@@ -153,6 +153,11 @@ class AgentSettings:
     max_wall_time: float = 90.0
     context_max_tokens: int = 262144
     reasoning_effort: str = "auto"
+    # 定时评测（LLM-as-a-Judge）：每天 eval_schedule_time 跑一次 live 评测并入库
+    eval_schedule_enabled: bool = False
+    eval_schedule_time: str = "03:30"
+    eval_alert_drop: float = 0.3
+    eval_alert_cooldown_hours: int = 24
 
     @property
     def needs_api_key(self) -> bool:
@@ -171,6 +176,10 @@ class AgentSettings:
             "max_wall_time": self.max_wall_time,
             "context_max_tokens": self.context_max_tokens,
             "reasoning_effort": self.reasoning_effort,
+            "eval_schedule_enabled": self.eval_schedule_enabled,
+            "eval_schedule_time": self.eval_schedule_time,
+            "eval_alert_drop": self.eval_alert_drop,
+            "eval_alert_cooldown_hours": self.eval_alert_cooldown_hours,
         }
 
 
@@ -249,6 +258,29 @@ def load_agent_settings(project_root: Path | None = None) -> AgentSettings:
         raw_effort if raw_effort in ("auto", "off", "low", "medium", "high") else "auto"
     )
 
+    def _bool_cfg(env_key: str, cfg_key: str, default: bool) -> bool:
+        raw = (os.environ.get(env_key) or llm_sec.get(cfg_key, "")).strip().lower()
+        if not raw:
+            return default
+        return raw in ("1", "true", "yes", "on")
+
+    def _hhmm_cfg(env_key: str, cfg_key: str, default: str) -> str:
+        raw = (os.environ.get(env_key) or llm_sec.get(cfg_key, "")).strip()
+        if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", raw):
+            return default
+        hh, mm = raw.split(":")
+        return f"{int(hh):02d}:{mm}"
+
+    eval_schedule_enabled = _bool_cfg("AGENT_EVAL_SCHEDULE_ENABLED", "eval_schedule_enabled", False)
+    eval_schedule_time = _hhmm_cfg("AGENT_EVAL_SCHEDULE_TIME", "eval_schedule_time", "03:30")
+    # 分数与上一次相比下降超过该幅度即标记告警；Judge 满分 5.0，默认 0.3 分
+    eval_alert_drop = max(
+        0.0, min(5.0, _float_cfg("AGENT_EVAL_ALERT_DROP", "eval_alert_drop", 0.3))
+    )
+    eval_alert_cooldown_hours = max(
+        1, _int_cfg("AGENT_EVAL_ALERT_COOLDOWN_HOURS", "eval_alert_cooldown_hours", 24)
+    )
+
     return AgentSettings(
         provider=provider,
         model=model,
@@ -264,6 +296,10 @@ def load_agent_settings(project_root: Path | None = None) -> AgentSettings:
         max_wall_time=max_wall_time,
         context_max_tokens=context_max_tokens,
         reasoning_effort=reasoning_effort,
+        eval_schedule_enabled=eval_schedule_enabled,
+        eval_schedule_time=eval_schedule_time,
+        eval_alert_drop=eval_alert_drop,
+        eval_alert_cooldown_hours=eval_alert_cooldown_hours,
     )
 
 

@@ -65,6 +65,7 @@ from .schemas import (
     RetrievalSearchRequest,
 )
 from .a2a import A2ATaskStore, WeekendRadarA2AServer
+from .eval.scheduled import EvalRunStore, daily_eval_loop
 from .runtime.tracing import TraceStore
 from .skills import SkillRegistry
 from .tools.cache import ReadOnlyToolCache
@@ -146,9 +147,20 @@ async def lifespan(app: FastAPI):
     except Exception:
         # 索引没建起来服务照常启动，但语义检索会退化为关键词接口——必须留痕
         logger.exception("启动时同步检索索引失败，语义检索将回退到关键词接口")
+    # 定时评测默认关闭：开启后每天到点用真实模型跑一遍评测集，有持续的模型调用成本
+    app.state.eval_run_store = EvalRunStore()
+    eval_task = None
+    eval_settings = load_agent_settings(project_root=root)
+    if eval_settings.eval_schedule_enabled:
+        eval_task = asyncio.create_task(
+            daily_eval_loop(settings=eval_settings, store=app.state.eval_run_store)
+        )
+        logger.info("定时评测已启用，每天 %s 执行", eval_settings.eval_schedule_time)
     try:
         yield
     finally:
+        if eval_task is not None:
+            eval_task.cancel()
         for store_name in (
             "memory_backend",
             "idempotency_store",
@@ -156,6 +168,7 @@ async def lifespan(app: FastAPI):
             "profile_store",
             "event_index",
             "a2a_task_store",
+            "eval_run_store",
         ):
             st = getattr(app.state, store_name, None)
             if st is not None and hasattr(st, "close"):
@@ -854,6 +867,23 @@ async def get_agent_trace(trace_id: str, request: Request) -> dict:
     if item is None:
         raise HTTPException(status_code=404, detail="未找到对应链路追踪记录")
     return item
+
+
+@app.get("/api/agent/eval/runs")
+async def list_eval_runs(request: Request, limit: int = 20) -> dict:
+    """History of scheduled LLM-as-a-Judge runs, newest first."""
+    _require_permission(request, "traces:read")
+    store: EvalRunStore = request.app.state.eval_run_store
+    settings = load_agent_settings()
+    return {
+        "schedule": {
+            "enabled": settings.eval_schedule_enabled,
+            "time": settings.eval_schedule_time,
+            "alert_drop": settings.eval_alert_drop,
+            "alert_cooldown_hours": settings.eval_alert_cooldown_hours,
+        },
+        "items": store.list_runs(limit=max(1, min(100, limit))),
+    }
 
 
 @app.post("/api/agent/chat")
