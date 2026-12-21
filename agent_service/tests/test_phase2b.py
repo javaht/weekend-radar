@@ -334,6 +334,77 @@ class Phase2BTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(traces_res.status_code, 200)
             self.assertIn("items", traces_res.json())
 
+            # POST /api/agent/memory creates a manual memory and syncs user profile
+            uid = "smoke_manual_mem"
+            create_res = client.post(
+                "/api/agent/memory",
+                json={
+                    "user_id": uid,
+                    "content": "常去朝阳区，偏爱免费展览",
+                    "kind": "preference",
+                    "city": "北京",
+                },
+                headers={"X-Agent-User": uid},
+            )
+            self.assertEqual(create_res.status_code, 200)
+            created = create_res.json()
+            self.assertTrue(created["ok"])
+            mem_id = created["item"]["id"]
+            self.assertIn("朝阳区", created["profile"]["preferred_districts"])
+            self.assertGreater(created["profile"]["prefer_free"], 0.0)
+
+            prof_res = client.get(f"/api/agent/profile?user_id={uid}")
+            self.assertEqual(prof_res.status_code, 200)
+            self.assertIn("朝阳区", prof_res.json()["preferred_districts"])
+
+            list_res = client.get(f"/api/agent/memory?user_id={uid}")
+            self.assertEqual(list_res.status_code, 200)
+            self.assertTrue(any(it["id"] == mem_id for it in list_res.json()["items"]))
+
+            del_res = client.delete(
+                f"/api/agent/memory/{mem_id}?user_id={uid}",
+                headers={"X-Agent-User": uid},
+            )
+            self.assertEqual(del_res.status_code, 200)
+            self.assertTrue(del_res.json()["ok"])
+
+            del_prof = client.delete(
+                f"/api/agent/profile?user_id={uid}",
+                headers={"X-Agent-User": uid},
+            )
+            self.assertEqual(del_prof.status_code, 200)
+
+            # Verify TraceStore.list_traces exposes prompt_tokens and cached_tokens
+            from agent_service.runtime.tracing import TraceRecord
+
+            ts = TraceStore(db_path=":memory:")
+            try:
+                ts.save_trace(
+                    TraceRecord(
+                        trace_id="t_cache_1",
+                        run_id="r_cache",
+                        user_id="u_cache",
+                        city="北京",
+                        user_input="hi",
+                        status="completed",
+                        stop_reason="completed",
+                        started_at=1700000000.0,
+                        duration_ms=1500,
+                        token_usage={
+                            "prompt_tokens": 1200,
+                            "completion_tokens": 80,
+                            "total_tokens": 1280,
+                            "cached_tokens": 768,
+                        },
+                    )
+                )
+                items = ts.list_traces(limit=5, user_id="u_cache")
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0]["prompt_tokens"], 1200)
+                self.assertEqual(items[0]["cached_tokens"], 768)
+            finally:
+                ts.close()
+
 
 if __name__ == "__main__":
     unittest.main()

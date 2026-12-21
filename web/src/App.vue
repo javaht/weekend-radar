@@ -54,7 +54,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import HeaderNav from './components/HeaderNav.vue'
 import AuthUnlockModal from './components/AuthUnlockModal.vue'
 import AgentChatWidget from './components/AgentChatWidget.vue'
@@ -66,6 +66,7 @@ import SettingsView from './views/SettingsView.vue'
 import { api, type TaskStatus, type AuthStatusResponse } from './api/client'
 import {
   AGENT_LOCATION_EVENT,
+  RADAR_LOCATE_EVENT,
   detectUserLocationAuto,
   loadSavedAgentLocation,
   saveAgentLocation,
@@ -190,6 +191,30 @@ function onCityChangedFromSettings(newCity: string) {
 
 function onExternalLocationUpdate() {
   detectedLocation.value = loadSavedAgentLocation()
+}
+
+function onLocateEventRequest(e: Event) {
+  const detail = (e as CustomEvent)?.detail || {}
+  if (detail.__replayed) return
+  const name = String(detail.name || '').trim()
+  const targetCity = String(detail.city || '').trim()
+  const needTabSwitch = activeTab.value !== 'intel'
+  if (needTabSwitch) activeTab.value = 'intel'
+  if (targetCity && cityList.value.includes(targetCity) && currentCity.value !== targetCity) {
+    onManualCityChange(targetCity)
+  }
+  if (name) {
+    showToast(`已定位到活动：${name}`, 'info')
+  }
+  if (needTabSwitch) {
+    nextTick(() => {
+      window.dispatchEvent(
+        new CustomEvent(RADAR_LOCATE_EVENT, {
+          detail: { ...detail, __replayed: true },
+        })
+      )
+    })
+  }
 }
 
 async function runAutoLocate(opts: { silent?: boolean } = {}) {
@@ -319,6 +344,7 @@ onMounted(() => {
   window.addEventListener('hashchange', onHashChange)
   window.addEventListener('radar:auth-required', onAuthRequired)
   window.addEventListener(AGENT_LOCATION_EVENT, onExternalLocationUpdate)
+  window.addEventListener(RADAR_LOCATE_EVENT, onLocateEventRequest)
   timer = window.setInterval(fetchStatus, 10000)
 })
 
@@ -328,5 +354,6 @@ onUnmounted(() => {
   window.removeEventListener('hashchange', onHashChange)
   window.removeEventListener('radar:auth-required', onAuthRequired)
   window.removeEventListener(AGENT_LOCATION_EVENT, onExternalLocationUpdate)
+  window.removeEventListener(RADAR_LOCATE_EVENT, onLocateEventRequest)
 })
 </script>

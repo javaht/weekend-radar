@@ -132,6 +132,208 @@
       </div>
     </section>
 
+    <!-- Agent 评测与观测看板 -->
+    <section class="panel space-y-4 p-5">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-3">
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-[16px] font-semibold tracking-tight text-ink">Agent 评测与观测看板</h2>
+            <span
+              class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium leading-none"
+              :class="agentOnline
+                ? 'border-accent-green/30 bg-accent-green/10 text-accent-green'
+                : 'border-accent-amber/30 bg-accent-amber/10 text-accent-amber'"
+            >
+              <span
+                class="h-1.5 w-1.5 rounded-full"
+                :class="agentOnline ? 'bg-accent-green' : 'bg-accent-amber'"
+              ></span>
+              <span>{{ agentOnline ? (agentHealth?.llm?.model || 'LangGraph ReAct') : 'Agent 未连接' }}</span>
+            </span>
+          </div>
+          <p class="mt-0.5 text-[12px] text-muted">
+            实时聚合检索索引/图谱规模、Provider Prompt Cache 命中率、链路追踪（Traces）与定时评测历史
+          </p>
+        </div>
+        <button
+          @click="loadAgentObservability"
+          :disabled="agentLoading"
+          class="tactile-button inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-soft px-3 py-1.5 text-[12px] font-medium text-ink hover:border-ink/30 disabled:opacity-50"
+        >
+          <RefreshCw :class="{ 'animate-spin': agentLoading }" :size="12" />
+          <span>刷新 Agent 状态</span>
+        </button>
+      </div>
+
+      <!-- 4 个核心指标卡 -->
+      <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div class="rounded-xl border border-hairline bg-surface-soft p-3">
+          <div class="text-[11px] text-muted">检索与图谱</div>
+          <div class="mt-1 text-[16px] font-semibold tracking-tight text-ink">
+            {{ agentHealth?.index_docs ?? '—' }} <span class="text-[11px] font-normal text-muted">文档</span>
+          </div>
+          <div class="mt-0.5 text-[10px] text-muted-soft">
+            {{ agentHealth?.graph_stats ? `${agentHealth.graph_stats.nodes} 节点 / ${agentHealth.graph_stats.edges} 边` : '—' }}
+            <span v-if="agentHealth?.skills_count"> · {{ agentHealth.skills_count }} Skills</span>
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-hairline bg-surface-soft p-3">
+          <div class="text-[11px] text-muted">Prompt Cache 命中率</div>
+          <div class="mt-1 text-[16px] font-semibold tracking-tight text-ink">
+            {{ cacheHitSummary.rateText }}
+          </div>
+          <div class="mt-0.5 text-[10px] text-muted-soft">
+            均耗 {{ cacheHitSummary.avgDurationText }} · 近 {{ agentTraces.length }} 条
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-hairline bg-surface-soft p-3">
+          <div class="text-[11px] text-muted">定时评测 & RAGAS</div>
+          <template v-if="latestEvalRun">
+            <div class="mt-1 text-[16px] font-semibold tracking-tight text-ink">
+              {{ Math.round(latestEvalRun.pass_rate * 100) }}%
+              <span class="text-[11px] font-normal text-muted">J {{ latestEvalRun.avg_judge_score.toFixed(2) }}</span>
+            </div>
+            <div class="mt-0.5 text-[10px] text-muted-soft">
+              RAGAS：{{ latestEvalRun.summary?.ragas?.ragas_score != null ? latestEvalRun.summary.ragas.ragas_score.toFixed(3) : '—' }}
+            </div>
+          </template>
+          <template v-else>
+            <div class="mt-1 text-[14px] font-semibold tracking-tight text-ink">
+              {{ agentEvalRuns?.schedule?.enabled ? '已开启' : '未开启' }}
+            </div>
+            <div class="mt-0.5 text-[10px] text-muted-soft">
+              计划时间 {{ agentEvalRuns?.schedule?.time || '03:30' }} · 暂无历史
+            </div>
+          </template>
+        </div>
+
+        <div class="rounded-xl border border-hairline bg-surface-soft p-3">
+          <div class="text-[11px] text-muted">熔断器健康</div>
+          <div
+            class="mt-1 text-[16px] font-semibold tracking-tight"
+            :class="breakerSummary.allClosed ? 'text-accent-green' : 'text-accent-amber'"
+          >
+            {{ breakerSummary.total > 0 ? `${breakerSummary.closed} / ${breakerSummary.total} 正常` : '—' }}
+          </div>
+          <div class="mt-0.5 truncate text-[10px] text-muted-soft">
+            {{ breakerSummary.label }}
+          </div>
+        </div>
+      </div>
+
+      <!-- 链路追踪与评测历史 -->
+      <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <!-- 近期 Traces -->
+        <div class="flex flex-col rounded-xl border border-hairline bg-white p-3.5">
+          <div class="flex items-center justify-between border-b border-hairline pb-2">
+            <h3 class="text-[13px] font-semibold text-ink">近期 Agent 链路追踪（Traces）</h3>
+            <span class="text-[10px] text-muted-soft">{{ agentTraces.length }} 条</span>
+          </div>
+          <div v-if="agentTraces.length === 0" class="py-8 text-center text-[11px] text-muted-soft">
+            {{ agentOnline ? '暂无调用记录' : 'Agent 服务未连接' }}
+          </div>
+          <ul v-else class="mt-2 max-h-[340px] divide-y divide-hairline overflow-y-auto pr-1 text-[11px]">
+            <li v-for="t in agentTraces" :key="t.trace_id" class="py-2">
+              <button
+                type="button"
+                @click="toggleTraceDetail(t.trace_id)"
+                class="w-full text-left"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="truncate font-medium text-ink">{{ t.user_input || t.trace_id }}</span>
+                  <span
+                    class="flex-shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                    :class="t.status === 'completed'
+                      ? 'bg-accent-green/10 text-accent-green'
+                      : t.status === 'interrupted'
+                        ? 'bg-accent-amber/10 text-accent-amber'
+                        : 'bg-accent-soft text-accent'"
+                  >
+                    {{ t.status }}
+                  </span>
+                </div>
+                <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-muted-soft">
+                  <span>{{ formatTraceTime(t.created_at) }}</span>
+                  <span>{{ (t.duration_ms / 1000).toFixed(1) }}s</span>
+                  <span>{{ t.total_tokens }} tok</span>
+                  <span v-if="t.prompt_tokens" class="text-accent-blue">
+                    缓存 {{ Math.round(((t.cached_tokens || 0) / t.prompt_tokens) * 100) }}%
+                  </span>
+                  <span>{{ t.span_count }} spans</span>
+                </div>
+              </button>
+
+              <!-- 展开 Span 明细 -->
+              <div
+                v-if="expandedTraceId === t.trace_id"
+                class="mt-2 space-y-1 rounded-lg border border-hairline bg-surface-soft p-2"
+              >
+                <div v-if="loadingTraceDetail" class="text-[10px] text-muted-soft">加载 Span 明细...</div>
+                <template v-else-if="expandedTraceDetail?.spans?.length">
+                  <div
+                    v-for="(sp, si) in expandedTraceDetail.spans"
+                    :key="`${t.trace_id}-sp-${si}`"
+                    class="flex items-center justify-between gap-2 text-[10px]"
+                  >
+                    <span class="truncate font-mono text-ink-soft">{{ sp.name }}</span>
+                    <span class="flex-shrink-0 font-mono" :class="sp.status === 'ok' ? 'text-accent-green' : 'text-accent'">
+                      {{ sp.status }} · {{ sp.duration_ms ?? 0 }}ms
+                    </span>
+                  </div>
+                </template>
+                <div v-else class="text-[10px] text-muted-soft">暂无 Span 明细</div>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <!-- 定时评测与 RAGAS 历史 -->
+        <div class="flex flex-col rounded-xl border border-hairline bg-white p-3.5">
+          <div class="flex items-center justify-between border-b border-hairline pb-2">
+            <h3 class="text-[13px] font-semibold text-ink">定时评测与 RAGAS 历史</h3>
+            <span class="text-[10px] text-muted-soft">{{ agentEvalRuns?.items?.length || 0 }} 条</span>
+          </div>
+          <div
+            v-if="!agentEvalRuns || agentEvalRuns.items.length === 0"
+            class="flex flex-1 flex-col items-center justify-center py-8 text-center text-[11px] text-muted-soft"
+          >
+            <p>暂无定时评测记录</p>
+            <p class="mt-1 text-[10px]">
+              可在 config.ini 的 [llm] 段开启 eval_schedule_enabled = true（默认 {{ agentEvalRuns?.schedule?.time || '03:30' }}）
+            </p>
+          </div>
+          <ul v-else class="mt-2 max-h-[340px] divide-y divide-hairline overflow-y-auto pr-1 text-[11px]">
+            <li v-for="run in agentEvalRuns.items" :key="run.run_id" class="py-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono font-medium text-ink">{{ run.run_id }}</span>
+                <span
+                  v-if="run.alert"
+                  class="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent"
+                >
+                  分数下降预警
+                </span>
+                <span
+                  v-else
+                  class="rounded bg-accent-green/10 px-1.5 py-0.5 text-[10px] font-medium text-accent-green"
+                >
+                  正常
+                </span>
+              </div>
+              <div class="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] text-muted">
+                <span>通过率 {{ Math.round(run.pass_rate * 100) }}%（{{ run.passed }}/{{ run.total }}）</span>
+                <span>Judge {{ run.avg_judge_score.toFixed(2) }}</span>
+                <span v-if="run.summary?.ragas?.ragas_score != null" class="text-accent-blue">
+                  RAGAS {{ run.summary.ragas.ragas_score.toFixed(3) }}
+                </span>
+              </div>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
     <!-- 历史运行与往期日报（定高可滚动） -->
     <div class="grid grid-cols-1 gap-5 md:grid-cols-2">
       <!-- 历史运行批次 -->
@@ -255,6 +457,16 @@
 import { ref, computed, watch, onMounted, onActivated } from 'vue'
 import { RefreshCw, Trash2 } from 'lucide-vue-next'
 import { api, copyTextSafe, type SourceHealthResponse } from '../api/client'
+import {
+  fetchAgentEvalRuns,
+  fetchAgentTraceDetail,
+  fetchAgentTraces,
+  getAgentHealth,
+  type AgentEvalRunsResponse,
+  type AgentHealthResponse,
+  type AgentTraceDetail,
+  type AgentTraceSummary,
+} from '../api/agent'
 
 const props = defineProps<{
   city: string
@@ -279,6 +491,88 @@ const selectedDates = ref<string[]>([])
 const selectedReport = ref<{ date: string; content: string } | null>(null)
 const reportRawMode = ref(false)
 const expandedErr = ref('')
+
+// Agent 评测与观测状态
+const agentHealth = ref<AgentHealthResponse | null>(null)
+const agentTraces = ref<AgentTraceSummary[]>([])
+const agentEvalRuns = ref<AgentEvalRunsResponse | null>(null)
+const agentLoading = ref(false)
+const agentOnline = computed(() => Boolean(agentHealth.value?.ok))
+const expandedTraceId = ref('')
+const expandedTraceDetail = ref<AgentTraceDetail | null>(null)
+const loadingTraceDetail = ref(false)
+
+const latestEvalRun = computed(() => agentEvalRuns.value?.items?.[0] || null)
+
+const cacheHitSummary = computed(() => {
+  const traces = agentTraces.value
+  let promptSum = 0
+  let cachedSum = 0
+  let durSum = 0
+  for (const t of traces) {
+    promptSum += Number(t.prompt_tokens || 0)
+    cachedSum += Number(t.cached_tokens || 0)
+    durSum += Number(t.duration_ms || 0)
+  }
+  const rateText = promptSum > 0 ? `${((cachedSum / promptSum) * 100).toFixed(1)}%` : '—'
+  const avgDurationText = traces.length > 0 ? `${(durSum / traces.length / 1000).toFixed(1)}s` : '—'
+  return { rateText, avgDurationText }
+})
+
+const breakerSummary = computed(() => {
+  const breakers = Object.values(agentHealth.value?.resilience?.circuit_breakers || {})
+  if (!breakers.length) return { total: 0, closed: 0, allClosed: true, label: '暂无数据' }
+  const closed = breakers.filter((b) => b.state === 'closed').length
+  const openNames = breakers.filter((b) => b.state !== 'closed').map((b) => b.name)
+  return {
+    total: breakers.length,
+    closed,
+    allClosed: closed === breakers.length,
+    label: openNames.length ? `异常：${openNames.join(', ')}` : '全部链路闭合健康',
+  }
+})
+
+function formatTraceTime(ts: number): string {
+  if (!ts) return '—'
+  const d = new Date(ts * 1000)
+  const mm = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mi = String(d.getMinutes()).padStart(2, '0')
+  return `${mm}-${dd} ${hh}:${mi}`
+}
+
+async function loadAgentObservability() {
+  agentLoading.value = true
+  try {
+    const [hRes, tRes, eRes] = await Promise.allSettled([
+      getAgentHealth(),
+      fetchAgentTraces(15),
+      fetchAgentEvalRuns(15),
+    ])
+    agentHealth.value = hRes.status === 'fulfilled' ? hRes.value : null
+    agentTraces.value = tRes.status === 'fulfilled' ? tRes.value : []
+    agentEvalRuns.value = eRes.status === 'fulfilled' ? eRes.value : null
+  } finally {
+    agentLoading.value = false
+  }
+}
+
+async function toggleTraceDetail(traceId: string) {
+  if (expandedTraceId.value === traceId) {
+    expandedTraceId.value = ''
+    expandedTraceDetail.value = null
+    return
+  }
+  expandedTraceId.value = traceId
+  expandedTraceDetail.value = null
+  loadingTraceDetail.value = true
+  try {
+    expandedTraceDetail.value = await fetchAgentTraceDetail(traceId)
+  } finally {
+    loadingTraceDetail.value = false
+  }
+}
 
 const allSelected = computed(() =>
   reports.value.length > 0 && selectedDates.value.length === reports.value.length
@@ -390,6 +684,7 @@ async function copyReport() {
 async function loadAll() {
   loading.value = true
   loadError.value = ''
+  loadAgentObservability()
   const c = scope.value === 'city' ? props.city : undefined
   try {
     const [st, hl, rn, rp] = await Promise.all([

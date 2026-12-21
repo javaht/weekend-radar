@@ -59,6 +59,15 @@
           <div class="flex flex-shrink-0 items-center gap-1">
             <button
               type="button"
+              @click="memoryModalOpen = true"
+              title="我的偏好与记忆"
+              aria-label="我的偏好与记忆"
+              class="tactile-button rounded-lg p-1.5 text-muted transition-colors hover:bg-white hover:text-ink"
+            >
+              <Brain :size="14" />
+            </button>
+            <button
+              type="button"
               @click="expanded = !expanded"
               :title="expanded ? '恢复默认尺寸' : '放大窗口'"
               :aria-label="expanded ? '恢复默认尺寸' : '放大窗口'"
@@ -690,13 +699,31 @@
                           :key="`${msg.id}-tot-slot-${si}`"
                           class="flex items-center justify-between gap-2 rounded-lg bg-surface-soft px-2 py-1"
                         >
-                          <div class="min-w-0">
+                          <div class="min-w-0 flex-1">
                             <span class="mr-1.5 font-mono text-[10px] text-muted">{{ slot.slot }}</span>
                             <span class="font-medium text-ink">{{ slot.name }}</span>
                           </div>
-                          <span class="flex-shrink-0 text-[10px] text-muted">
-                            {{ slot.district || slot.price }}
-                          </span>
+                          <div class="flex flex-shrink-0 items-center gap-1.5 text-[10px] text-muted">
+                            <span>{{ slot.district || slot.price }}</span>
+                            <button
+                              type="button"
+                              @click="locateRecInList({ name: slot.name, district: slot.district, venue: slot.venue })"
+                              title="在活动列表中定位"
+                              class="rounded p-0.5 text-muted hover:bg-white hover:text-ink"
+                            >
+                              <Search :size="10" />
+                            </button>
+                            <a
+                              v-if="buildAmapSearchUrl(city || '北京', slot.venue || slot.name)"
+                              :href="buildAmapSearchUrl(city || '北京', slot.venue || slot.name)"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="高德地图导航"
+                              class="rounded p-0.5 text-accent-blue hover:bg-white"
+                            >
+                              <Navigation :size="10" />
+                            </a>
+                          </div>
                         </div>
                       </div>
                       <div
@@ -762,6 +789,38 @@
                         <p v-if="item.reason" class="mt-1.5 text-[11px] leading-snug text-ink-soft">
                           {{ item.reason }}
                         </p>
+
+                        <div class="mt-2 flex flex-wrap items-center gap-1.5 border-t border-hairline/70 pt-2 text-[10px]">
+                          <button
+                            type="button"
+                            @click="locateRecInList(item)"
+                            class="inline-flex items-center gap-1 rounded-md border border-hairline bg-surface-soft px-2 py-0.5 text-ink-soft transition-colors hover:border-ink/30 hover:bg-white hover:text-ink"
+                          >
+                            <Search :size="10" />
+                            <span>在列表查看</span>
+                          </button>
+                          <a
+                            v-if="buildAmapSearchUrl(city || '北京', item.venue || item.name)"
+                            :href="buildAmapSearchUrl(city || '北京', item.venue || item.name)"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            class="inline-flex items-center gap-1 rounded-md border border-hairline bg-surface-soft px-2 py-0.5 text-accent-blue transition-colors hover:border-accent-blue/40 hover:bg-accent-blue/5"
+                          >
+                            <Navigation :size="10" />
+                            <span>高德导航</span>
+                          </a>
+                          <button
+                            type="button"
+                            @click="toggleRecWant(item)"
+                            class="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition-colors"
+                            :class="isRecWanted(item)
+                              ? 'border-accent-amber/40 bg-accent-amber/10 font-medium text-accent-amber'
+                              : 'border-hairline bg-surface-soft text-muted hover:border-ink/30 hover:bg-white hover:text-ink'"
+                          >
+                            <Star :size="10" />
+                            <span>{{ isRecWanted(item) ? '已想去' : '想去' }}</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </template>
@@ -1152,6 +1211,13 @@
       </section>
     </Transition>
 
+    <AgentMemoryModal
+      :open="memoryModalOpen"
+      :user-id="agentUserId"
+      :city="city || '北京'"
+      @close="memoryModalOpen = false"
+    />
+
     <!-- 右下角触发按钮 -->
     <button
       type="button"
@@ -1178,6 +1244,7 @@ import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import {
   ArrowUp,
   Bot,
+  Brain,
   Check,
   ChevronDown,
   CloudSun,
@@ -1188,16 +1255,24 @@ import {
   Minimize2,
   Navigation,
   RotateCcw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Square,
+  Star,
   Wrench,
   X,
 } from 'lucide-vue-next'
+import AgentMemoryModal from './AgentMemoryModal.vue'
 import { copyTextSafe } from '../api/client'
 import {
   AGENT_LOCATION_EVENT,
+  RADAR_LOCATE_EVENT,
+  RADAR_TOGGLE_WANT_EVENT,
+  RADAR_USER_STATE_KEY,
+  RADAR_USER_STATES_CHANGED,
+  buildAmapSearchUrl,
   clearSavedAgentLocation,
   fetchAgentSkills,
   formatStructuredAnswerForCopy,
@@ -1233,6 +1308,88 @@ const expandedTraceIds = ref<Record<string, boolean>>({})
 const expandedReasoningIds = ref<Record<string, boolean>>({})
 const pendingEditArgs = ref<Record<string, Record<string, any>>>({})
 const agentHealth = ref<AgentHealthResponse | null>(null)
+const memoryModalOpen = ref(false)
+const userStatesSnapshot = ref<Record<string, string>>(readUserStatesSnapshot())
+
+function readUserStatesSnapshot(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(RADAR_USER_STATE_KEY)
+    return raw ? JSON.parse(raw) : {}
+  } catch {
+    return {}
+  }
+}
+
+function syncUserStatesSnapshot() {
+  userStatesSnapshot.value = readUserStatesSnapshot()
+}
+
+function normEventKeyName(name: string): string {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/[\s·•\-—_()（）【】[\]「」『』《》"'"'，。！？：；、]/g, '')
+}
+
+function isRecWanted(item: { name: string }): boolean {
+  const target = normEventKeyName(item.name)
+  if (!target) return false
+  const cityPrefix = `${props.city || '北京'}|`
+  for (const [key, val] of Object.entries(userStatesSnapshot.value)) {
+    if (val !== 'want' || !key.startsWith(cityPrefix)) continue
+    const parts = key.split('|')
+    const keyNorm = normEventKeyName(parts[1] || '')
+    if (keyNorm && (keyNorm === target || keyNorm.includes(target) || target.includes(keyNorm))) {
+      return true
+    }
+  }
+  return false
+}
+
+function locateRecInList(item: { name: string; district?: string; venue?: string }) {
+  const name = String(item.name || '').trim()
+  if (!name) return
+  window.dispatchEvent(
+    new CustomEvent(RADAR_LOCATE_EVENT, {
+      detail: { name, city: props.city || '北京' },
+    })
+  )
+}
+
+function toggleRecWant(item: { name: string; date?: string }) {
+  const name = String(item.name || '').trim()
+  if (!name) return
+  const cityVal = props.city || '北京'
+  const detail: { name: string; date: string; city: string; handled: boolean } = {
+    name,
+    date: String(item.date || '').split('~')[0].trim(),
+    city: cityVal,
+    handled: false,
+  }
+  window.dispatchEvent(new CustomEvent(RADAR_TOGGLE_WANT_EVENT, { detail }))
+  if (!detail.handled) {
+    const next = { ...readUserStatesSnapshot() }
+    const target = normEventKeyName(name)
+    const cityPrefix = `${cityVal}|`
+    let removed = false
+    for (const [key, val] of Object.entries(next)) {
+      if (val !== 'want' || !key.startsWith(cityPrefix)) continue
+      const keyNorm = normEventKeyName(key.split('|')[1] || '')
+      if (keyNorm && (keyNorm === target || keyNorm.includes(target) || target.includes(keyNorm))) {
+        delete next[key]
+        removed = true
+      }
+    }
+    if (!removed) {
+      next[`${cityVal}|${name}|${detail.date}`] = 'want'
+    }
+    try {
+      window.localStorage.setItem(RADAR_USER_STATE_KEY, JSON.stringify(next))
+    } catch {}
+    window.dispatchEvent(new CustomEvent(RADAR_USER_STATES_CHANGED))
+  }
+  syncUserStatesSnapshot()
+}
+
 const planMode = ref(false)
 const planRevisionDraft = ref('')
 const availableSkills = ref<AgentSkillSummary[]>([])
@@ -2401,7 +2558,10 @@ onMounted(() => {
   refreshHealth()
   loadAvailableSkills()
   restorePendingRunIfNeeded()
+  syncUserStatesSnapshot()
   window.addEventListener(AGENT_LOCATION_EVENT, syncSavedLocationFromEvent)
+  window.addEventListener(RADAR_USER_STATES_CHANGED, syncUserStatesSnapshot)
+  window.addEventListener('storage', syncUserStatesSnapshot)
 })
 
 onUnmounted(() => {
@@ -2410,6 +2570,8 @@ onUnmounted(() => {
   if (slashToastTimer !== null) window.clearTimeout(slashToastTimer)
   window.removeEventListener('keydown', onWindowKeydown)
   window.removeEventListener(AGENT_LOCATION_EVENT, syncSavedLocationFromEvent)
+  window.removeEventListener(RADAR_USER_STATES_CHANGED, syncUserStatesSnapshot)
+  window.removeEventListener('storage', syncUserStatesSnapshot)
 })
 </script>
 

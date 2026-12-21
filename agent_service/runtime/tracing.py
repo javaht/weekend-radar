@@ -247,10 +247,16 @@ class TraceStore:
             for r in rows:
                 user_input = ""
                 span_count = 0
+                prompt_tokens = 0
+                cached_tokens = 0
                 try:
                     p = json.loads(r[9])
                     user_input = str(p.get("user_input") or "")
                     span_count = len(p.get("spans") or [])
+                    tu = p.get("token_usage") or {}
+                    if isinstance(tu, dict):
+                        prompt_tokens = int(tu.get("prompt_tokens") or 0)
+                        cached_tokens = int(tu.get("cached_tokens") or 0)
                 except Exception:
                     pass
                 items.append(
@@ -263,6 +269,8 @@ class TraceStore:
                         "stop_reason": r[5],
                         "duration_ms": r[6],
                         "total_tokens": r[7],
+                        "prompt_tokens": prompt_tokens,
+                        "cached_tokens": cached_tokens,
                         "created_at": r[8],
                         "user_input": user_input,
                         "span_count": span_count,

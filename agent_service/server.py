@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Literal, Optional
 
 import aiosqlite
 from fastapi import FastAPI, HTTPException, Request
@@ -14,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from pydantic import BaseModel, Field
 
 from .config import (
     AgentSettings,
@@ -42,7 +45,7 @@ from .runtime.rbac import (
 from .runtime.resilience import ResilienceRegistry
 from .location import get_suggested_districts, resolve_location, resolve_location_by_ip
 from .mcp_server import WeekendRadarMCPServer
-from .memory import create_memory_backend
+from .memory import MemoryItem, create_memory_backend
 from .retrieval import (
     AgenticRAGPipeline,
     EmbeddingUnavailableError,
@@ -822,6 +825,13 @@ async def get_run_checkpoint(run_id: str, request: Request) -> dict:
     return state
 
 
+class CreateMemoryRequest(BaseModel):
+    user_id: str = Field(default="default", max_length=64)
+    content: str = Field(min_length=1, max_length=200)
+    kind: Literal["preference", "fact", "constraint", "experience"] = "preference"
+    city: str = Field(default="", max_length=32)
+
+
 @app.get("/api/agent/memory")
 async def list_user_memories(
     request: Request, user_id: str = "default", limit: int = 30
@@ -833,6 +843,35 @@ async def list_user_memories(
         "backend": backend.backend_name(),
         "items": [it.to_dict() for it in items],
     }
+
+
+@app.post("/api/agent/memory")
+async def create_user_memory(req: CreateMemoryRequest, request: Request) -> dict:
+    role = resolve_request_role(request.headers)
+    actor_uid = (request.headers.get("x-agent-user") or "").strip()
+    scope_dec = check_user_scope(role, actor_uid, req.user_id)
+    if not scope_dec.allowed:
+        raise HTTPException(status_code=403, detail=scope_dec.reason)
+    content = req.content.strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="记忆内容不能为空")
+    now = time.time()
+    item = MemoryItem(
+        id=f"manual-{uuid.uuid4().hex[:12]}",
+        user_id=req.user_id,
+        kind=req.kind,
+        content=content,
+        city=req.city.strip(),
+        confidence=0.95,
+        source="manual",
+        created_at=now,
+        updated_at=now,
+    )
+    backend = request.app.state.memory_backend
+    await backend.retain(req.user_id, [item])
+    profile_store: UserProfileStore = request.app.state.profile_store
+    profile = profile_store.sync_from_memories(req.user_id, [item])
+    return {"ok": True, "item": item.to_dict(), "profile": profile.to_dict()}
 
 
 @app.delete("/api/agent/memory/{memory_id}")

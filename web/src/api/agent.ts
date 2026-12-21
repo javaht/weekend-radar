@@ -23,6 +23,7 @@ export interface AgentTokenUsage {
   prompt_tokens: number
   completion_tokens: number
   total_tokens: number
+  cached_tokens?: number
   max_total_tokens?: number
   remaining_tokens?: number
   cache_hits?: number
@@ -209,14 +210,130 @@ export interface AgentHealthResponse {
   ok: boolean
   engine: string
   features?: string[]
+  subagents?: string[]
+  skills_count?: number
+  memory_backend?: string
+  index_docs?: number
+  graph_stats?: {
+    nodes: number
+    edges: number
+    by_node_type?: Record<string, number>
+    by_rel_type?: Record<string, number>
+  }
+  resilience?: {
+    rate_limiters?: Record<string, any>
+    circuit_breakers?: Record<
+      string,
+      {
+        name: string
+        state: 'closed' | 'open' | 'half_open' | string
+        failure_count: number
+        trip_count?: number
+        success_count?: number
+        total_failures?: number
+      }
+    >
+  }
   llm: {
     provider: string
     model: string
     base_url: string
     api_key_configured: boolean
     max_steps?: number
+    max_tool_calls?: number
+    eval_schedule_enabled?: boolean
+    eval_schedule_time?: string
   }
   tools: string[]
+}
+
+export interface AgentMemoryItem {
+  id: string
+  user_id: string
+  kind: 'preference' | 'fact' | 'constraint' | 'experience' | string
+  content: string
+  city: string
+  confidence: number
+  source: string
+  created_at: number
+  updated_at: number
+}
+
+export interface AgentUserProfile {
+  user_id: string
+  preferred_cities: Record<string, number>
+  preferred_districts: Record<string, number>
+  preferred_genres: Record<string, number>
+  disliked_genres: Record<string, number>
+  prefer_free: number
+  prefer_indoor: number
+  max_budget: number | null
+  interaction_count: number
+  updated_at: number
+  summary: string
+}
+
+export interface AgentTraceSummary {
+  trace_id: string
+  run_id: string
+  user_id: string
+  city: string
+  status: string
+  stop_reason: string
+  duration_ms: number
+  total_tokens: number
+  prompt_tokens?: number
+  cached_tokens?: number
+  created_at: number
+  user_input: string
+  span_count: number
+}
+
+export interface AgentTraceSpan {
+  name: string
+  span_type?: string
+  status?: string
+  duration_ms?: number
+  metadata?: Record<string, any>
+  attributes?: Record<string, any>
+}
+
+export interface AgentTraceDetail extends AgentTraceSummary {
+  spans?: AgentTraceSpan[]
+  token_usage?: AgentTokenUsage
+  error?: string
+  metadata?: Record<string, any>
+}
+
+export interface AgentEvalRunItem {
+  run_id: string
+  created_at: number
+  total: number
+  passed: number
+  pass_rate: number
+  avg_judge_score: number
+  alert: boolean
+  summary?: {
+    failed?: number
+    previous_avg_judge_score?: number | null
+    ragas?: {
+      ragas_version?: string
+      total?: number
+      averages?: Record<string, number | null>
+      ragas_score?: number | null
+      errors?: Record<string, string>
+    }
+  }
+}
+
+export interface AgentEvalRunsResponse {
+  schedule: {
+    enabled: boolean
+    time: string
+    alert_drop: number
+    alert_cooldown_hours: number
+  }
+  items: AgentEvalRunItem[]
 }
 
 export interface AgentMessage {
@@ -332,6 +449,18 @@ export interface AgentStreamCallbacks {
 const AGENT_UID_KEY = 'weekend_radar_agent_uid'
 const AGENT_LOCATION_KEY = 'weekend_radar_agent_location'
 export const AGENT_LOCATION_EVENT = 'radar:location-updated'
+export const RADAR_LOCATE_EVENT = 'radar:locate-event'
+export const RADAR_TOGGLE_WANT_EVENT = 'radar:toggle-want-event'
+export const RADAR_USER_STATES_CHANGED = 'radar:user-states-changed'
+export const RADAR_USER_STATE_KEY = 'radar_user_states_v1'
+
+export function buildAmapSearchUrl(city: string, keyword: string): string {
+  const cleanKw = String(keyword || '').trim()
+  if (!cleanKw) return ''
+  const cleanCity = String(city || '').trim()
+  const query = cleanCity && !cleanKw.includes(cleanCity) ? `${cleanCity} ${cleanKw}` : cleanKw
+  return `https://uri.amap.com/search?keyword=${encodeURIComponent(query)}`
+}
 
 function resolveAgentUrl(path: string): string {
   const envBase = ((import.meta as any).env?.VITE_AGENT_API_BASE || '').trim().replace(/\/+$/, '')
@@ -540,7 +669,7 @@ export async function deleteAgentMemory(userId: string, memoryId: string): Promi
       resolveAgentUrl(
         `/api/agent/memory/${encodeURIComponent(memoryId)}?user_id=${encodeURIComponent(userId || 'default')}`
       ),
-      { method: 'DELETE' }
+      { method: 'DELETE', headers: buildAgentHeaders(userId) }
     )
     return res.ok
   } catch {
@@ -906,4 +1035,106 @@ export async function resumeAgentReply(
   signal?: AbortSignal
 ): Promise<void> {
   return _consumeAgentSse(resolveAgentUrl('/api/agent/resume'), req, callbacks, signal)
+}
+
+function buildAgentHeaders(userId?: string, json = false): Record<string, string> {
+  const headers: Record<string, string> = {}
+  if (json) headers['Content-Type'] = 'application/json'
+  if (userId) headers['X-Agent-User'] = userId
+  const token = getWriteToken()
+  if (token) headers['X-Write-Token'] = token
+  return headers
+}
+
+export async function fetchAgentMemories(
+  userId: string,
+  limit = 50
+): Promise<{ backend: string; items: AgentMemoryItem[] }> {
+  const res = await fetch(
+    resolveAgentUrl(
+      `/api/agent/memory?user_id=${encodeURIComponent(userId || 'default')}&limit=${limit}`
+    ),
+    { cache: 'no-store', headers: buildAgentHeaders(userId) }
+  )
+  if (!res.ok) throw new Error(`读取记忆失败 (HTTP ${res.status})`)
+  const data = await res.json()
+  return {
+    backend: String(data?.backend || 'sqlite'),
+    items: Array.isArray(data?.items) ? (data.items as AgentMemoryItem[]) : [],
+  }
+}
+
+export async function createAgentMemory(payload: {
+  user_id: string
+  content: string
+  kind?: string
+  city?: string
+}): Promise<{ ok: boolean; item: AgentMemoryItem; profile?: AgentUserProfile }> {
+  const res = await fetch(resolveAgentUrl('/api/agent/memory'), {
+    method: 'POST',
+    headers: buildAgentHeaders(payload.user_id, true),
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) {
+    let msg = `保存记忆失败 (HTTP ${res.status})`
+    try {
+      const err = await res.json()
+      if (err?.detail) msg = String(err.detail)
+    } catch {}
+    throw new Error(msg)
+  }
+  return await res.json()
+}
+
+export async function fetchAgentProfile(userId: string): Promise<AgentUserProfile | null> {
+  const res = await fetch(
+    resolveAgentUrl(`/api/agent/profile?user_id=${encodeURIComponent(userId || 'default')}`),
+    { cache: 'no-store', headers: buildAgentHeaders(userId) }
+  )
+  if (!res.ok) return null
+  return (await res.json()) as AgentUserProfile
+}
+
+export async function deleteAgentProfile(userId: string): Promise<boolean> {
+  const res = await fetch(
+    resolveAgentUrl(`/api/agent/profile?user_id=${encodeURIComponent(userId || 'default')}`),
+    { method: 'DELETE', headers: buildAgentHeaders(userId) }
+  )
+  if (!res.ok) return false
+  const data = await res.json()
+  return Boolean(data?.ok)
+}
+
+export async function fetchAgentTraces(
+  limit = 20,
+  userId?: string
+): Promise<AgentTraceSummary[]> {
+  const qs = new URLSearchParams({ limit: String(limit) })
+  if (userId) qs.set('user_id', userId)
+  const res = await fetch(resolveAgentUrl(`/api/agent/traces?${qs.toString()}`), {
+    cache: 'no-store',
+  })
+  if (!res.ok) return []
+  const data = await res.json()
+  return Array.isArray(data?.items) ? (data.items as AgentTraceSummary[]) : []
+}
+
+export async function fetchAgentTraceDetail(
+  traceId: string
+): Promise<AgentTraceDetail | null> {
+  if (!traceId) return null
+  const res = await fetch(
+    resolveAgentUrl(`/api/agent/traces/${encodeURIComponent(traceId)}`),
+    { cache: 'no-store' }
+  )
+  if (!res.ok) return null
+  return (await res.json()) as AgentTraceDetail
+}
+
+export async function fetchAgentEvalRuns(limit = 20): Promise<AgentEvalRunsResponse | null> {
+  const res = await fetch(resolveAgentUrl(`/api/agent/eval/runs?limit=${limit}`), {
+    cache: 'no-store',
+  })
+  if (!res.ok) return null
+  return (await res.json()) as AgentEvalRunsResponse
 }

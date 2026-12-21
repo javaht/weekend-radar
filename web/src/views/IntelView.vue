@@ -688,6 +688,11 @@ import {
   SlidersHorizontal, Sparkles, Star, X,
 } from 'lucide-vue-next'
 import ComboModal from '../components/ComboModal.vue'
+import {
+  RADAR_LOCATE_EVENT,
+  RADAR_TOGGLE_WANT_EVENT,
+  RADAR_USER_STATES_CHANGED,
+} from '../api/agent'
 import SubscribeModal from '../components/SubscribeModal.vue'
 import ImportEventModal from '../components/ImportEventModal.vue'
 import {
@@ -764,6 +769,53 @@ function saveUserStates() {
   try {
     window.localStorage.setItem(USER_STATE_KEY, JSON.stringify(userStates.value))
   } catch {}
+  window.dispatchEvent(new CustomEvent(RADAR_USER_STATES_CHANGED))
+}
+
+function reloadUserStates() {
+  userStates.value = loadUserStates()
+}
+
+function _normMatchName(s: string): string {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[\s·•\-—_()（）【】[\]「」『』《》"'"'，。！？：；、]/g, '')
+}
+
+function findLoadedEventByName(name: string): EventItem | undefined {
+  const target = _normMatchName(name)
+  if (!target) return undefined
+  const exact = allEvents.value.find(
+    (e) => _normMatchName(e.name) === target || _normMatchName(e.name_norm || '') === target
+  )
+  if (exact) return exact
+  return allEvents.value.find((e) => {
+    const en = _normMatchName(e.name)
+    return en && (en.includes(target) || target.includes(en))
+  })
+}
+
+function onAgentLocateEvent(e: Event) {
+  const detail = (e as CustomEvent)?.detail || {}
+  const name = String(detail.name || '').trim()
+  if (!name) return
+  activeSubTab.value = 'all'
+  selectedCategory.value = 'ALL'
+  selectedDistrict.value = null
+  selectedVibeTag.value = null
+  const matched = findLoadedEventByName(name)
+  searchKeyword.value = matched ? matched.name : name
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+function onAgentToggleWantEvent(e: Event) {
+  const detail = (e as CustomEvent)?.detail
+  if (!detail || typeof detail !== 'object') return
+  const matched = findLoadedEventByName(String(detail.name || ''))
+  if (matched) {
+    toggleUserState(matched, 'want')
+    detail.handled = true
+  }
 }
 
 function stateKeyOf(ev: EventItem): string {
@@ -1118,6 +1170,9 @@ function loadCatalogOnce() {
 onMounted(() => {
   window.addEventListener('click', closeCardMenu)
   window.addEventListener('keydown', onGlobalKeydown)
+  window.addEventListener(RADAR_USER_STATES_CHANGED, reloadUserStates)
+  window.addEventListener(RADAR_LOCATE_EVENT, onAgentLocateEvent)
+  window.addEventListener(RADAR_TOGGLE_WANT_EVENT, onAgentToggleWantEvent)
   loadCatalogOnce()
   if (!dataLoaded) {
     dataLoaded = true
@@ -1129,6 +1184,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('click', closeCardMenu)
   window.removeEventListener('keydown', onGlobalKeydown)
+  window.removeEventListener(RADAR_USER_STATES_CHANGED, reloadUserStates)
+  window.removeEventListener(RADAR_LOCATE_EVENT, onAgentLocateEvent)
+  window.removeEventListener(RADAR_TOGGLE_WANT_EVENT, onAgentToggleWantEvent)
 })
 
 onActivated(() => {
