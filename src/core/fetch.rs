@@ -117,7 +117,10 @@ pub struct Fetcher {
     pub backoff_base: f64,
     pub allow_http_hosts: Vec<String>,
     pub log: LogFn,
+    /// 需要走代理的域名后缀（小写）。命中则经 `proxy_client` 转发。
+    proxy_hosts: Vec<String>,
     client: Client,
+    proxy_client: Option<Client>,
     last_req: Mutex<Option<Instant>>,
     calls: Mutex<usize>,
 }
@@ -129,6 +132,31 @@ impl Fetcher {
         retries: usize,
         backoff_base: f64,
         allow_http_hosts: Vec<String>,
+        log: LogFn,
+    ) -> Self {
+        Self::with_proxy(
+            interval,
+            timeout,
+            retries,
+            backoff_base,
+            allow_http_hosts,
+            Vec::new(),
+            "",
+            log,
+        )
+    }
+
+    /// `proxy_hosts` 为域名后缀列表，`proxy_url` 形如 `http://127.0.0.1:7890`。
+    /// 二者任一为空则所有请求直连，与 `new` 行为一致。
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_proxy(
+        interval: f64,
+        timeout: f64,
+        retries: usize,
+        backoff_base: f64,
+        allow_http_hosts: Vec<String>,
+        proxy_hosts: Vec<String>,
+        proxy_url: &str,
         log: LogFn,
     ) -> Self {
         let mut default_headers = HeaderMap::new();
@@ -144,13 +172,37 @@ impl Fetcher {
             HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
         );
 
-        let client = Client::builder()
-            .no_proxy()
-            .cookie_store(true)
-            .default_headers(default_headers)
-            .timeout(Duration::from_secs_f64(timeout.max(1.0)))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let build_client = |proxy: Option<reqwest::Proxy>| -> Client {
+            let builder = Client::builder()
+                .cookie_store(true)
+                .default_headers(default_headers.clone())
+                .timeout(Duration::from_secs_f64(timeout.max(1.0)));
+            let builder = match proxy {
+                Some(p) => builder.proxy(p),
+                None => builder.no_proxy(),
+            };
+            builder.build().unwrap_or_else(|_| Client::new())
+        };
+
+        let proxy_hosts: Vec<String> = proxy_hosts
+            .into_iter()
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        let proxy_url = proxy_url.trim();
+        let proxy_client = if proxy_hosts.is_empty() || proxy_url.is_empty() {
+            None
+        } else {
+            match reqwest::Proxy::all(proxy_url) {
+                Ok(p) => Some(build_client(Some(p))),
+                Err(e) => {
+                    (log)(&format!(
+                        "  [警告] [fetch] proxy_url 无效, 相关域名将直连: {proxy_url} ({e})"
+                    ));
+                    None
+                }
+            }
+        };
 
         Self {
             interval: interval.max(0.0),
@@ -159,10 +211,27 @@ impl Fetcher {
             backoff_base,
             allow_http_hosts,
             log,
-            client,
+            proxy_hosts,
+            client: build_client(None),
+            proxy_client,
             last_req: Mutex::new(None),
             calls: Mutex::new(0),
         }
+    }
+
+    /// 目标域名命中 `proxy_hosts` 任一后缀时返回代理客户端。
+    fn client_for(&self, url: &str) -> &Client {
+        if let Some(pc) = &self.proxy_client {
+            if let Some(host) = Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_lowercase()))
+            {
+                if self.proxy_hosts.iter().any(|suf| host == *suf || host.ends_with(&format!(".{suf}"))) {
+                    return pc;
+                }
+            }
+        }
+        &self.client
     }
 
     pub async fn throttle(&self) {
@@ -268,7 +337,8 @@ impl Fetcher {
         for attempt in 1..=self.retries {
             self.throttle_for_url(&target).await;
             let t0 = Instant::now();
-            let mut req = self.client.get(&target).headers(hdrs.clone());
+            let client = self.client_for(&target);
+            let mut req = client.get(&target).headers(hdrs.clone());
             if let Some(p) = params {
                 req = req.query(p);
             }
@@ -387,10 +457,10 @@ impl Fetcher {
                                 parsed.host_str().unwrap_or("")
                             );
                             self.throttle_for_url(&root).await;
-                            let _ = self.client.get(&root).headers(hdrs.clone()).send().await;
+                            let _ = client.get(&root).headers(hdrs.clone()).send().await;
                             *self.calls.lock().await += 1;
                             self.throttle_for_url(&target).await;
-                            let mut r2 = self.client.get(&target).headers(hdrs.clone());
+                            let mut r2 = client.get(&target).headers(hdrs.clone());
                             if let Some(p) = params {
                                 r2 = r2.query(p);
                             }
@@ -468,6 +538,15 @@ impl Fetcher {
         self.get(url, params, headers, true).await
     }
 
+    /// 供测试断言：目标 URL 是否会经代理发出。
+    #[cfg(test)]
+    fn uses_proxy(&self, url: &str) -> bool {
+        self.proxy_client
+            .as_ref()
+            .map(|pc| std::ptr::eq(self.client_for(url), pc))
+            .unwrap_or(false)
+    }
+
     pub async fn post_json(
         &self,
         url: &str,
@@ -509,5 +588,71 @@ impl Fetcher {
             }
         }
         Err(last)
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    fn fetcher(hosts: &[&str]) -> Fetcher {
+        Fetcher::with_proxy(
+            0.0,
+            5.0,
+            1,
+            1.0,
+            Vec::new(),
+            hosts.iter().map(|s| s.to_string()).collect(),
+            "http://127.0.0.1:7890",
+            default_log(),
+        )
+    }
+
+    #[test]
+    fn suffix_match_routes_exact_and_subdomain() {
+        let f = fetcher(&["huodongxing.com"]);
+        assert!(f.uses_proxy("https://www.huodongxing.com/events?city=x"));
+        assert!(f.uses_proxy("https://huodongxing.com/"));
+        assert!(f.uses_proxy("https://verify.huodongxing.com/gt3"));
+    }
+
+    #[test]
+    fn unrelated_hosts_stay_direct() {
+        let f = fetcher(&["huodongxing.com"]);
+        assert!(!f.uses_proxy("https://www.douban.com/events"));
+        assert!(!f.uses_proxy("https://www.chnmuseum.cn/zl/"));
+        // 仅后缀相似但不是同一域，不能误伤
+        assert!(!f.uses_proxy("https://nothuodongxing.com/"));
+        assert!(!f.uses_proxy("https://huodongxing.com.evil.example/"));
+    }
+
+    #[test]
+    fn empty_config_means_all_direct() {
+        let f = fetcher(&[]);
+        assert!(!f.uses_proxy("https://www.huodongxing.com/"));
+        let g = Fetcher::new(0.0, 5.0, 1, 1.0, Vec::new(), default_log());
+        assert!(!g.uses_proxy("https://www.huodongxing.com/"));
+    }
+
+    #[test]
+    fn invalid_proxy_url_falls_back_to_direct_with_warning() {
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = logs.clone();
+        let log: LogFn = Arc::new(move |m: &str| {
+            sink.lock().unwrap().push(m.to_string());
+        });
+        let f = Fetcher::with_proxy(
+            0.0,
+            5.0,
+            1,
+            1.0,
+            Vec::new(),
+            vec!["huodongxing.com".into()],
+            "not a url",
+            log,
+        );
+        assert!(!f.uses_proxy("https://www.huodongxing.com/"));
+        let got = logs.lock().unwrap().join("\n");
+        assert!(got.contains("proxy_url 无效"), "expected warning, got: {got}");
     }
 }

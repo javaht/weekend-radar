@@ -52,12 +52,14 @@ pub fn build_runtime(
 ) -> (Fetcher, LLM, Vec<ConfiguredSource>) {
     let city = cfg.get("radar", "city");
     let _ = get_city_norm_state(city);
-    let fetcher = Fetcher::new(
+    let fetcher = Fetcher::with_proxy(
         cfg.as_float("fetch", "interval", 2.0),
         cfg.as_float("fetch", "timeout", 20.0),
         cfg.as_int("fetch", "retries", 3).max(1) as usize,
         cfg.as_float("fetch", "backoff_base", 2.0),
         cfg.csv_list("fetch", "allow_http"),
+        cfg.csv_list("fetch", "proxy_hosts"),
+        &cfg.get("fetch", "proxy_url"),
         log.clone(),
     );
     let llm = LLM::new(cfg, log.clone());

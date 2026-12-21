@@ -508,6 +508,10 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
         // 按源覆盖 UA：`name=UA; name2=UA2`。空 = 全部使用全局 UA。
         // 注意：新配置键必须在这里注册，否则 load_config 的合并逻辑会静默丢弃。
         ("ua_overrides", ""),
+        // 按域名走代理：命中后缀的请求经 proxy_url 转发，其余保持直连。
+        // 用于出口 IP 被站点 WAF 拉黑、换出口才能抓到的源（实测活动行）。
+        ("proxy_hosts", ""),
+        ("proxy_url", "http://127.0.0.1:7890"),
     ] {
         fetch.insert(k.into(), v.into());
     }
