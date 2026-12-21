@@ -1,0 +1,316 @@
+"""ToT planner with LLM-proposed strategies: validation, fair scoring, tool wiring."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from typing import Any
+
+from agent_service.runtime.tot_planner import (
+    DEFAULT_BRANCH_DEFS,
+    MAX_LLM_BRANCHES,
+    normalize_llm_branches,
+    plan_tot_itinerary_from_events,
+    propose_branches_with_llm,
+)
+
+
+def _events() -> list[dict[str, Any]]:
+    """Nine candidates: three indoor free in A, three paid indoor in B, three outdoor in C."""
+    out: list[dict[str, Any]] = []
+    for i in range(3):
+        out.append(
+            {
+                "id": 100 + i,
+                "name": f"A区室内免费展 {i}",
+                "district": "海淀区",
+                "venue": f"场馆A{i}",
+                "category": "exhibition",
+                "price_text": "免费",
+                "is_free": True,
+                "indoor": True,
+                "ai_comment": "室内美术馆",
+            }
+        )
+    for i in range(3):
+        out.append(
+            {
+                "id": 200 + i,
+                "name": f"B区室内付费展 {i}",
+                "district": "朝阳区",
+                "venue": f"场馆B{i}",
+                "category": "exhibition",
+                "price_text": "¥80",
+                "is_free": False,
+                "indoor": True,
+                "ai_comment": "室内展厅",
+            }
+        )
+    for i in range(3):
+        out.append(
+            {
+                "id": 300 + i,
+                "name": f"C区户外市集 {i}",
+                "district": "丰台区",
+                "venue": f"公园C{i}",
+                "category": "market",
+                "price_text": "免费",
+                "is_free": True,
+                "indoor": False,
+                "ai_comment": "户外草坪市集",
+            }
+        )
+    return out
+
+
+def _by_id(plan: dict[str, Any], branch_id: str) -> dict[str, Any]:
+    for br in [plan["best_branch"], *plan["alternatives"]]:
+        if br and br.get("id") == branch_id:
+            return br
+    raise AssertionError(f"branch {branch_id!r} not found in plan")
+
+
+class NormalizeLlmBranchesTests(unittest.TestCase):
+    def test_parses_a_valid_strategy_object_from_a_json_string(self):
+        out = normalize_llm_branches(
+            json.dumps(
+                {
+                    "strategies": [
+                        {
+                            "label": "海淀户外免费遛娃",
+                            "rationale": "天气好，适合户外",
+                            "focus": "海淀区",
+                            "prefer_free": True,
+                            "prefer_indoor": False,
+                        }
+                    ]
+                }
+            )
+        )
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["label"], "海淀户外免费遛娃")
+        self.assertEqual(out[0]["prefer_district"], "海淀区")
+        self.assertTrue(out[0]["prefer_free"])
+        self.assertFalse(out[0]["prefer_indoor"])
+        self.assertEqual(out[0]["id"], "llm_1")
+
+    def test_accepts_a_bare_list_and_the_branches_key(self):
+        self.assertEqual(len(normalize_llm_branches([{"label": "甲"}])), 1)
+        self.assertEqual(len(normalize_llm_branches({"branches": [{"label": "乙"}]})), 1)
+
+    def test_unparseable_output_yields_no_strategies(self):
+        self.assertEqual(normalize_llm_branches("抱歉，我无法完成这个请求。"), [])
+        self.assertEqual(normalize_llm_branches(""), [])
+        self.assertEqual(normalize_llm_branches(None), [])
+        self.assertEqual(normalize_llm_branches({"strategies": "not a list"}), [])
+
+    def test_malformed_items_are_dropped_not_repaired(self):
+        out = normalize_llm_branches(["just a string", 42, None, {"label": "有效的"}])
+        self.assertEqual([b["label"] for b in out], ["有效的"])
+
+    def test_limits_count_and_drops_duplicate_labels(self):
+        raw = [{"label": f"思路{i}"} for i in range(8)]
+        raw.append({"label": "思路1"})
+        out = normalize_llm_branches(raw)
+        self.assertEqual(len(out), MAX_LLM_BRANCHES)
+
+    def test_only_boolean_true_counts_as_a_preference(self):
+        out = normalize_llm_branches([{"label": "x", "prefer_free": "true", "prefer_indoor": 1}])
+        self.assertFalse(out[0]["prefer_free"])
+        self.assertFalse(out[0]["prefer_indoor"])
+
+    def test_long_or_blank_labels_are_dropped(self):
+        """A strategy with no usable label is discarded, not given a made-up name."""
+        self.assertEqual(normalize_llm_branches([{"label": "   "}]), [])
+        self.assertEqual(normalize_llm_branches([{"label": "长" * 40}]), [])
+        self.assertEqual(normalize_llm_branches([{"rationale": "有理由但没有名字"}]), [])
+
+
+class ProposeBranchesWithLlmTests(unittest.IsolatedAsyncioTestCase):
+    async def test_returns_model_strategies_and_sends_the_candidates(self):
+        seen: dict[str, Any] = {}
+
+        class _LLM:
+            async def ainvoke(self, messages: Any) -> Any:
+                seen["messages"] = messages
+                return type("Msg", (), {"content": json.dumps({"strategies": [{"label": "同区室内"}]})})()
+
+        out = await propose_branches_with_llm(
+            _LLM(), request_text="下雨天想逛展", city="北京", days=1, weather_summary="小雨", candidates=_events()
+        )
+        self.assertEqual([b["label"] for b in out], ["同区室内"])
+        user_msg = seen["messages"][1].content
+        self.assertIn("A区室内免费展 0", user_msg, "the model must see the real candidates")
+        self.assertIn("小雨", user_msg)
+        self.assertIn("下雨天想逛展", user_msg)
+
+    async def test_content_given_as_a_list_of_parts_is_joined(self):
+        class _LLM:
+            async def ainvoke(self, messages: Any) -> Any:
+                return type("Msg", (), {"content": [{"type": "text", "text": '{"strategies": [{"label": "甲"}]}'}]})()
+
+        out = await propose_branches_with_llm(
+            _LLM(), request_text="", city="北京", days=1, weather_summary="", candidates=_events()
+        )
+        self.assertEqual(len(out), 1)
+
+    async def test_model_errors_are_swallowed_into_no_proposals(self):
+        class _LLM:
+            async def ainvoke(self, messages: Any) -> Any:
+                raise RuntimeError("model unavailable")
+
+        out = await propose_branches_with_llm(
+            _LLM(), request_text="", city="北京", days=1, weather_summary="", candidates=_events()
+        )
+        self.assertEqual(out, [])
+
+    async def test_no_model_or_no_candidates_means_no_model_call(self):
+        called = []
+
+        class _LLM:
+            async def ainvoke(self, messages: Any) -> Any:
+                called.append(1)
+                return type("Msg", (), {"content": "[]"})()
+
+        self.assertEqual(
+            await propose_branches_with_llm(
+                None, request_text="", city="北京", days=1, weather_summary="", candidates=_events()
+            ),
+            [],
+        )
+        self.assertEqual(
+            await propose_branches_with_llm(
+                _LLM(), request_text="", city="北京", days=1, weather_summary="", candidates=[]
+            ),
+            [],
+        )
+        self.assertEqual(called, [])
+
+
+class PlannerWithExtraBranchesTests(unittest.TestCase):
+    def test_without_proposals_behaviour_and_output_are_unchanged(self):
+        plan = plan_tot_itinerary_from_events(_events(), city="北京", days=1)
+        self.assertEqual(plan["tree_stats"]["llm_proposed_branches"], 0)
+        self.assertFalse(plan["tree_stats"]["llm_branch_won"])
+        self.assertEqual([s["id"] for s in plan["plan_steps"]][:2], [1, 2])
+        self.assertIn("ToT 束搜索展开 3 条路径", plan["plan_steps"][2]["title"])
+        self.assertNotIn("模型提出", plan["plan_steps"][2]["title"])
+        self.assertEqual(plan["best_branch"]["source"], "builtin")
+
+    def test_built_in_strategies_are_always_explored(self):
+        plan = plan_tot_itinerary_from_events(
+            _events(),
+            city="北京",
+            days=1,
+            extra_branches=[{"label": "海淀户外免费"}],
+        )
+        ids = {plan["best_branch"]["id"]} | {a["id"] for a in plan["alternatives"]}
+        self.assertTrue({bid for bid, _ in DEFAULT_BRANCH_DEFS} <= ids)
+        self.assertIn("llm_1", ids)
+        self.assertEqual(plan["tree_stats"]["llm_proposed_branches"], 1)
+        self.assertIn("模型提出 1 条组队思路", plan["plan_steps"][2]["title"])
+
+    def test_model_strategy_selects_events_by_its_declared_preferences(self):
+        plan = plan_tot_itinerary_from_events(
+            _events(),
+            city="北京",
+            days=1,
+            extra_branches=[{"label": "丰台户外免费", "prefer_district": "丰台区", "prefer_free": True}],
+        )
+        branch = _by_id(plan, "llm_1")
+        names = branch["events"]
+        self.assertEqual(len(names), 2)
+        self.assertTrue(all(n.startswith("C区户外市集") for n in names), names)
+
+    def test_strategies_are_scored_against_user_constraints_not_their_own(self):
+        """A strategy cannot win by declaring a preference the user did not ask for."""
+        events = _events()
+        with_claim = plan_tot_itinerary_from_events(
+            events, city="北京", days=1, prefer_free=False,
+            extra_branches=[{"label": "甲", "prefer_free": True}],
+        )
+        without_claim = plan_tot_itinerary_from_events(
+            events, city="北京", days=1, prefer_free=False,
+            extra_branches=[{"label": "甲"}],
+        )
+        claimed = _by_id(with_claim, "llm_1")
+        plain = _by_id(without_claim, "llm_1")
+        # The claim changes which events are selected, never how they are scored:
+        # for identical selections the score must be identical.
+        self.assertEqual(claimed["events"], plain["events"])
+        self.assertEqual(claimed["total_score"], plain["total_score"])
+        self.assertEqual(claimed["breakdown"], plain["breakdown"])
+        # and when the user does ask for free events, the constraint score is what rewards it
+        user_wants_free = plan_tot_itinerary_from_events(
+            events, city="北京", days=1, prefer_free=True,
+            extra_branches=[{"label": "甲"}],
+        )
+        self.assertGreater(
+            _by_id(user_wants_free, "llm_1")["breakdown"]["constraint"],
+            plain["breakdown"]["constraint"],
+        )
+
+    def test_unknown_district_in_a_proposal_is_ignored(self):
+        plan = plan_tot_itinerary_from_events(
+            _events(),
+            city="北京",
+            days=1,
+            extra_branches=[{"label": "不存在的城区", "prefer_district": "火星区", "prefer_indoor": True}],
+        )
+        branch = _by_id(plan, "llm_1")
+        self.assertTrue(all("室内" in n for n in branch["events"]))
+
+    def test_output_marks_where_each_branch_came_from(self):
+        plan = plan_tot_itinerary_from_events(
+            _events(),
+            city="北京",
+            days=1,
+            extra_branches=[{"label": "海淀户外", "rationale": "天气晴好适合户外"}],
+        )
+        for alt in plan["alternatives"]:
+            self.assertIn(alt["source"], ("builtin", "llm"))
+        llm_alt = _by_id(plan, "llm_1")
+        self.assertEqual(llm_alt["source"], "llm")
+        self.assertEqual(llm_alt["rationale"], "天气晴好适合户外")
+
+    def test_every_strategy_carries_a_full_score_breakdown_from_the_same_evaluator(self):
+        plan = plan_tot_itinerary_from_events(
+            _events(), city="北京", days=1, extra_branches=[{"label": "甲"}, {"label": "乙"}]
+        )
+        branches = [plan["best_branch"], *plan["alternatives"]]
+        self.assertEqual(len(branches), 5)
+        keys = {"geo", "weather", "constraint", "diversity"}
+        for br in branches:
+            self.assertEqual(set(br["breakdown"]), keys, br)
+            self.assertAlmostEqual(
+                br["total_score"], round(sum(br["breakdown"].values()), 1), places=1, msg=br
+            )
+        # the plan is ordered best first, and a model proposal is ranked by the same rule
+        scores = [br["total_score"] for br in branches]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+    def test_invalid_proposals_are_discarded_before_planning(self):
+        plan = plan_tot_itinerary_from_events(
+            _events(),
+            city="北京",
+            days=1,
+            extra_branches=[{"label": "有效"}, "垃圾", {"rationale": "没有名字"}],
+        )
+        self.assertEqual(plan["tree_stats"]["llm_proposed_branches"], 1)
+        ids = {a["id"] for a in plan["alternatives"]} | {plan["best_branch"]["id"]}
+        self.assertIn("llm_1", ids)
+        self.assertNotIn("llm_2", ids)
+
+    def test_a_valid_proposal_survives_malformed_ones_before_it(self):
+        plan = plan_tot_itinerary_from_events(
+            _events(),
+            city="北京",
+            days=1,
+            extra_branches=["垃圾", 42, None, {"label": "排在后面的有效方案"}],
+        )
+        self.assertEqual(plan["tree_stats"]["llm_proposed_branches"], 1)
+        self.assertEqual(_by_id(plan, "llm_1")["label"], "排在后面的有效方案")
+
+
+if __name__ == "__main__":
+    unittest.main()

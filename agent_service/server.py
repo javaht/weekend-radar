@@ -280,14 +280,16 @@ def _build_request_runtime(
     """
     settings = settings or load_agent_settings()
     resilience: Optional[ResilienceRegistry] = getattr(request.app.state, "resilience", None)
+    llm = create_chat_model(settings)
     tools = build_radar_tools(
         settings.radar_api_base,
         write_token=_extract_write_token(request),
         rag_pipeline=request.app.state.rag_pipeline,
         user_id=user_id,
         circuit_breaker=resilience.get_breaker("radar_api") if resilience else None,
+        planner_llm=llm,
     )
-    return _RequestRuntime(settings=settings, llm=create_chat_model(settings), tools=tools)
+    return _RequestRuntime(settings=settings, llm=llm, tools=tools)
 
 
 def _require_runtime(request: Request, *, user_id: str = "default") -> _RequestRuntime:

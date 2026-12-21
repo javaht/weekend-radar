@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Optional
+
+from langchain_core.messages import HumanMessage, SystemMessage
 
 _OUTDOOR_KEYWORDS = ("户外", "露营", "草坪", "徒步", "公园", "郊游", "马拉松", "骑行", "跑步", "室外")
 _INDOOR_KEYWORDS = ("室内", "美术馆", "博物馆", "科技馆", "展厅", "剧场", "livehouse", "沙龙", "会议", "商场")
@@ -208,6 +212,7 @@ def _select_for_branch(
     *,
     prefer_district: str,
     nearby_pairs: set[tuple[int, int]],
+    branch: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     if not candidates:
         return []
@@ -223,6 +228,25 @@ def _select_for_branch(
             if len(out) >= depth:
                 break
         return out
+
+    if strategy == "llm":
+        # A model-proposed strategy: rank by the preferences it declared, most important first.
+        spec = branch or {}
+        focus = str(spec.get("prefer_district") or "")
+        want_free = bool(spec.get("prefer_free"))
+        want_indoor = bool(spec.get("prefer_indoor"))
+
+        def _rank(e: dict[str, Any]) -> tuple[int, ...]:
+            rank = [0 if (focus and focus in e["district"]) else 1]
+            if want_free:
+                rank.append(0 if e["is_free"] else 1)
+            if want_indoor:
+                rank.append(0 if e["indoor"] else 1)
+            rank.append(0 if (prefer_district and prefer_district in e["district"]) else 1)
+            return tuple(rank)
+
+        ordered = sorted(candidates, key=_rank)
+        return _pick_unique(ordered)
 
     if strategy == "geo_compact":
         # Anchor on preferred district or densest district, then pull NEARBY graph neighbors
@@ -300,6 +324,138 @@ def _select_for_branch(
     return picked
 
 
+DEFAULT_BRANCH_DEFS: list[tuple[str, str]] = [
+    ("geo_compact", "同区极近顺路路线"),
+    ("weather_comfort", "全室内舒适避雨路线"),
+    ("value_diverse", "高性价比多元体验路线"),
+]
+
+# An LLM-proposed strategy is a fixed shape so it can be validated before use:
+# a label plus the selection preferences the deterministic picker already understands.
+MAX_LLM_BRANCHES = 3
+
+
+def _clean_label(raw: Any) -> str:
+    return re.sub(r"[\s\r\n]+", " ", str(raw or "")).strip()
+
+
+def normalize_llm_branches(raw: Any, *, limit: int = MAX_LLM_BRANCHES) -> list[dict[str, Any]]:
+    """Validate the model's proposed strategies.
+
+    Anything malformed is dropped rather than repaired: an unparseable proposal must
+    not silently turn into a strategy the model never intended. A strategy without a
+    usable label is dropped too — the label is what says what the strategy is.
+    """
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+    if isinstance(raw, dict):
+        raw = raw.get("strategies") or raw.get("branches") or []
+    if not isinstance(raw, list):
+        return []
+
+    out: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
+    # Cap the number of accepted strategies, not the number of raw items: a valid
+    # proposal must not be lost because it followed malformed ones.
+    for item in raw:
+        if len(out) >= max(1, limit):
+            break
+        if not isinstance(item, dict):
+            continue
+        label = _clean_label(item.get("label") or item.get("name"))
+        if not label or len(label) > 24 or label in seen_labels:
+            continue
+        seen_labels.add(label)
+        focus = item.get("focus")
+        if not isinstance(focus, str) or not focus.strip():
+            # The prompt asks the model for "focus"; accept the normalised name too.
+            focus = item.get("prefer_district")
+        prefer_district = ""
+        if isinstance(focus, str):
+            prefer_district = re.sub(r"[\s\r\n]+", " ", focus).strip()[:12]
+        out.append(
+            {
+                "id": f"llm_{len(out) + 1}",
+                "label": label,
+                "rationale": _clean_label(item.get("rationale"))[:80],
+                "prefer_district": prefer_district,
+                "prefer_free": item.get("prefer_free") is True,
+                "prefer_indoor": item.get("prefer_indoor") is True,
+            }
+        )
+    return out
+
+
+LLM_BRANCH_PROMPT = """你是周末行程规划策略师。根据用户需求与候选活动，提出 {n} 条互不相同的行程「组队思路」。
+每条思路只用一句话说明侧重，不要排列具体活动（具体活动由系统按思路挑选）。
+
+返回 JSON，格式：
+{{"strategies": [{{"label": "思路名（12字以内）", "rationale": "一句话说明为什么这样组队", "focus": "优先城区，没有就留空", "prefer_free": false, "prefer_indoor": false}}]}}
+
+约束：
+- 至多 {n} 条，彼此侧重必须不同。
+- focus 只能填候选活动里出现过的城区；不确定就留空。
+- prefer_free / prefer_indoor 只有在该思路确实以它为首要目标时才为 true。"""
+
+
+def _candidate_digest(dedup: list[dict[str, Any]], limit: int = 18) -> str:
+    lines = []
+    for ev in dedup[:limit]:
+        flags = []
+        if ev["is_free"]:
+            flags.append("免费")
+        if ev["indoor"]:
+            flags.append("室内")
+        lines.append(
+            f"- {ev['name']}｜{ev['category']}｜{ev['district'] or '城区未知'}｜{'/'.join(flags) or '付费/户外'}"
+        )
+    return "\n".join(lines)
+
+
+async def propose_branches_with_llm(
+    llm: Any,
+    *,
+    request_text: str,
+    city: str,
+    days: int,
+    weather_summary: str,
+    candidates: list[dict[str, Any]],
+    n: int = MAX_LLM_BRANCHES,
+) -> list[dict[str, Any]]:
+    """Ask the model for itinerary strategies; empty list when it cannot provide any.
+
+    The proposals are strategies only. Which events make up each strategy, and how
+    it scores, is decided afterwards by the deterministic selection and scoring code.
+    """
+    if llm is None or not candidates:
+        return []
+    request = re.sub(r"\s+", " ", str(request_text or "")).strip()[:200]
+    user_msg = (
+        f"城市：{city}\n天数：{max(1, min(3, int(days)))}\n"
+        f"天气：{weather_summary or '未知'}\n用户需求：{request or '安排一个轻松的周末行程'}\n\n"
+        f"候选活动：\n{_candidate_digest(candidates)}"
+    )
+    prompt = LLM_BRANCH_PROMPT.format(n=n)
+    try:
+        resp = await llm.ainvoke(
+            [
+                SystemMessage(content=prompt),
+                HumanMessage(content=user_msg),
+            ]
+        )
+    except Exception:
+        return []
+    content = getattr(resp, "content", resp)
+    if isinstance(content, list):
+        content = "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part) for part in content
+        )
+    return normalize_llm_branches(content, limit=n)
+
+
 def plan_tot_itinerary_from_events(
     events: list[dict[str, Any]],
     *,
@@ -311,8 +467,14 @@ def plan_tot_itinerary_from_events(
     weather_summary: str = "",
     graph_store: Optional[Any] = None,
     beam_width: int = 3,
+    extra_branches: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Lightweight Beam-Search Tree-of-Thoughts (ToT) itinerary planner."""
+    """Beam-Search Tree-of-Thoughts itinerary planner.
+
+    The three built-in strategies are always explored. ``extra_branches`` adds
+    model-proposed strategies on top of them; they are selected and scored by the
+    same deterministic code, so a weak proposal simply loses to a built-in one.
+    """
     clean_city = (city or "北京").strip() or "北京"
     slots = _slots_for_days(days)
     depth = len(slots)
@@ -329,21 +491,36 @@ def plan_tot_itinerary_from_events(
 
     nearby_pairs = _load_nearby_pairs(graph_store, [e["event_id"] for e in dedup])
 
-    branch_defs = [
-        ("geo_compact", "同区极近顺路路线"),
-        ("weather_comfort", "全室内舒适避雨路线"),
-        ("value_diverse", "高性价比多元体验路线"),
-    ][: max(1, int(beam_width))]
+    built_in: list[dict[str, Any]] = [
+        {"id": bid, "label": label, "source": "builtin"}
+        for bid, label in DEFAULT_BRANCH_DEFS[: max(1, int(beam_width))]
+    ]
+    # Model proposals never replace the built-in strategies; they are explored in addition.
+    # Every strategy is scored against the user's constraints, not against its own
+    # preferences, so a proposal cannot earn points just by declaring them.
+    valid_extras = normalize_llm_branches(extra_branches or [])
+    known_districts = {e["district"] for e in dedup if e["district"] and e["district"] != "未知城区"}
+    for spec in valid_extras:
+        if spec["prefer_district"] and spec["prefer_district"] not in known_districts:
+            spec["prefer_district"] = ""
+        spec["source"] = "llm"
+    branches = built_in + [
+        {"id": spec["id"], "label": spec["label"], "source": "llm", "spec": spec}
+        for spec in valid_extras
+    ]
 
     evaluated: list[dict[str, Any]] = []
     explored_nodes = 0
-    for bid, label in branch_defs:
+    for br in branches:
+        bid = br["id"]
+        is_llm = br["source"] == "llm"
         picked = _select_for_branch(
             dedup,
             depth,
-            bid,
+            "llm" if is_llm else bid,
             prefer_district=(prefer_district or "").strip(),
             nearby_pairs=nearby_pairs,
+            branch=br.get("spec") if is_llm else None,
         )
         explored_nodes += len(picked) + 1
         total, breakdown, highlights, pruned_reason = _evaluate_branch(
@@ -361,7 +538,9 @@ def plan_tot_itinerary_from_events(
         evaluated.append(
             {
                 "id": bid,
-                "label": label,
+                "label": br["label"],
+                "source": br["source"],
+                "rationale": br.get("spec", {}).get("rationale", "") if is_llm else "",
                 "total_score": total,
                 "breakdown": breakdown,
                 "highlights": highlights,
@@ -387,17 +566,30 @@ def plan_tot_itinerary_from_events(
             {
                 "id": br["id"],
                 "label": br["label"],
+                "source": br["source"],
+                "rationale": br["rationale"],
                 "total_score": br["total_score"],
+                "breakdown": br["breakdown"],
                 "status": "pruned" if is_pruned else "alternative",
                 "reason": br["pruned_reason"] or (" · ".join(br["highlights"]) or "可作为备选方案"),
                 "events": br["events"],
             }
         )
 
+    llm_won = bool(best) and best["source"] == "llm"
     plan_steps = [
         {"id": 1, "title": "确认城市、天气与出行约束", "status": "done"},
         {"id": 2, "title": f"筛选 {len(dedup)} 场候选活动与图谱顺路边", "status": "done"},
-        {"id": 3, "title": f"ToT 束搜索展开 {len(evaluated)} 条路径并剪枝 {pruned_count} 条", "status": "done"},
+        {
+            "id": 3,
+            "title": (
+                f"模型提出 {len(valid_extras)} 条组队思路，ToT 束搜索展开 "
+                f"{len(evaluated)} 条路径并剪枝 {pruned_count} 条"
+                if valid_extras
+                else f"ToT 束搜索展开 {len(evaluated)} 条路径并剪枝 {pruned_count} 条"
+            ),
+            "status": "done",
+        },
         {"id": 4, "title": "选出最优方案并生成备选对比", "status": "done"},
     ]
 
@@ -413,6 +605,8 @@ def plan_tot_itinerary_from_events(
             {
                 "id": best["id"],
                 "label": best["label"],
+                "source": best["source"],
+                "rationale": best["rationale"],
                 "total_score": best["total_score"],
                 "breakdown": best["breakdown"],
                 "highlights": best["highlights"],
@@ -426,6 +620,8 @@ def plan_tot_itinerary_from_events(
             "explored_nodes": explored_nodes,
             "surviving_branches": max(0, len(evaluated) - pruned_count),
             "pruned_branches": pruned_count,
+            "llm_proposed_branches": len(valid_extras),
+            "llm_branch_won": llm_won,
             "best_score": best["total_score"] if best else 0.0,
         },
     }

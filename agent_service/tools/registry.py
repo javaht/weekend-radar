@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from .errors import ToolExecutionError, request_with_retry
 from ..runtime.sandbox import run_sandboxed_python
-from ..runtime.tot_planner import plan_tot_itinerary_from_events
+from ..runtime.tot_planner import plan_tot_itinerary_from_events, propose_branches_with_llm
 
 logger = logging.getLogger(__name__)
 
@@ -318,8 +318,13 @@ def build_radar_tools(
     rag_pipeline: Optional[Any] = None,
     user_id: str = "default",
     circuit_breaker: Optional[Any] = None,
+    planner_llm: Optional[Any] = None,
 ) -> list[BaseTool]:
-    """Build LangChain @tool functions backed by the local Weekend Radar HTTP API."""
+    """Build LangChain @tool functions backed by the local Weekend Radar HTTP API.
+
+    ``planner_llm`` lets the ToT planner ask the model for extra itinerary strategies;
+    without it the planner uses only its built-in strategies.
+    """
     base = radar_api_base.rstrip("/")
 
     async def _request(
@@ -712,6 +717,19 @@ def build_radar_tools(
             except ToolExecutionError as err:
                 return err.to_json()
 
+        # The model proposes extra strategies from the user's theme and the real candidates.
+        # Any failure here just leaves the built-in strategies in charge.
+        extra_branches: list[dict[str, Any]] = []
+        if planner_llm is not None and events:
+            extra_branches = await propose_branches_with_llm(
+                planner_llm,
+                request_text=theme or f"{city} {days} 日周末行程",
+                city=city,
+                days=days,
+                weather_summary=weather_summary,
+                candidates=events,
+            )
+
         plan = plan_tot_itinerary_from_events(
             events,
             city=city,
@@ -721,6 +739,7 @@ def build_radar_tools(
             prefer_indoor=prefer_indoor,
             weather_summary=weather_summary,
             graph_store=graph_store,
+            extra_branches=extra_branches,
         )
         return _dump_json(plan)
 
