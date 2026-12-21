@@ -44,19 +44,78 @@ def _radar_db_mtime(path: Path) -> Optional[float]:
     return max(mtimes)
 
 
-async def _fetch_derived_districts(
+# Raw Radar DB stores macro codes ("A"/"B"/"C"); map API genre (or inferred keywords)
+# to readable Chinese categories so vector search and GraphRAG Category nodes stay meaningful.
+GENRE_CATEGORY_MAP: dict[str, str] = {
+    "expo": "展览",
+    "museum": "博物馆/文博",
+    "anime": "二次元/漫展",
+    "concert": "演出/音乐",
+    "theater": "戏剧/话剧",
+    "dance": "舞蹈",
+    "opera": "戏曲/歌剧",
+    "comedy": "喜剧/脱口秀",
+    "market": "市集",
+    "family": "亲子/家庭",
+    "festival": "节庆/游园",
+    "sports": "运动/户外",
+    "tech": "科技/沙龙",
+}
+
+_CATEGORY_KEYWORD_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("喜剧/脱口秀", ("脱口秀", "喜剧", "相声", "单口")),
+    ("二次元/漫展", ("漫展", "同人", "二次元", "cos", "only", "动漫")),
+    ("博物馆/文博", ("博物馆", "博物院", "文物", "古籍")),
+    ("展览", ("展览", "美术馆", "艺术展", "摄影展", "画展", "特展", "艺术馆")),
+    ("市集", ("市集", "集市", "跳蚤市场", "文创市集")),
+    ("演出/音乐", ("演唱会", "音乐会", "livehouse", "乐队", "音乐节")),
+    ("戏剧/话剧", ("话剧", "戏剧", "音乐剧", "舞台剧", "歌剧", "舞剧")),
+    ("亲子/家庭", ("亲子", "儿童", "恐龙", "海洋馆")),
+    ("科技/沙龙", ("ai", "开发者", "技术", "黑客松", "开源", "沙龙", "峰会", "大会")),
+    ("桌游/互动", ("桌游", "卡牌", "剧本杀", "密室")),
+    ("运动/户外", ("徒步", "露营", "跑步", "马拉松", "骑行", "运动")),
+)
+
+
+def normalize_event_category(
+    raw_category: str,
+    *,
+    genre: str = "",
+    name: str = "",
+    venue: str = "",
+    note: str = "",
+) -> str:
+    """Convert raw macro category codes (A/B/C/other/empty) into readable Chinese labels."""
+    raw = str(raw_category or "").strip()
+    if raw.upper() not in ("", "A", "B", "C", "OTHER"):
+        return raw
+    g = str(genre or "").strip().lower()
+    if g in GENRE_CATEGORY_MAP:
+        return GENRE_CATEGORY_MAP[g]
+    blob = f"{name} {venue} {note}".lower()
+    for label, keywords in _CATEGORY_KEYWORD_RULES:
+        if any(kw in blob for kw in keywords):
+            return label
+    upper = raw.upper()
+    if upper == "B":
+        return "科技/沙龙"
+    if upper == "C":
+        return "户外/市集"
+    return "文化/休闲"
+
+
+async def _fetch_api_enrichments(
     radar_api_base: str,
     cities: set[str],
     *,
     http_client: Optional[httpx.AsyncClient] = None,
-) -> Optional[dict[int, str]]:
-    """Fetch event id -> district from GET /api/events for each city.
+) -> Optional[dict[int, dict[str, str]]]:
+    """Fetch event id -> {district, genre} from GET /api/events for each city.
 
-    Rust derives district (from venue / note / name) when serializing, while the raw column is
-    often empty — so the API, not the DB column, is the right source. Returns None when the API
-    cannot be reached, letting the caller fall back to the raw column and retry later.
+    Rust derives district (from venue / note / name) and genre when serializing, while the raw DB
+    columns are often empty or macro codes (A/B/C). Returns None when the API cannot be reached.
     """
-    derived: dict[int, str] = {}
+    enriched: dict[int, dict[str, str]] = {}
     owned_client = http_client is None
     client = http_client or httpx.AsyncClient(trust_env=False, timeout=10.0)
     try:
@@ -81,25 +140,45 @@ async def _fetch_derived_districts(
                     if not isinstance(item, dict):
                         continue
                     dist = str(item.get("district") or "").strip()
+                    genre = str(item.get("genre") or "").strip().lower()
                     try:
                         ev_id = int(item.get("id"))
                     except (TypeError, ValueError):
                         continue
-                    if dist:
-                        derived[ev_id] = dist
+                    if dist or genre:
+                        enriched[ev_id] = {"district": dist, "genre": genre}
                 if len(items) < _RADAR_EVENTS_PAGE:
                     break
                 offset += len(items)
-        return derived
+        return enriched
     except Exception as exc:
         logger.warning(
-            "Radar API 不可达（%s），检索索引暂用原始城区列，下次检索时重试",
+            "Radar API 不可达（%s），检索索引暂用原始城区与类别列，下次检索时重试",
             type(exc).__name__,
         )
         return None
     finally:
         if owned_client:
             await client.aclose()
+
+
+async def _fetch_derived_districts(
+    radar_api_base: str,
+    cities: set[str],
+    *,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> Optional[dict[int, str]]:
+    """Backward-compatible wrapper returning event id -> derived district."""
+    enriched = await _fetch_api_enrichments(
+        radar_api_base, cities, http_client=http_client
+    )
+    if enriched is None:
+        return None
+    return {
+        ev_id: info["district"]
+        for ev_id, info in enriched.items()
+        if info.get("district")
+    }
 
 
 @dataclass
@@ -371,7 +450,19 @@ class EventIndexStore:
         skipped = 0
         incoming_ids: set[int] = set()
 
+        prepared_events: list[dict[str, Any]] = []
         for raw in events:
+            ev_dict = dict(raw)
+            ev_dict["category"] = normalize_event_category(
+                str(ev_dict.get("category") or ""),
+                genre=str(ev_dict.get("genre") or ""),
+                name=str(ev_dict.get("name") or ""),
+                venue=str(ev_dict.get("venue") or ""),
+                note=str(ev_dict.get("note") or ""),
+            )
+            prepared_events.append(ev_dict)
+
+        for raw in prepared_events:
             raw_id = raw.get("id") if raw.get("id") is not None else raw.get("event_id")
             if raw_id is None:
                 continue
@@ -417,7 +508,7 @@ class EventIndexStore:
                     # Re-embed all incoming events so none remain missing from rebuilt vec0 table
                     to_upsert = []
                     skipped = 0
-                    for raw in events:
+                    for raw in prepared_events:
                         raw_id = raw.get("id") if raw.get("id") is not None else raw.get("event_id")
                         if raw_id is None:
                             continue
@@ -580,19 +671,30 @@ class EventIndexStore:
         derived_ok = True
         if radar_api_base:
             cities = {str(ev.get("city") or "").strip() for ev in events}
-            derived = await _fetch_derived_districts(
+            enriched = await _fetch_api_enrichments(
                 radar_api_base, cities, http_client=http_client
             )
-            if derived is None:
+            if enriched is None:
                 derived_ok = False
             else:
                 for ev in events:
                     try:
-                        dist = derived.get(int(ev.get("id")))
+                        info = enriched.get(int(ev.get("id")))
                     except (TypeError, ValueError):
-                        dist = None
-                    if dist:
-                        ev["district"] = dist
+                        info = None
+                    if info:
+                        if info.get("district"):
+                            ev["district"] = info["district"]
+                        if info.get("genre"):
+                            ev["genre"] = info["genre"]
+        for ev in events:
+            ev["category"] = normalize_event_category(
+                str(ev.get("category") or ""),
+                genre=str(ev.get("genre") or ""),
+                name=str(ev.get("name") or ""),
+                venue=str(ev.get("venue") or ""),
+                note=str(ev.get("note") or ""),
+            )
 
         stats = await self.sync_events(events, prune_missing=True)
         self._radar_db_path = str(target)

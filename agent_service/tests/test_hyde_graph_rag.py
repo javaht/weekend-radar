@@ -318,6 +318,61 @@ class HyDEAndGraphRAGTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("graph_rag_used", sd["rag_trace"])
             self.assertIn("hyde_used", sd["rag_trace"])
 
+    async def test_normalize_event_category_replaces_raw_abc_in_index_and_graph(self) -> None:
+        from agent_service.retrieval.vector_store import normalize_event_category
+
+        self.assertEqual(normalize_event_category("A", genre="expo"), "展览")
+        self.assertEqual(normalize_event_category("B", genre="tech"), "科技/沙龙")
+        self.assertEqual(
+            normalize_event_category("A", name="单口喜剧开放麦", venue="喜番club"),
+            "喜剧/脱口秀",
+        )
+        self.assertEqual(normalize_event_category("C"), "户外/市集")
+        self.assertEqual(normalize_event_category("exhibition"), "exhibition")
+
+        store = EventIndexStore(
+            db_path=":memory:", embedding_provider=LocalHashEmbeddingProvider(dimension=128)
+        )
+        graph_store = EventGraphStore(index_store=store)
+        try:
+            await store.sync_events(
+                [
+                    {
+                        "id": 9001,
+                        "name": "UCCA当代艺术展",
+                        "city": "北京",
+                        "district": "朝阳区",
+                        "venue": "UCCA美术馆",
+                        "category": "A",
+                        "genre": "expo",
+                    },
+                    {
+                        "id": 9002,
+                        "name": "AI开发者沙龙",
+                        "city": "北京",
+                        "district": "海淀区",
+                        "venue": "中关村",
+                        "category": "B",
+                    },
+                ]
+            )
+            hydrated = store.get_events_by_ids([9001, 9002])
+            self.assertEqual(hydrated[9001].category, "展览")
+            self.assertEqual(hydrated[9002].category, "科技/沙龙")
+            conn = store._connect()
+            try:
+                cats = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT label FROM graph_nodes WHERE node_type = 'Category'"
+                    ).fetchall()
+                }
+            finally:
+                store._close_if_needed(conn)
+            self.assertEqual(cats, {"展览", "科技/沙龙"})
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

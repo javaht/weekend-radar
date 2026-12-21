@@ -10,6 +10,74 @@ _OUTDOOR_KEYWORDS = ("户外", "露营", "草坪", "徒步", "公园", "郊游",
 _INDOOR_KEYWORDS = ("室内", "美术馆", "博物馆", "科技馆", "展厅", "剧场", "livehouse", "沙龙", "会议", "商场")
 _ADVERSE_WEATHER_KEYWORDS = ("雨", "雪", "大风", "寒潮", "暴雨", "大雨", "中雨", "阵雨", "低温", "-")
 
+_THEME_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("exhibition", ("看展", "展览", "美术馆", "艺术展", "画展", "摄影展", "博物馆", "博物院", "特展", "文物", "文博", "展")),
+    ("market", ("市集", "集市", "逛街", "跳蚤市场", "文创", "夜市")),
+    ("anime", ("漫展", "二次元", "同人", "动漫", "cos", "only")),
+    ("music", ("音乐", "演唱会", "livehouse", "乐队", "音乐节", "演出", "音乐会")),
+    ("comedy", ("脱口秀", "喜剧", "相声", "单口", "open mic")),
+    ("theater", ("话剧", "戏剧", "音乐剧", "舞台剧", "歌剧", "舞剧", "戏曲")),
+    ("family", ("亲子", "儿童", "遛娃", "带娃", "恐龙", "海洋馆", "家庭")),
+    ("tech", ("科技", "ai", "开发者", "黑客松", "开源", "沙龙", "峰会", "技术")),
+    ("outdoor", ("户外", "徒步", "露营", "公园", "赏花", "跑步", "骑行", "郊游")),
+    ("boardgame", ("桌游", "卡牌", "宝可梦", "ptcg", "剧本杀", "密室")),
+)
+
+_THEME_STOPWORDS = frozenset({
+    "周末", "周六", "周日", "周五", "全天", "半天", "上午", "下午", "晚上",
+    "顺路", "行程", "路线", "规划", "推荐", "活动", "优先", "帮我", "一下",
+    "安排", "适合", "想去", "我想", "看看", "逛逛",
+    "北京", "上海", "广州", "深圳", "杭州", "成都", "南京", "武汉",
+    "西安", "苏州", "重庆", "天津", "长沙",
+})
+
+
+def _extract_theme_targets(theme: str) -> list[tuple[str, tuple[str, ...]]]:
+    text = re.sub(r"\s+", " ", str(theme or "")).strip().lower()
+    if not text:
+        return []
+    targets: list[tuple[str, tuple[str, ...]]] = []
+    for gname, kws in _THEME_GROUPS:
+        if any(kw in text for kw in kws):
+            targets.append((gname, kws))
+    if not targets:
+        cleaned = text
+        for sw in _THEME_STOPWORDS:
+            cleaned = cleaned.replace(sw, " ")
+        tokens = [
+            tok
+            for tok in re.split(r"[\s,，。、；;：:/+|]+", cleaned)
+            if len(tok) >= 2 and tok not in _THEME_STOPWORDS
+        ]
+        for tok in dict.fromkeys(tokens):
+            targets.append((f"kw:{tok}", (tok,)))
+    return targets
+
+
+def _build_event_blob(raw: dict[str, Any], norm: dict[str, Any]) -> str:
+    return " ".join(
+        str(x or "")
+        for x in (
+            norm.get("name"),
+            norm.get("venue"),
+            norm.get("category"),
+            raw.get("genre"),
+            raw.get("vibe_tags"),
+            raw.get("ai_comment"),
+            raw.get("note"),
+        )
+    ).lower()
+
+
+def _matched_theme_targets(
+    blob: str, targets: list[tuple[str, tuple[str, ...]]]
+) -> set[str]:
+    if not targets or not blob:
+        return set()
+    return {
+        gname for gname, kws in targets if any(kw in blob for kw in kws)
+    }
+
 
 def _infer_indoor(ev: dict[str, Any]) -> bool:
     raw = ev.get("indoor")
@@ -123,9 +191,14 @@ def _evaluate_branch(
     prefer_indoor: bool,
     adverse_weather: bool,
     nearby_pairs: set[tuple[int, int]],
+    theme_targets: Optional[list[tuple[str, tuple[str, ...]]]] = None,
+    theme_hits: Optional[dict[int, set[str]]] = None,
 ) -> tuple[float, dict[str, float], list[str], Optional[str]]:
     if not picked:
-        return 0.0, {"geo": 0.0, "weather": 0.0, "constraint": 0.0, "diversity": 0.0}, [], "无可用活动"
+        empty_bd = {"geo": 0.0, "weather": 0.0, "constraint": 0.0, "diversity": 0.0}
+        if theme_targets:
+            empty_bd["theme"] = 0.0
+        return 0.0, empty_bd, [], "无可用活动"
 
     n = len(picked)
     # 1. Geo compactness (0-30)
@@ -177,13 +250,28 @@ def _evaluate_branch(
     uniq_cats = len({e["category"] for e in picked})
     diversity = min(20.0, 20.0 * (uniq_cats / max(1, min(n, 3))))
 
-    total = round(geo + weather + c_score + diversity, 1)
     breakdown = {
         "geo": round(geo, 1),
         "weather": round(weather, 1),
         "constraint": round(c_score, 1),
         "diversity": round(diversity, 1),
     }
+
+    # 5. Optional theme relevance (0-20), only added when caller supplies a theme
+    theme_score = 0.0
+    if theme_targets:
+        hits_map = theme_hits or {}
+        matched_cnt = sum(1 for e in picked if hits_map.get(e["event_id"]))
+        covered: set[str] = set()
+        for e in picked:
+            covered.update(hits_map.get(e["event_id"], ()))
+        theme_score = round(
+            12.0 * (matched_cnt / n) + 8.0 * (len(covered) / len(theme_targets)),
+            1,
+        )
+        breakdown["theme"] = theme_score
+
+    total = round(sum(breakdown.values()), 1)
 
     highlights: list[str] = []
     if len(set(dists)) == 1 and dists:
@@ -196,6 +284,8 @@ def _evaluate_branch(
         highlights.append("含免费活动")
     if uniq_cats >= min(n, 2) and n >= 2:
         highlights.append("体验多元")
+    if theme_targets and theme_score >= 12.0:
+        highlights.append("契合主题需求")
 
     pruned_reason: Optional[str] = None
     if adverse_weather and outdoor_cnt > 0:
@@ -213,20 +303,57 @@ def _select_for_branch(
     prefer_district: str,
     nearby_pairs: set[tuple[int, int]],
     branch: Optional[dict[str, Any]] = None,
+    theme_hits: Optional[dict[int, set[str]]] = None,
 ) -> list[dict[str, Any]]:
     if not candidates:
         return []
 
+    hits_map = theme_hits or {}
+    has_theme_match = any(hits_map.get(e["event_id"]) for e in candidates)
+
+    def _theme_tier(ev: dict[str, Any]) -> int:
+        if not has_theme_match:
+            return 0
+        return 0 if hits_map.get(ev["event_id"]) else 1
+
     def _pick_unique(ordered: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        seen_ids: set[int] = set()
-        for ev in ordered:
-            if ev["event_id"] in seen_ids:
-                continue
-            seen_ids.add(ev["event_id"])
-            out.append(ev)
-            if len(out) >= depth:
+        if not has_theme_match or depth < 2:
+            out: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+            for ev in ordered:
+                if ev["event_id"] in seen_ids:
+                    continue
+                seen_ids.add(ev["event_id"])
+                out.append(ev)
+                if len(out) >= depth:
+                    break
+            return out
+
+        # When multiple theme targets are present (e.g. exhibition + market),
+        # prefer filling subsequent slots with an uncovered theme target first.
+        out = []
+        seen_ids = set()
+        covered: set[str] = set()
+        while len(out) < depth:
+            best_idx = -1
+            for i, ev in enumerate(ordered):
+                if ev["event_id"] in seen_ids:
+                    continue
+                ev_hits = hits_map.get(ev["event_id"], set())
+                if ev_hits and not ev_hits.issubset(covered):
+                    best_idx = i
+                    break
+            if best_idx < 0:
+                for i, ev in enumerate(ordered):
+                    if ev["event_id"] not in seen_ids:
+                        best_idx = i
+                        break
+            if best_idx < 0:
                 break
+            chosen = ordered[best_idx]
+            out.append(chosen)
+            seen_ids.add(chosen["event_id"])
+            covered.update(hits_map.get(chosen["event_id"], set()))
         return out
 
     if strategy == "llm":
@@ -237,7 +364,7 @@ def _select_for_branch(
         want_indoor = bool(spec.get("prefer_indoor"))
 
         def _rank(e: dict[str, Any]) -> tuple[int, ...]:
-            rank = [0 if (focus and focus in e["district"]) else 1]
+            rank = [_theme_tier(e), 0 if (focus and focus in e["district"]) else 1]
             if want_free:
                 rank.append(0 if e["is_free"] else 1)
             if want_indoor:
@@ -250,8 +377,9 @@ def _select_for_branch(
 
     if strategy == "geo_compact":
         # Anchor on preferred district or densest district, then pull NEARBY graph neighbors
+        pool = [e for e in candidates if _theme_tier(e) == 0] if has_theme_match else candidates
         dist_counts: dict[str, int] = {}
-        for ev in candidates:
+        for ev in pool:
             d = ev["district"]
             if d and d != "未知城区":
                 dist_counts[d] = dist_counts.get(d, 0) + 1
@@ -261,6 +389,7 @@ def _select_for_branch(
         ordered = sorted(
             candidates,
             key=lambda e: (
+                _theme_tier(e),
                 0 if (anchor_dist and anchor_dist in e["district"]) else 1,
                 0 if e["indoor"] else 1,
                 0 if e["is_free"] else 1,
@@ -272,6 +401,7 @@ def _select_for_branch(
             rest = sorted(
                 [e for e in ordered if e["event_id"] != anchor_id],
                 key=lambda e: (
+                    _theme_tier(e),
                     0 if (min(anchor_id, e["event_id"]), max(anchor_id, e["event_id"])) in nearby_pairs else 1,
                     0 if (anchor_dist and anchor_dist in e["district"]) else 1,
                     0 if e["indoor"] else 1,
@@ -284,6 +414,7 @@ def _select_for_branch(
         ordered = sorted(
             candidates,
             key=lambda e: (
+                _theme_tier(e),
                 0 if e["indoor"] else 1,
                 0 if (prefer_district and prefer_district in e["district"]) else 1,
                 0 if e["is_free"] else 1,
@@ -291,18 +422,23 @@ def _select_for_branch(
         )
         return _pick_unique(ordered)
 
-    # value_diverse: prioritize free + diverse categories
+    # value_diverse: prioritize theme match + free + diverse categories
     picked: list[dict[str, Any]] = []
     used_ids: set[int] = set()
     used_cats: set[str] = set()
+    covered_themes: set[str] = set()
     base = sorted(
         candidates,
         key=lambda e: (
+            _theme_tier(e),
             0 if e["is_free"] else 1,
             0 if (prefer_district and prefer_district in e["district"]) else 1,
             0 if e["indoor"] else 1,
         ),
     )
+    if has_theme_match and depth >= 2:
+        picked = _pick_unique(base)
+        return picked
     for ev in base:
         if ev["event_id"] in used_ids:
             continue
@@ -311,6 +447,7 @@ def _select_for_branch(
         picked.append(ev)
         used_ids.add(ev["event_id"])
         used_cats.add(ev["category"])
+        covered_themes.update(hits_map.get(ev["event_id"], set()))
         if len(picked) >= depth:
             break
     if len(picked) < depth:
@@ -477,6 +614,7 @@ def plan_tot_itinerary_from_events(
     graph_store: Optional[Any] = None,
     beam_width: int = 3,
     extra_branches: Optional[list[dict[str, Any]]] = None,
+    theme: str = "",
 ) -> dict[str, Any]:
     """Beam-Search Tree-of-Thoughts itinerary planner.
 
@@ -488,8 +626,10 @@ def plan_tot_itinerary_from_events(
     slots = _slots_for_days(days)
     depth = len(slots)
     adverse_weather = _is_adverse_weather(weather_summary)
+    theme_targets = _extract_theme_targets(theme)
 
     dedup: list[dict[str, Any]] = []
+    theme_hits: dict[int, set[str]] = {}
     seen_names: set[str] = set()
     for idx, raw in enumerate(events):
         norm = _norm_event(raw, idx)
@@ -497,6 +637,10 @@ def plan_tot_itinerary_from_events(
             continue
         seen_names.add(norm["name"])
         dedup.append(norm)
+        if theme_targets:
+            hits = _matched_theme_targets(_build_event_blob(raw, norm), theme_targets)
+            if hits:
+                theme_hits[norm["event_id"]] = hits
 
     nearby_pairs = _load_nearby_pairs(graph_store, [e["event_id"] for e in dedup])
 
@@ -530,6 +674,7 @@ def plan_tot_itinerary_from_events(
             prefer_district=(prefer_district or "").strip(),
             nearby_pairs=nearby_pairs,
             branch=br.get("spec") if is_llm else None,
+            theme_hits=theme_hits if theme_targets else None,
         )
         explored_nodes += len(picked) + 1
         total, breakdown, highlights, pruned_reason = _evaluate_branch(
@@ -539,6 +684,8 @@ def plan_tot_itinerary_from_events(
             prefer_indoor=prefer_indoor,
             adverse_weather=adverse_weather,
             nearby_pairs=nearby_pairs,
+            theme_targets=theme_targets,
+            theme_hits=theme_hits if theme_targets else None,
         )
         slot_items = [
             {"slot": slots[i], **ev}

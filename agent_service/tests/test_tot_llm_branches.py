@@ -346,6 +346,65 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
         self.assertEqual(plan["tree_stats"]["llm_proposed_branches"], 1)
         self.assertEqual(_by_id(plan, "llm_1")["label"], "排在后面的有效方案")
 
+    def test_theme_relevance_prefers_matching_events_and_keeps_default_keys(self):
+        events = [
+            {
+                "id": 1,
+                "name": "北京·想想宝可梦道馆PTCG对战",
+                "district": "朝阳区",
+                "venue": "想想桌游",
+                "category": "桌游/互动",
+                "price_text": "¥20",
+            },
+            {
+                "id": 2,
+                "name": "北京·百余款桌游爽玩",
+                "district": "朝阳区",
+                "venue": "想想桌游",
+                "category": "桌游/互动",
+                "price_text": "¥39",
+            },
+            {
+                "id": 3,
+                "name": "UCCA当代艺术展",
+                "district": "东城区",
+                "venue": "今日美术馆",
+                "category": "展览",
+                "price_text": "免费",
+            },
+            {
+                "id": 4,
+                "name": "朗园文创市集",
+                "district": "东城区",
+                "venue": "郎园Station",
+                "category": "市集",
+                "price_text": "免费",
+            },
+        ]
+        plain = plan_tot_itinerary_from_events(
+            events, city="北京", days=1, prefer_district="朝阳区", theme=""
+        )
+        self.assertEqual(
+            set(plain["best_branch"]["breakdown"]),
+            {"geo", "weather", "constraint", "diversity"},
+        )
+
+        themed = plan_tot_itinerary_from_events(
+            events,
+            city="北京",
+            days=1,
+            prefer_district="朝阳区",
+            theme="上午看展下午逛市集",
+        )
+        best = themed["best_branch"]
+        picked_names = {s["name"] for s in best["slots"]}
+        self.assertEqual(picked_names, {"UCCA当代艺术展", "朗园文创市集"})
+        self.assertIn("theme", best["breakdown"])
+        self.assertAlmostEqual(
+            best["total_score"], round(sum(best["breakdown"].values()), 1), places=1
+        )
+        self.assertIn("契合主题需求", best["highlights"])
+
 
 if __name__ == "__main__":
     unittest.main()

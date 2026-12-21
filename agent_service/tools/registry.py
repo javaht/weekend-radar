@@ -740,6 +740,7 @@ def build_radar_tools(
             weather_summary=weather_summary,
             graph_store=graph_store,
             extra_branches=extra_branches,
+            theme=theme or "",
         )
         return _dump_json(plan)
 

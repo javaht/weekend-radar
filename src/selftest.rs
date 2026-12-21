@@ -850,6 +850,15 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     check("深圳地标识别到南山区", extract_district("深圳", "深圳·华侨城创意文化园 OCT-LOFT", "", "", "") == "南山区", "");
     check("北京地标识别到海淀区", extract_district("北京", "中关村创业大街", "", "", "") == "海淀区", "");
     check(
+        "高频场馆地标补全准确",
+        extract_district("北京", "国家自然博物馆", "", "", "") == "东城区"
+            && extract_district("北京", "华熙生物·润百颜中心", "", "", "") == "海淀区"
+            && extract_district("北京", "今日美术馆2号馆", "", "", "") == "朝阳区"
+            && extract_district("北京", "中国园林博物馆", "", "", "") == "丰台区"
+            && extract_district("西安", "西安奥体中心体育馆", "", "", "") == "灞桥区",
+        "",
+    );
+    check(
         "伪区名(园区/保税区)不被误抓",
         extract_district("深圳", "坂田生态科技园区", "", "", "") == "龙岗区"
             && extract_district("深圳", "某产业园区A栋", "", "", "").is_empty()
