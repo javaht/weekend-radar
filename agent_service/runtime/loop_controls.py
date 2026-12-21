@@ -249,6 +249,14 @@ def estimate_tokens(text_or_messages: Any) -> int:
     return max(1, cjk_count + (non_cjk + 3) // 4)
 
 
+def _cached_tokens(value: Any) -> int:
+    """Read a provider-reported cache count. Purely informational, so anything odd reads as 0."""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 @dataclass
 class TokenBudget:
     """Run 级程序化 token 成本控制器，防止长循环或重试导致账单失控。"""
@@ -259,6 +267,9 @@ class TokenBudget:
     completion_tokens: int = 0
     total_tokens: int = 0
     estimated_calls: int = 0
+    # Input tokens served from the provider's prompt cache, as reported by the model.
+    # It measures whether the cache-friendly prompt layout actually hits; it cannot make it hit.
+    cached_tokens: int = 0
 
     def record_llm_call(
         self,
@@ -268,12 +279,16 @@ class TokenBudget:
         prompt = 0
         completion = 0
         total = 0
+        cached = 0
 
         usage = getattr(ai_msg, "usage_metadata", None)
         if isinstance(usage, dict):
             prompt = int(usage.get("input_tokens") or 0)
             completion = int(usage.get("output_tokens") or 0)
             total = int(usage.get("total_tokens") or (prompt + completion))
+            input_details = usage.get("input_token_details")
+            if isinstance(input_details, dict):
+                cached = _cached_tokens(input_details.get("cache_read"))
 
         if total <= 0:
             resp_meta = getattr(ai_msg, "response_metadata", None)
@@ -283,6 +298,11 @@ class TokenBudget:
                     prompt = int(token_usage.get("prompt_tokens") or token_usage.get("input_tokens") or 0)
                     completion = int(token_usage.get("completion_tokens") or token_usage.get("output_tokens") or 0)
                     total = int(token_usage.get("total_tokens") or (prompt + completion))
+                    prompt_details = token_usage.get("prompt_tokens_details")
+                    if cached <= 0 and isinstance(prompt_details, dict):
+                        cached = _cached_tokens(
+                            prompt_details.get("cached_tokens")
+                        ) or _cached_tokens(prompt_details.get("cache_read_tokens"))
 
         if total <= 0:
             prompt = estimate_tokens(input_messages or [])
@@ -293,6 +313,7 @@ class TokenBudget:
         self.prompt_tokens += max(0, prompt)
         self.completion_tokens += max(0, completion)
         self.total_tokens += max(0, total)
+        self.cached_tokens += max(0, cached)
         return total
 
     def can_continue_loop(self) -> bool:
@@ -320,6 +341,7 @@ class TokenBudget:
             "max_total_tokens": self.max_total_tokens,
             "remaining_tokens": self.remaining_tokens,
             "estimated_calls": self.estimated_calls,
+            "cached_tokens": self.cached_tokens,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -330,6 +352,7 @@ class TokenBudget:
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
             "estimated_calls": self.estimated_calls,
+            "cached_tokens": self.cached_tokens,
         }
 
     @classmethod
@@ -348,6 +371,7 @@ class TokenBudget:
             completion_tokens=int(data.get("completion_tokens") or 0),
             total_tokens=int(data.get("total_tokens") or 0),
             estimated_calls=int(data.get("estimated_calls") or 0),
+            cached_tokens=int(data.get("cached_tokens") or 0),
         )
 
 
