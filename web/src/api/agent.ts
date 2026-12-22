@@ -725,7 +725,15 @@ export async function getEmbeddingConfig(): Promise<AgentEmbeddingConfig | null>
 }
 
 export async function revealEmbeddingKey(): Promise<{ value: string; configured: boolean }> {
-  const res = await fetch(resolveAgentUrl('/api/agent/embedding/secret'), { cache: 'no-store' })
+  // 后端要求显式 admin 身份，不接受默认 admin 兜底。
+  // 未配 AGENT_RBAC_TOKENS 时靠 X-Agent-Role；配了之后端只认 X-Radar-Token。
+  const headers: Record<string, string> = { 'X-Agent-Role': 'admin' }
+  const writeToken = getWriteToken()
+  if (writeToken) headers['X-Radar-Token'] = writeToken
+  const res = await fetch(resolveAgentUrl('/api/agent/embedding/secret'), {
+    cache: 'no-store',
+    headers,
+  })
   if (!res.ok) {
     throw new Error(`读取向量模型密钥失败 (HTTP ${res.status})`)
   }
