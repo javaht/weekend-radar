@@ -1308,6 +1308,7 @@ const expandedTraceIds = ref<Record<string, boolean>>({})
 const expandedReasoningIds = ref<Record<string, boolean>>({})
 const pendingEditArgs = ref<Record<string, Record<string, any>>>({})
 const agentHealth = ref<AgentHealthResponse | null>(null)
+const agentUserId = getOrCreateAgentUserId()
 const memoryModalOpen = ref(false)
 const userStatesSnapshot = ref<Record<string, string>>(readUserStatesSnapshot())
 
