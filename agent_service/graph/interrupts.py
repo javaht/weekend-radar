@@ -7,6 +7,7 @@ from typing import Any
 from langchain_core.messages import ToolMessage
 
 from ..location import get_suggested_districts, resolve_location
+from ..runtime.requirements import extract_requirements
 from ..schemas import (
     ClarificationOption,
     ClarificationPayload,
@@ -278,6 +279,12 @@ def handle_human_approval_resume(
             obs_summary = "用户跳过补充，按综合推荐"
             approval_status = "rejected"
 
+        requirements = state.get("event_requirements") or {}
+        if obs_obj["answered"]:
+            for response in ("、".join(sel), custom):
+                if response:
+                    requirements = extract_requirements(response, state.get("city") or "北京", requirements)
+            obs_obj["event_requirements"] = requirements
         return finish_interactive_resume(
             state=state,
             intr_dict=intr_dict,
@@ -292,6 +299,7 @@ def handle_human_approval_resume(
             defer_note="用户已反馈补充需求，请结合新需求重新选择或调用工具。",
             resumed_trace_id=resumed_trace_id,
             extra_updates={
+                "event_requirements": requirements,
                 "started_at": resumed_at,
                 "stop_reason": "",
                 "early_stop_note": "",

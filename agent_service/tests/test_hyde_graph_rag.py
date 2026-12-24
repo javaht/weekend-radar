@@ -228,6 +228,67 @@ class HyDEAndGraphRAGTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
+    async def test_graph_requires_local_evidence_and_overlapping_dates(self) -> None:
+        store = EventIndexStore(db_path=":memory:")
+        self.addCleanup(store.close)
+        graph = EventGraphStore(index_store=store)
+        base = dict(city="北京", name="中关村主题展", category="exhibition",
+                    start_date="2026-12-19", district="未知城区", venue="报名后通知")
+        sample = [
+            dict(base, id=1, venue="中关村创业大街"),
+            dict(base, id=2, venue="北京市海淀区一号馆"),
+            dict(base, id=3, venue="中关村创业大街", start_date="2026-12-20"),
+            dict(base, id=4, district="海淀", start_date=""),
+            dict(base, id=5, district="海淀区", start_date=""),
+            dict(base, id=6, district="浦东新区"),
+            dict(base, id=7, venue="海淀区、朝阳区多地"),
+            dict(base, id=8, venue="线上"),
+            dict(base, id=9, district="海淀区", venue="中关村", note="场馆信息冲突（待核实）：中关村 / 三里屯"),
+            dict(base, id=10, venue="中关村·三里屯"),
+        ]
+        await store.sync_events(sample)
+        ids = [row["id"] for row in sample]
+        events = store.get_events_by_ids(ids)
+        self.assertEqual([events[i].district for i in ids], ["海淀区"] * 5 + [""] * 5)
+        self.assertIn("海淀区", events[1].doc_text)
+        self.assertFalse(events[9].venue)
+        self.assertEqual(graph.stats()["by_node_type"]["Venue"], 3)
+        summary = graph.get_community_summary("北京")
+        self.assertEqual((summary["total_events"], summary["unknown_district_count"]), (10, 5))
+        self.assertEqual(summary["nearby_pairs"], 1)
+        self.assertEqual([g["district"] for g in summary["communities"]], ["海淀区"])
+        self.assertNotIn("顺路", summary["summary_text"])
+        expanded = graph.expand_candidates([events[1]])
+        reasons = {e.event_id: " ".join(e.rerank_reasons) for e in expanded}
+        self.assertIn("日期重叠", reasons[2])
+        self.assertIn("同场馆", reasons[3])
+        self.assertNotIn("日期重叠", reasons[3])
+        self.assertFalse(any(
+            "同场馆" in reason for event in graph.expand_candidates([events[4]])
+            for reason in event.rerank_reasons
+        ))
+
+        # Simulate an old rule's edge: normal source sync should fix it even when all hashes match.
+        store._connect().execute(
+            "INSERT INTO graph_edges(src_id, dst_id, rel_type) VALUES ('event:1','event:3','NEARBY')"
+        )
+        stats = await store.sync_events(sample, prune_missing=True)
+        self.assertEqual(stats["indexed"], 0)
+        self.assertEqual(graph.get_community_summary("北京")["nearby_pairs"], 1)
+
+    async def test_graph_same_district_category_is_city_scoped(self) -> None:
+        store = EventIndexStore(db_path=":memory:")
+        self.addCleanup(store.close)
+        graph = EventGraphStore(index_store=store)
+        base = dict(name="周末活动", district="高新区", category="expo")
+        await store.sync_events([dict(base, id=1, city="成都"), dict(base, id=2, city="西安")])
+        self.assertEqual(graph.expand_candidates([store.get_events_by_ids([1])[1]]), [])
+        await store.sync_events([dict(base, id=1, city="成都", district="未知", category="concert")])
+        summary = graph.get_community_summary("成都")
+        self.assertEqual(summary["communities"], [])
+        self.assertEqual(summary["unknown_district_count"], 1)
+        self.assertNotIn("暂无", summary["summary_text"])
+
     async def test_graph_rag_local_multihop_and_global_community_summary(self) -> None:
         store = EventIndexStore(
             db_path=":memory:", embedding_provider=LocalHashEmbeddingProvider(dimension=256)
@@ -327,8 +388,10 @@ class HyDEAndGraphRAGTests(unittest.IsolatedAsyncioTestCase):
             normalize_event_category("A", name="单口喜剧开放麦", venue="喜番club"),
             "喜剧/脱口秀",
         )
-        self.assertEqual(normalize_event_category("C"), "户外/市集")
-        self.assertEqual(normalize_event_category("exhibition"), "exhibition")
+        self.assertEqual(normalize_event_category("C"), "展览")
+        self.assertEqual(normalize_event_category("exhibition"), "展览")
+        self.assertEqual(normalize_event_category("CONCERT"), "演出/音乐")
+        self.assertEqual(normalize_event_category("市集"), "市集")
 
         store = EventIndexStore(
             db_path=":memory:", embedding_provider=LocalHashEmbeddingProvider(dimension=128)

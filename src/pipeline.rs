@@ -332,7 +332,7 @@ pub fn merge_events(events: Vec<Event>, log: &LogFn) -> Vec<Event> {
 
 pub fn fill_district(ev: &mut Event, target_city: Option<&str>) {
     ev.district = extract_district(
-        target_city.unwrap_or("北京"),
+        target_city.unwrap_or(&ev.extra.city),
         &ev.venue,
         &ev.note,
         &ev.name,

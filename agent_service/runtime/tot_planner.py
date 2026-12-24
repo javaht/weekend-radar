@@ -3,9 +3,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import date, timedelta
+from decimal import Decimal
 from typing import Any, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
+
+from ..location import _strip_district_suffix
 
 logger = logging.getLogger(__name__)
 
@@ -107,14 +111,33 @@ def _infer_indoor(ev: dict[str, Any]) -> bool:
     return False
 
 
-def _infer_free(ev: dict[str, Any]) -> bool:
-    raw = ev.get("is_free")
-    if raw in (True, 1):
-        return True
-    if raw in (False, 0):
-        return False
-    price = str(ev.get("price") or ev.get("price_text") or "").strip()
-    return any(k in price for k in ("免费", "0元", "免票", "￥0", "¥0"))
+_AMOUNT = r"[¥￥]?(\d{1,9}(?:\.\d{1,2})?)元?"
+_TICKET_PRICE = re.compile(rf"(?:门票|票价)?[:：]?{_AMOUNT}(?:[-~～至—]{_AMOUNT})?(?:/人)?")
+
+
+def _ticket_price(price: str, free_flag: Any) -> tuple[Optional[bool], Optional[int]]:
+    """Return free/paid/unknown and a defensible per-person upper bound in fen."""
+    flag = bool(free_flag) if free_flag in (True, False) else None
+    text = re.sub(r"\s+", "", price)
+    match = _TICKET_PRICE.fullmatch(text)
+    if match:
+        amounts = [int(Decimal(v) * 100) for v in match.groups() if v]
+        if min(amounts) == 0 < max(amounts):
+            return None, None
+        cost = max(amounts)
+    elif text in ("免费", "免票", "免费入场", "免费预约"):
+        cost = 0
+    else:
+        # A lower bound (e.g. ¥80起) is not enough to guarantee a maximum budget.
+        if flag is True and re.search(r"[¥￥]\d|\d(?:元|起)|收费|付费", text):
+            return None, None
+        lower = re.fullmatch(rf"{_AMOUNT}起", text)
+        if flag is None and (text in ("收费", "付费", "收费（待核实）") or (lower and Decimal(lower[1]) > 0)):
+            flag = False
+        return flag, 0 if flag else None
+    if flag is not None and flag != (cost == 0):
+        return None, None
+    return cost == 0, cost
 
 
 def _is_adverse_weather(weather_summary: str) -> bool:
@@ -129,25 +152,49 @@ def _norm_event(raw: dict[str, Any], idx: int) -> dict[str, Any]:
     eid = int(raw_id) if raw_id is not None and str(raw_id).isdigit() else -(idx + 1)
     sd = str(raw.get("start_date") or "").strip()
     ed = str(raw.get("end_date") or "").strip()
-    date_str = str(raw.get("date") or "").strip() or (
-        sd if not ed or ed == sd else f"{sd}~{ed}"
-    )
-    price = str(raw.get("price") or raw.get("price_text") or "").strip()
-    is_free = _infer_free(raw)
+    if not sd:
+        # RetrievedEvent serializes the two dates as a single ISO span.
+        sd, _, span_end = str(raw.get("date") or "").partition("~")
+        sd, ed = sd.strip(), ed or span_end.strip()
+    ed = ed or sd
+    raw_price = raw.get("price")
+    if raw_price in (None, ""):
+        raw_price = raw.get("price_text")
+    price = str(raw_price if raw_price is not None else "").strip()
+    is_free, cost = _ticket_price(price, raw.get("is_free"))
     if not price and is_free:
         price = "免费"
     return {
+        "id": raw_id,
         "event_id": eid,
+        "start_date": sd,
+        "end_date": ed,
+        "_cost": cost,
         "name": str(raw.get("name") or "").strip(),
         "district": str(raw.get("district") or "").strip(),
         "venue": str(raw.get("venue") or "").strip(),
-        "date": date_str,
+        "date": sd if sd == ed else f"{sd}~{ed}",
         "price": price or "待核实",
+        "genre": str(raw.get("genre") or ""),
         "is_free": is_free,
         "category": str(raw.get("category") or "other").strip() or "other",
         "indoor": _infer_indoor(raw),
         "url": str(raw.get("url") or "").strip(),
     }
+
+
+def ticket_total_upper_yuan(events: list[dict[str, Any]]) -> Optional[float]:
+    costs = [ev["_cost"] for ev in events]
+    return None if None in costs else sum(costs) / 100
+
+
+def public_itinerary_event(ev: dict[str, Any]) -> dict[str, Any]:
+    """Keep the source ID; the fallback used for internal scoring is not a real ID."""
+    item = ev.copy()
+    item.pop("_cost")
+    if item["event_id"] < 0:
+        item.pop("event_id")
+    return item
 
 
 def _load_nearby_pairs(
@@ -194,13 +241,97 @@ def _load_nearby_pairs(
         return set()
 
 
-def _slots_for_days(days: int) -> list[str]:
-    d = max(1, min(3, int(days)))
-    if d == 1:
-        return ["周六上午", "周六下午"]
-    if d == 2:
-        return ["周六上午", "周六下午", "周日上午", "周日下午"]
-    return ["周五晚间", "周六上午", "周六下午", "周日上午", "周日下午"]
+def weekend_slots(
+    days: int, day: str, today: Optional[date] = None, period: Optional[str] = None
+) -> list[tuple[str, str]]:
+    """Match Radar's first weekend group: on Sunday only Sunday is left."""
+    today = today or date.today()
+    saturday = today + timedelta(days=5 - today.weekday())
+    slots = []
+    for offset, code, label in ((-1, "fri", "周五"), (0, "sat", "周六"), (1, "sun", "周日")):
+        target = saturday + timedelta(days=offset)
+        if target < today or (offset == -1 and days < 3) or day not in ("auto", code):
+            continue
+        for slot_period in (("晚间",) if offset == -1 else ("上午", "下午")):
+            if not period or period == slot_period:
+                slots.append((target.isoformat(), label + slot_period))
+    return slots
+
+
+def itinerary_candidates(
+    events: list[dict[str, Any]],
+    slots: Optional[list[tuple[str, str]]],
+    *,
+    city: str,
+    district: Optional[str],
+    is_free: Optional[bool],
+    max_budget: Optional[float],
+    ticket_limit: Optional[float] = None,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Apply hard filters after retrieval. Only undated searches may omit the slot window."""
+    required = (district or "").strip()
+    caps = [cap for cap in (max_budget, ticket_limit) if cap is not None]
+    limit = int(Decimal(str(min(caps))) * 100) if caps else None
+    candidates = []
+    for idx, raw in enumerate(events):
+        ev = _norm_event(raw, idx)
+        if not ev["name"] or (raw.get("city") and raw["city"] != city):
+            continue
+        if required and ev["district"] not in (required, _strip_district_suffix(required)):
+            if _strip_district_suffix(ev["district"]) != required:
+                continue
+        if is_free is not None and ev["is_free"] is not is_free:
+            continue
+        if limit is not None and (ev["_cost"] is None or ev["_cost"] > limit):
+            continue
+        if slots is None:
+            candidates.append((raw, ev))
+            continue
+        try:
+            start = date.fromisoformat(ev["start_date"]).isoformat()
+            end = date.fromisoformat(ev["end_date"]).isoformat()
+        except ValueError:
+            continue
+        if any(start <= target <= end for target, _ in slots):
+            ev["start_date"], ev["end_date"] = start, end
+            candidates.append((raw, ev))
+    return candidates
+
+
+def _schedule(
+    ordered: list[dict[str, Any]], slots: list[tuple[str, str]], max_budget: Optional[float]
+) -> list[dict[str, Any]]:
+    """Assign each event once. Keep cheaper options so a flexible event cannot block a fixed one."""
+    limit = None if max_budget is None else int(Decimal(str(max_budget)) * 100)
+    # At most five slots. For a given occupancy and strategy rank sum, only
+    # the cheapest assignment can help later. Without a budget, rank alone matters.
+    states = {(0, 0): (0, (), ())}
+    for rank, ev in enumerate(ordered):
+        previous = list(states.items())
+        for i, (target, _) in enumerate(slots):
+            if not ev["start_date"] <= target <= ev["end_date"]:
+                continue
+            for (mask, priority), (spent, ranks, positions) in previous:
+                if mask & (1 << i):
+                    continue
+                cost = spent + ev["_cost"] if limit is not None else 0
+                if limit is not None and cost > limit:
+                    continue
+                key = (mask | (1 << i), priority + rank if limit is not None else 0)
+                candidate = (cost, ranks + (rank,), positions + (i,))
+                if key not in states or candidate < states[key]:
+                    states[key] = candidate
+
+    def preference(state):
+        (_, priority), (_, ranks, positions) = state
+        dates = {slots[i][0] for i in positions}
+        return -len(dates), -len(ranks), priority, ranks, positions
+
+    _, (_, ranks, positions) = min(states.items(), key=preference)
+    return [
+        {"slot": slots[i][1], "scheduled_date": slots[i][0], **ordered[rank]}
+        for i, rank in sorted(zip(positions, ranks))
+    ]
 
 
 def _evaluate_branch(
@@ -231,7 +362,7 @@ def _evaluate_branch(
             for j in range(i + 1, n):
                 total_pairs += 1
                 a, b = picked[i], picked[j]
-                if a["district"] and a["district"] == b["district"]:
+                if a["district"] and a["district"] != "未知城区" and a["district"] == b["district"]:
                     same_dist_pairs += 1
                 pair_key = (min(a["event_id"], b["event_id"]), max(a["event_id"], b["event_id"]))
                 if pair_key in nearby_pairs:
@@ -294,8 +425,10 @@ def _evaluate_branch(
     total = round(sum(breakdown.values()), 1)
 
     highlights: list[str] = []
-    if len(set(dists)) == 1 and dists:
-        highlights.append(f"全程{dists[0]}同区")
+    if n > 1 and len(dists) == n and len(set(dists)) == 1:
+        highlights.append(f"全程{dists[0]}同区，交通时间待确认")
+    elif len(dists) < n:
+        highlights.append("部分活动城区待核实")
     if indoor_cnt == n:
         highlights.append("全室内舒适")
     if sum(1 for e in picked if e["is_free"]) == n:
@@ -315,9 +448,8 @@ def _evaluate_branch(
     return total, breakdown, highlights, pruned_reason
 
 
-def _select_for_branch(
+def _order_for_branch(
     candidates: list[dict[str, Any]],
-    depth: int,
     strategy: str,
     *,
     prefer_district: str,
@@ -336,45 +468,18 @@ def _select_for_branch(
             return 0
         return 0 if hits_map.get(ev["event_id"]) else 1
 
-    def _pick_unique(ordered: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not has_theme_match or depth < 2:
-            out: list[dict[str, Any]] = []
-            seen_ids: set[int] = set()
-            for ev in ordered:
-                if ev["event_id"] in seen_ids:
-                    continue
-                seen_ids.add(ev["event_id"])
-                out.append(ev)
-                if len(out) >= depth:
-                    break
-            return out
-
-        # When multiple theme targets are present (e.g. exhibition + market),
-        # prefer filling subsequent slots with an uncovered theme target first.
-        out = []
-        seen_ids = set()
+    def _prioritize_coverage(ordered: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # Rank the whole pool: truncating before date assignment can hide the
+        # only Sunday event, or the only pair affordable together.
+        if not has_theme_match and strategy != "value_diverse":
+            return ordered
+        first, rest = [], []
         covered: set[str] = set()
-        while len(out) < depth:
-            best_idx = -1
-            for i, ev in enumerate(ordered):
-                if ev["event_id"] in seen_ids:
-                    continue
-                ev_hits = hits_map.get(ev["event_id"], set())
-                if ev_hits and not ev_hits.issubset(covered):
-                    best_idx = i
-                    break
-            if best_idx < 0:
-                for i, ev in enumerate(ordered):
-                    if ev["event_id"] not in seen_ids:
-                        best_idx = i
-                        break
-            if best_idx < 0:
-                break
-            chosen = ordered[best_idx]
-            out.append(chosen)
-            seen_ids.add(chosen["event_id"])
-            covered.update(hits_map.get(chosen["event_id"], set()))
-        return out
+        for ev in ordered:
+            hits = hits_map.get(ev["event_id"], set()) if has_theme_match else {ev["category"]}
+            (rest if hits.issubset(covered) else first).append(ev)
+            covered.update(hits)
+        return first + rest
 
     if strategy == "llm":
         # A model-proposed strategy: rank by the preferences it declared, most important first.
@@ -393,7 +498,7 @@ def _select_for_branch(
             return tuple(rank)
 
         ordered = sorted(candidates, key=_rank)
-        return _pick_unique(ordered)
+        return _prioritize_coverage(ordered)
 
     if strategy == "geo_compact":
         # Anchor on preferred district or densest district, then pull NEARBY graph neighbors
@@ -415,20 +520,17 @@ def _select_for_branch(
                 0 if e["is_free"] else 1,
             ),
         )
-        picked = _pick_unique(ordered[:1])
-        if picked:
-            anchor_id = picked[0]["event_id"]
-            rest = sorted(
-                [e for e in ordered if e["event_id"] != anchor_id],
-                key=lambda e: (
-                    _theme_tier(e),
-                    0 if (min(anchor_id, e["event_id"]), max(anchor_id, e["event_id"])) in nearby_pairs else 1,
-                    0 if (anchor_dist and anchor_dist in e["district"]) else 1,
-                    0 if e["indoor"] else 1,
-                ),
-            )
-            picked.extend(_pick_unique([*picked, *rest])[len(picked) :])
-        return picked
+        anchor_id = ordered[0]["event_id"]
+        rest = sorted(
+            ordered[1:],
+            key=lambda e: (
+                _theme_tier(e),
+                0 if (min(anchor_id, e["event_id"]), max(anchor_id, e["event_id"])) in nearby_pairs else 1,
+                0 if (anchor_dist and anchor_dist in e["district"]) else 1,
+                0 if e["indoor"] else 1,
+            ),
+        )
+        return _prioritize_coverage([ordered[0], *rest])
 
     if strategy == "weather_comfort":
         ordered = sorted(
@@ -440,13 +542,9 @@ def _select_for_branch(
                 0 if e["is_free"] else 1,
             ),
         )
-        return _pick_unique(ordered)
+        return _prioritize_coverage(ordered)
 
     # value_diverse: prioritize theme match + free + diverse categories
-    picked: list[dict[str, Any]] = []
-    used_ids: set[int] = set()
-    used_cats: set[str] = set()
-    covered_themes: set[str] = set()
     base = sorted(
         candidates,
         key=lambda e: (
@@ -456,33 +554,11 @@ def _select_for_branch(
             0 if e["indoor"] else 1,
         ),
     )
-    if has_theme_match and depth >= 2:
-        picked = _pick_unique(base)
-        return picked
-    for ev in base:
-        if ev["event_id"] in used_ids:
-            continue
-        if ev["category"] in used_cats and len(used_cats) < len({x["category"] for x in base}):
-            continue
-        picked.append(ev)
-        used_ids.add(ev["event_id"])
-        used_cats.add(ev["category"])
-        covered_themes.update(hits_map.get(ev["event_id"], set()))
-        if len(picked) >= depth:
-            break
-    if len(picked) < depth:
-        for ev in base:
-            if ev["event_id"] in used_ids:
-                continue
-            picked.append(ev)
-            used_ids.add(ev["event_id"])
-            if len(picked) >= depth:
-                break
-    return picked
+    return _prioritize_coverage(base)
 
 
 DEFAULT_BRANCH_DEFS: list[tuple[str, str]] = [
-    ("geo_compact", "同区极近顺路路线"),
+    ("geo_compact", "同区优先路线"),
     ("weather_comfort", "全室内舒适避雨路线"),
     ("value_diverse", "高性价比多元体验路线"),
 ]
@@ -630,6 +706,13 @@ def plan_tot_itinerary_from_events(
     *,
     city: str = "北京",
     days: int = 1,
+    day: str = "auto",
+    today: Optional[date] = None,
+    district: Optional[str] = None,
+    is_free: Optional[bool] = None,
+    max_budget: Optional[float] = None,
+    ticket_limit: Optional[float] = None,
+    period: Optional[str] = None,
     prefer_district: str = "",
     prefer_free: bool = False,
     prefer_indoor: bool = False,
@@ -639,26 +722,39 @@ def plan_tot_itinerary_from_events(
     extra_branches: Optional[list[dict[str, Any]]] = None,
     theme: str = "",
 ) -> dict[str, Any]:
-    """Beam-Search Tree-of-Thoughts itinerary planner.
+    """Rank strategies under hard date, district, fee and total ticket budget constraints.
 
-    The three built-in strategies are always explored. ``extra_branches`` adds
-    model-proposed strategies on top of them; they are selected and scored by the
-    same deterministic code, so a weak proposal simply loses to a built-in one.
+    ``prefer_*`` remain soft preferences. ``max_budget`` is per person in yuan
+    for the complete trip, using the upper end of closed ticket price ranges.
     """
     clean_city = (city or "北京").strip() or "北京"
-    slots = _slots_for_days(days)
-    depth = len(slots)
+    days = 1 if day != "auto" else max(1, min(3, int(days)))
+    slots = weekend_slots(days, day, today, period)
+    candidates = itinerary_candidates(
+        events, slots, city=clean_city, district=district, is_free=is_free,
+        max_budget=max_budget, ticket_limit=ticket_limit,
+    )
+    if days == 1 and slots:
+        # As in Rust combo, auto chooses the busier day, preferring Saturday on ties.
+        target = max(
+            dict.fromkeys(d for d, _ in slots),
+            key=lambda d: sum(ev["start_date"] <= d <= ev["end_date"] for _, ev in candidates),
+        )
+        slots = [s for s in slots if s[0] == target]
+        candidates = [(raw, ev) for raw, ev in candidates if ev["start_date"] <= target <= ev["end_date"]]
     adverse_weather = _is_adverse_weather(weather_summary)
     theme_targets = _extract_theme_targets(theme)
 
     dedup: list[dict[str, Any]] = []
     theme_hits: dict[int, set[str]] = {}
-    seen_names: set[str] = set()
-    for idx, raw in enumerate(events):
-        norm = _norm_event(raw, idx)
-        if not norm["name"] or norm["name"] in seen_names:
+    seen_ids: set[int] = set()
+    seen_sessions: set[tuple[str, ...]] = set()
+    for raw, norm in candidates:
+        session = (norm["name"], norm["venue"], norm["start_date"], norm["end_date"])
+        if norm["event_id"] in seen_ids or session in seen_sessions:
             continue
-        seen_names.add(norm["name"])
+        seen_ids.add(norm["event_id"])
+        seen_sessions.add(session)
         dedup.append(norm)
         if theme_targets:
             hits = _matched_theme_targets(_build_event_blob(raw, norm), theme_targets)
@@ -690,16 +786,18 @@ def plan_tot_itinerary_from_events(
     for br in branches:
         bid = br["id"]
         is_llm = br["source"] == "llm"
-        picked = _select_for_branch(
+        ordered = _order_for_branch(
             dedup,
-            depth,
             "llm" if is_llm else bid,
             prefer_district=(prefer_district or "").strip(),
             nearby_pairs=nearby_pairs,
             branch=br.get("spec") if is_llm else None,
             theme_hits=theme_hits if theme_targets else None,
         )
-        explored_nodes += len(picked) + 1
+        picked = _schedule(ordered, slots, max_budget)
+        if not picked:
+            continue
+        explored_nodes += len(ordered) + 1
         total, breakdown, highlights, pruned_reason = _evaluate_branch(
             picked,
             prefer_district=(prefer_district or "").strip(),
@@ -710,10 +808,6 @@ def plan_tot_itinerary_from_events(
             theme_targets=theme_targets,
             theme_hits=theme_hits if theme_targets else None,
         )
-        slot_items = [
-            {"slot": slots[i], **ev}
-            for i, ev in enumerate(picked[:depth])
-        ]
         evaluated.append(
             {
                 "id": bid,
@@ -723,9 +817,10 @@ def plan_tot_itinerary_from_events(
                 "total_score": total,
                 "breakdown": breakdown,
                 "highlights": highlights,
-                "slots": slot_items,
+                "slots": [public_itinerary_event(ev) for ev in picked],
+                "ticket_total_upper_yuan": ticket_total_upper_yuan(picked),
                 "pruned_reason": pruned_reason,
-                "events": [s["name"] for s in slot_items],
+                "events": [s["name"] for s in picked],
             }
         )
 
@@ -752,13 +847,15 @@ def plan_tot_itinerary_from_events(
                 "status": "pruned" if is_pruned else "alternative",
                 "reason": br["pruned_reason"] or (" · ".join(br["highlights"]) or "可作为备选方案"),
                 "events": br["events"],
+                "slots": br["slots"],
+                "ticket_total_upper_yuan": br["ticket_total_upper_yuan"],
             }
         )
 
     llm_won = bool(best) and best["source"] == "llm"
     plan_steps = [
         {"id": 1, "title": "确认城市、天气与出行约束", "status": "done"},
-        {"id": 2, "title": f"筛选 {len(dedup)} 场候选活动与图谱顺路边", "status": "done"},
+        {"id": 2, "title": f"筛选 {len(dedup)} 场候选活动与同区关联", "status": "done"},
         {
             "id": 3,
             "title": (
@@ -769,13 +866,19 @@ def plan_tot_itinerary_from_events(
             ),
             "status": "done",
         },
-        {"id": 4, "title": "选出最优方案并生成备选对比", "status": "done"},
+        {"id": 4, "title": "选出最优方案并生成备选对比" if best else "没有符合约束的行程", "status": "done"},
     ]
 
     return {
-        "ok": True,
+        "ok": best is not None,
+        **({} if best else {
+            "error_code": "NO_FEASIBLE_ITINERARY",
+            "error": "候选中没有符合本周末日期、城区及票价约束的活动，请确认日期或调整条件。",
+        }),
         "city": clean_city,
-        "days": max(1, min(3, int(days))),
+        "days": days,
+        "day": day,
+        "max_budget": max_budget,
         "weather_summary": weather_summary,
         "adverse_weather": adverse_weather,
         "strategy": "tot-beam-search",
@@ -790,6 +893,7 @@ def plan_tot_itinerary_from_events(
                 "breakdown": best["breakdown"],
                 "highlights": best["highlights"],
                 "slots": best["slots"],
+                "ticket_total_upper_yuan": best["ticket_total_upper_yuan"],
             }
             if best
             else None

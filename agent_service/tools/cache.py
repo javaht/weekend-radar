@@ -53,9 +53,11 @@ class ReadOnlyToolCache:
         tool_args: dict[str, Any] | None,
         tool_defaults: dict[str, dict[str, Any]] | None,
         user_id: str,
+        event_feedback: Optional[dict[str, str]],
     ) -> str:
         uid = (user_id or "default").strip() or "default"
-        return f"{uid}|{hash_tool_call(tool_name, tool_args, tool_defaults=tool_defaults)}"
+        snapshot = hash_tool_call("feedback", event_feedback) if event_feedback else ""
+        return f"{uid}|{snapshot}|{hash_tool_call(tool_name, tool_args, tool_defaults=tool_defaults)}"
 
     def _purge_expired(self, now: float) -> None:
         expired = [k for k, v in self._entries.items() if v.expires_at <= now]
@@ -68,10 +70,11 @@ class ReadOnlyToolCache:
         tool_args: dict[str, Any] | None,
         tool_defaults: dict[str, dict[str, Any]] | None = None,
         user_id: str = "default",
+        event_feedback: Optional[dict[str, str]] = None,
     ) -> Optional[str]:
         if tool_name not in READ_ONLY_TOOLS:
             return None
-        key = self._key(tool_name, tool_args, tool_defaults, user_id)
+        key = self._key(tool_name, tool_args, tool_defaults, user_id, event_feedback)
         entry = self._entries.get(key)
         if entry is None:
             return None
@@ -87,6 +90,7 @@ class ReadOnlyToolCache:
         value: str,
         tool_defaults: dict[str, dict[str, Any]] | None = None,
         user_id: str = "default",
+        event_feedback: Optional[dict[str, str]] = None,
     ) -> bool:
         if tool_name not in READ_ONLY_TOOLS or not value:
             return False
@@ -110,7 +114,7 @@ class ReadOnlyToolCache:
             self._entries.pop(oldest_key, None)
 
         city = str((tool_args or {}).get("city") or "").strip()
-        key = self._key(tool_name, tool_args, tool_defaults, user_id)
+        key = self._key(tool_name, tool_args, tool_defaults, user_id, event_feedback)
         self._entries[key] = _CacheEntry(
             value=value,
             expires_at=now + ttl,

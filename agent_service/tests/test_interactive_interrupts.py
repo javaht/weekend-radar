@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from datetime import date
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -18,6 +19,7 @@ from agent_service.location import (
     resolve_location_by_ip,
 )
 from agent_service.prompts import REACT_STATIC_SYSTEM_PROMPT
+from agent_service.runtime.requirements import apply_requirements, extract_requirements
 from agent_service.schemas import (
     AgentChatContext,
     AgentChatRequest,
@@ -111,8 +113,10 @@ class InteractiveInterruptsTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(
                     200,
                     json={
-                        "total": 1,
+                        "total": 3,
                         "items": [
+                            {"id": 102, "name": "小型画展", "price_text": "50元", "is_free": False},
+                            {"id": 103, "name": "主题特展", "price_text": "51元", "is_free": False},
                             {
                                 "id": 101,
                                 "name": "UCCA 免费当代艺术导览",
@@ -163,8 +167,10 @@ class InteractiveInterruptsTests(unittest.IsolatedAsyncioTestCase):
                 AIMessage(content="已为你找到合适活动。"),
             ],
             structured_result=AgentStructuredAnswer(
-                summary="已根据你选择的「室内看展」与「预算 50 元内」为你匹配以下免费展览。",
+                summary="已根据你选择的「室内看展」与「预算 50 元内」为你匹配以下展览。",
                 recommendations=[
+                    RecommendedEvent(event_id=102, reason="预算内"),
+                    RecommendedEvent(event_id=103, reason="超预算，不应出现在结果中"),
                     RecommendedEvent(
                         name="UCCA 免费当代艺术导览",
                         date="2026-12-19",
@@ -212,11 +218,74 @@ class InteractiveInterruptsTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(resumed.status, "completed")
             self.assertEqual(len(captured_params), 1)
-            self.assertEqual(captured_params[0].get("is_free"), "true")
-            self.assertEqual(len(resumed.answer.recommendations), 1)
+            self.assertNotIn("is_free", captured_params[0])
+            self.assertEqual(resumed.trace[1].tool_args["max_budget"], 50)
+            search = next(m for m in fake_llm.tool_call_history[-1] if isinstance(m, ToolMessage) and m.name == "search_events")
+            self.assertEqual([it["id"] for it in json.loads(search.content)["items"]], [101, 102])
+            self.assertEqual({r.event_id for r in resumed.answer.recommendations}, {101, 102})
             self.assertEqual(resumed.trace[0].tool_name, "ask_user_clarification")
             self.assertEqual(resumed.trace[0].approval_status, "approved")
             self.assertIn("室内看展", resumed.trace[0].observation_summary)
+
+    def test_requirements_distinguish_hard_limits_from_preferences_and_revisions(self) -> None:
+        req = extract_requirements("周六在海淀区，三个人一共200元，单场最多50元，最好免费", "北京")
+        args = apply_requirements("plan_tot_itinerary", {"is_free": True}, req)
+        self.assertEqual(args["ticket_limit"], 50)
+        self.assertEqual(args["max_budget"], 66.66)
+        self.assertTrue(args["prefer_free"])
+        self.assertNotIn("is_free", args)
+        revised = extract_requirements("改到周日，朝阳优先，只要免费", "北京", req)
+        args = apply_requirements("search_events", {"district": "海淀区", "day": "sat"}, revised)
+        self.assertNotIn("district", args)
+        self.assertEqual(args["prefer_district"], "朝阳区")
+        self.assertEqual((args["day"], args["max_budget"], args["is_free"]), ("sun", 50, True))
+        self.assertEqual(req["hard"]["day"], "sat")
+        self.assertEqual(apply_requirements("send_weekend_digest", {"city": "上海"}, req), {"city": "上海"})
+        self.assertNotIn("day", extract_requirements("周六和周日都可以", "北京")["hard"])
+        self.assertNotIn("district", extract_requirements("海淀或朝阳都行", "北京")["hard"])
+        self.assertNotIn("is_free", extract_requirements("预算100元以内", "北京")["hard"])
+        self.assertEqual(extract_requirements("两个人，人均预算100元", "北京")["hard"]["max_budget"], 100)
+
+    async def test_explicit_trip_constraints_override_model_before_search_and_planning(self) -> None:
+        rows = [
+            {"id": i, "name": f"展览{i}", "start_date": f"2026-12-{day}", "district": area,
+             "price_text": price, "is_free": False, "venue": "甲馆"}
+            for i, (day, area, price) in enumerate([
+                (19, "海淀区", "80元"), (20, "朝阳区", "80元"), (20, "海淀区", "101元"), (20, "海淀区", "100元"),
+            ], 1)
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/weather":
+                return httpx.Response(200, json={})
+            self.assertEqual(request.url.params["district"], "海淀区")
+            return httpx.Response(200, json={"items": rows, "total": len(rows)})
+
+        model = _FakeChatModel([
+            AIMessage(content="", tool_calls=[
+                {"id": name, "name": name, "args": {"day": "sat", "district": "朝阳区", "max_budget": 200}}
+                for name in ("search_events", "plan_tot_itinerary")
+            ]), AIMessage(content="已安排"),
+        ], structured_result=AgentStructuredAnswer(summary="推荐", recommendations=[
+            RecommendedEvent(event_id=row["id"], reason="看展") for row in rows
+        ]))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            tools = build_radar_tools("http://radar.test", client=client, reference_date=date(2026, 12, 18))
+            response = await run_graph_sync(
+                AgentChatRequest(message="周日下午我想在海淀找个适合约会的展览，两个人一共不超过200元，不要太吵"),
+                llm=model, tools=tools, checkpointer=MemorySaver(),
+            )
+        self.assertEqual([r.event_id for r in response.answer.recommendations], [4])
+        self.assertEqual(len(response.trace), 2)
+        for step in response.trace:
+            self.assertTrue(step.ok, step.observation_summary)
+            self.assertEqual(step.tool_args["day"], "sun")
+            self.assertEqual(step.tool_args["district"], "海淀区")
+            self.assertEqual(step.tool_args["max_budget"], 100)
+        tools_out = {m.name: json.loads(m.content) for m in model.tool_call_history[-1] if isinstance(m, ToolMessage)}
+        self.assertEqual([x["id"] for x in tools_out["search_events"]["items"]], [4])
+        slots = tools_out["plan_tot_itinerary"]["best_branch"]["slots"]
+        self.assertEqual([(s["event_id"], s["slot"]) for s in slots], [(4, "周日下午")])
 
     async def test_location_interrupt_with_sibling_deferral_and_coords_or_decline(self) -> None:
         combo_bodies: list[dict[str, Any]] = []
@@ -299,7 +368,9 @@ class InteractiveInterruptsTests(unittest.IsolatedAsyncioTestCase):
 
         checkpointer = MemorySaver()
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            tools = build_radar_tools("http://127.0.0.1:8000", client=client)
+            tools = build_radar_tools(
+                "http://127.0.0.1:8000", client=client, reference_date=date(2026, 12, 18)
+            )
             paused = await run_graph_sync(
                 AgentChatRequest(
                     message="帮我规划一个周六半日顺路行程",

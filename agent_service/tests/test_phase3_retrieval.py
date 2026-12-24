@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from datetime import date
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -31,8 +32,10 @@ from agent_service.eval.retrieval_eval import (
     recall_at_k,
     render_retrieval_eval_markdown,
 )
-from agent_service.graph import run_graph_sync
+from agent_service.graph import resume_graph_sync, run_graph_sync
+from agent_service.graph.nodes import _safe_retain_memories, make_input_guard_node
 from agent_service.memory import MemoryItem, SqliteMemoryBackend
+from agent_service.retrieval.vector_store import RetrievedEvent
 from agent_service.prompts import REACT_STATIC_SYSTEM_PROMPT
 from agent_service.retrieval import (
     AgenticRAGPipeline,
@@ -50,11 +53,13 @@ from agent_service.retrieval import (
 from agent_service.schemas import (
     AgentChatContext,
     AgentChatRequest,
+    AgentResumeRequest,
     AgentStructuredAnswer,
     RecommendedEvent,
 )
 from agent_service.server import app
 from agent_service.tools import build_radar_tools
+from agent_service.tools.cache import ReadOnlyToolCache
 
 
 class _FakeStructuredRunner:
@@ -357,6 +362,63 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
+    async def test_memory_negation_and_temporary_requests_do_not_boost_genres(self) -> None:
+        memories = SqliteMemoryBackend(":memory:")
+        profiles = UserProfileStore(":memory:")
+        self.addCleanup(memories.close)
+        self.addCleanup(profiles.close)
+        for query in ("喜欢展览但不喜欢市集/漫展", "这周末我在海淀，想看免费室内市集，预算50元以内"):
+            await _safe_retain_memories(memories, profiles, "u", query, "北京", "海淀区", [])
+        profile = profiles.record_turn_interaction("u", query="不喜欢市集和漫展")
+        self.assertEqual(profile.interaction_count, 3)
+        self.assertEqual(set(profile.preferred_genres), {"exhibition"})
+        self.assertEqual(set(profile.disliked_genres), {"market", "anime"})
+        self.assertFalse(profile.preferred_cities or profile.preferred_districts)
+        self.assertFalse(profile.prefer_free or profile.prefer_indoor)
+        self.assertIsNone(profile.max_budget)
+        self.assertEqual(len(await memories.list_memories("u")), 3)
+        ranked = apply_personalization([RetrievedEvent(1, "市集"), RetrievedEvent(2, "讲座")], profile)
+        self.assertEqual([e.event_id for e in ranked], [2, 1])
+
+    async def test_memory_corrections_supersede_history_without_relearning_on_recall(self) -> None:
+        memories = SqliteMemoryBackend(":memory:")
+        profiles = UserProfileStore(":memory:")
+        self.addCleanup(memories.close)
+        self.addCleanup(profiles.close)
+        guard = make_input_guard_node(memory_backend=memories, profile_store=profiles)
+        await _safe_retain_memories(memories, profiles, "u", "喜欢市集，不喜欢漫展，预算100元以内", "北京", "", [])
+        correction = "我不再喜欢市集，现在喜欢漫展，预算提高到300元"
+        preview = await guard({"user_id": "u", "user_input": correction})
+        self.assertFalse(preview["memories_text"] or preview["profile_summary"])
+        self.assertEqual(profiles.get_profile("u").max_budget, 100)
+        await _safe_retain_memories(memories, profiles, "u", correction, "北京", "", [])
+        saved = profiles.get_profile("u")
+        self.assertEqual(saved.max_budget, 300)
+        self.assertEqual(set(saved.preferred_genres), {"anime"})
+        self.assertEqual(set(saved.disliked_genres), {"market"})
+        for _ in range(2):
+            ctx = await guard({"user_id": "u", "user_input": "有什么活动？"})
+            self.assertEqual(ctx["profile_summary"], saved.to_context_summary())
+            self.assertIn("300", ctx["memories_text"])
+            self.assertNotIn("100", ctx["memories_text"])
+            self.assertNotIn("不喜欢漫展", ctx["memories_text"])
+            self.assertEqual(len(ctx["recalled_memories"]), 3)
+        self.assertEqual(profiles.get_profile("u"), saved)
+        self.assertEqual(len(await memories.list_memories("u")), 6)
+
+    async def test_budget_only_profile_filters_stale_recall_and_ranks_by_new_limit(self) -> None:
+        profiles = UserProfileStore(":memory:")
+        self.addCleanup(profiles.close)
+        old = MemoryItem("old", "u", "preference", "预算100元以内")
+        profiles.sync_from_memories("u", [old])
+        profile = profiles.sync_from_memories("u", [MemoryItem("new", "u", "preference", "预算300元以内")])
+        self.assertTrue(profile.has_signal)
+        self.assertFalse(profile.prefer_free)
+        self.assertEqual(profiles.context_for_turn("u", "有什么活动？", [old]), ("预算≤300元", []))
+        paid = RetrievedEvent(1, "讲座", price="200元", is_free=False)
+        apply_personalization([paid], profile)
+        self.assertGreater(paid.profile_affinity, 0.25)
+
     async def test_hybrid_reranker_agentic_rag_and_personalization(self) -> None:
         index_store = EventIndexStore(
             db_path=":memory:",
@@ -420,6 +482,86 @@ class Phase3RetrievalTests(unittest.IsolatedAsyncioTestCase):
         finally:
             index_store.close()
             profile_store.close()
+
+    async def test_event_feedback_reranks_once_before_top_k_and_undo_restores_order(self) -> None:
+        index = EventIndexStore(db_path=":memory:", embedding_provider=LocalHashEmbeddingProvider(dimension=256))
+        self.addCleanup(index.close)
+        profiles = UserProfileStore(db_path=":memory:")
+        self.addCleanup(profiles.close)
+        # Same name and date, different IDs. Only explicitly marked events may change.
+        await index.sync_events([{**BENCHMARK_EVENTS[0], "id": i} for i in (1, 2, 3)])
+        rag = AgenticRAGPipeline(HybridRetriever(index), HeuristicMultiFactorReranker(), profiles)
+        args = {"query": "当代艺术导览", "user_id": "alice", "top_k": 3}
+        original = await rag.search(**args)
+        first, second, last = original["items"]
+        marks = {str(first["id"]): "hidden", str(last["id"]): "want"}
+        for _ in range(2):
+            result = await rag.search(**args, event_feedback=marks)
+            self.assertEqual([it["id"] for it in result["items"]], [last["id"], second["id"]])
+            boosted = result["items"][0]
+            self.assertEqual(boosted["personalization_reasons"], ["已标记想去"])
+            self.assertAlmostEqual(boosted["scores"]["final"], min(1, last["scores"]["final"] + 0.1), places=3)
+            self.assertEqual(result["rag_trace"]["feedback_hidden"], 1)
+        one = await rag.search(**{**args, "top_k": 1}, event_feedback=marks)
+        self.assertEqual(one["items"][0]["id"], last["id"])
+        self.assertEqual((await rag.search(**args, event_feedback={}))["items"], original["items"])
+        self.assertFalse(profiles.get_profile("alice").has_signal)
+        self.assertEqual(profiles.get_profile("alice").interaction_count, 0)
+
+    async def test_hidden_event_cannot_reenter_via_itinerary_fallback(self) -> None:
+        index = EventIndexStore(db_path=":memory:", embedding_provider=LocalHashEmbeddingProvider(dimension=128))
+        self.addCleanup(index.close)
+        event = {**BENCHMARK_EVENTS[0], "start_date": "2026-12-19", "end_date": "2026-12-19"}
+        await index.sync_events([event])
+        rag = AgenticRAGPipeline(HybridRetriever(index), HeuristicMultiFactorReranker())
+        paths = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            paths.append(req.url.path)
+            return httpx.Response(200, json={"items": [event]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            tools = build_radar_tools(client=client, rag_pipeline=rag, reference_date=date(2026, 12, 18))
+            by_name = {tool.name: tool for tool in tools}
+            config = {"configurable": {"event_feedback": {"1001": "hidden"}}}
+            search = await by_name["semantic_search_events"].ainvoke({"query": "艺术导览"}, config=config)
+            self.assertEqual(json.loads(search)["items"], [])
+            self.assertNotIn("/api/events", paths)
+            plan = await by_name["plan_tot_itinerary"].ainvoke({"day": "sat"}, config=config)
+            self.assertIn("/api/events", paths)
+            self.assertFalse(json.loads(plan)["best_branch"])
+
+    async def test_event_feedback_checkpoint_owner_cache_and_structured_fallback(self) -> None:
+        cache = ReadOnlyToolCache()
+        marks = {"1001": "hidden"}
+        event = BENCHMARK_EVENTS[0]
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"items": [event]}))
+        async with httpx.AsyncClient(transport=transport) as client:
+            for owner, expected, cached in [(None, [], False), ("bob", [], True), ("alice", [1001], False)]:
+                llm = _FakeChatModel([
+                    AIMessage(content="", tool_calls=[{"id": "clarify", "name": "ask_user_clarification",
+                              "args": {"question": "看什么活动？"}}]),
+                    AIMessage(content="", tool_calls=[{"id": "find", "name": "semantic_search_events",
+                              "args": {"query": "当代艺术导览", "city": "北京"}}]),
+                    AIMessage(content="完成"),
+                ], AgentStructuredAnswer(summary="完成"))
+                cp = MemorySaver()
+                kwargs = dict(llm=llm, tools=build_radar_tools(client=client, user_id="alice"),
+                              checkpointer=cp, tool_cache=cache)
+                paused = await run_graph_sync(AgentChatRequest(
+                    message="推荐活动", context=AgentChatContext(userId="alice", eventFeedback=marks),
+                ), **kwargs)
+                self.assertEqual(paused.status, "interrupted")
+                resumed = await resume_graph_sync(AgentResumeRequest(
+                    run_id=paused.run_id, decision="clarify", custom_input="看展",
+                    context=AgentChatContext(userId=owner, eventFeedback={}) if owner else None,
+                ), **kwargs)
+                self.assertEqual(resumed.status, "completed")
+                self.assertTrue(resumed.trace[-1].ok, resumed.trace[-1])
+                self.assertEqual(resumed.trace[-1].cache_hit, cached)
+                checkpoint = await cp.aget({"configurable": {"thread_id": paused.run_id}})
+                obs = json.loads(checkpoint["channel_values"]["observations"][-1])
+                self.assertEqual([it["id"] for it in obs["items"]], expected)
 
     async def test_agent_integration_uses_semantic_rag_and_keeps_kv_cache_static(self) -> None:
         index_store = EventIndexStore(

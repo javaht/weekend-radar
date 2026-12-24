@@ -3,67 +3,88 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import date
 from typing import Any, Literal, Optional
 
 import httpx
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 
 from .errors import ToolExecutionError, request_with_retry
+from ..location import _strip_district_suffix
 from ..runtime.sandbox import run_sandboxed_python
-from ..runtime.tot_planner import plan_tot_itinerary_from_events, propose_branches_with_llm
+from ..runtime.tot_planner import (
+    itinerary_candidates,
+    plan_tot_itinerary_from_events,
+    propose_branches_with_llm,
+    public_itinerary_event,
+    ticket_total_upper_yuan,
+    weekend_slots,
+)
 
 logger = logging.getLogger(__name__)
 
 
-class SearchEventsInput(BaseModel):
-    city: str = Field(default="北京", description="城市名称，例如：北京、上海、深圳")
+class _EventInput(BaseModel):
+    city: str = Field(default="北京", description="目标城市名称，例如：北京、上海、深圳")
+    district: Optional[str] = Field(default=None, description="限定城区（如朝阳区），不指定则全城")
+    is_free: Optional[bool] = Field(default=None, description="true=只要免费，false=只要收费，不限则省略")
+    prefer_district: Optional[str] = Field(default=None, description="优先但不限于该城区")
+    prefer_free: bool = Field(default=False, description="优先免费，允许付费备选")
+
+
+class _SearchWindow(_EventInput):
+    day: Optional[Literal["sat", "sun"]] = Field(default=None, description="仅限本周六或周日；未指定则不限制日期")
+    max_budget: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False, description="单人单场门票上限（元）")
+
+
+class SearchEventsInput(_SearchWindow):
     keyword: Optional[str] = Field(default=None, description="搜索关键词，例如：漫展、市集、AI、摄影")
-    is_free: Optional[bool] = Field(default=None, description="是否只看免费活动")
-    district: Optional[str] = Field(default=None, description="城区名称，例如：朝阳、海淀、南山")
     category: Optional[str] = Field(default=None, description="活动大类，如 exhibition / salon / expo")
     price_tier: Optional[str] = Field(default=None, description="价格档位过滤")
     limit: int = Field(default=8, ge=1, le=15, description="返回数量上限，建议 5-10")
 
 
-class SemanticSearchEventsInput(BaseModel):
+class SemanticSearchEventsInput(_SearchWindow):
     query: str = Field(
         ...,
         description="自然语言语义检索需求，例如：雨天安静文艺看展、适合拍照打卡的小众市集、AI开发者线下交流",
     )
-    city: str = Field(default="北京", description="城市名称，例如：北京、上海、深圳")
-    district: Optional[str] = Field(default=None, description="可选城区过滤，例如：朝阳区、海淀区")
-    is_free: Optional[bool] = Field(default=None, description="是否只看免费活动")
     limit: int = Field(default=6, ge=1, le=12, description="返回数量上限，建议 4-8")
 
 
-class CityOverviewInput(BaseModel):
-    city: str = Field(default="北京", description="城市名称，例如：北京、深圳")
+class CityOverviewInput(_SearchWindow):
+    """筛选仅影响样例活动，不改变全市统计。"""
 
 
 class WeekendWeatherInput(BaseModel):
     city: str = Field(default="北京", description="城市名称，例如：北京、深圳")
 
 
-class PlanWeekendComboInput(BaseModel):
-    city: str = Field(default="北京", description="城市名称")
+class _ItineraryInput(_EventInput):
     day: Literal["auto", "sat", "sun"] = Field(
-        default="auto", description="排期日期：auto=自动、sat=周六、sun=周日"
+        default="auto", description="本周末排期：auto=自动，sat=仅周六，sun=仅周日。指定日期时只安排这一天"
     )
-    district: Optional[str] = Field(default=None, description="优先城区，不指定则自动同区优先")
+    period: Optional[Literal["上午", "下午"]] = Field(default=None, description="限定建议出行时段，非活动开场时间")
+    ticket_limit: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False, description="每人每场门票上限（元），非全程总额")
+    max_budget: Optional[float] = Field(
+        default=None, ge=0, allow_inf_nan=False,
+        description="每人全程门票总预算上限（元），不含餐饮交通；区间取最高价，排除价格上限未知的活动",
+    )
+
+
+class PlanWeekendComboInput(_ItineraryInput):
     genre: Optional[str] = Field(default=None, description="偏好品类标签，不指定则综合推荐")
 
 
-class PlanToTItineraryInput(BaseModel):
-    city: str = Field(default="北京", description="目标城市名称，例如：北京、上海、深圳")
+class PlanToTItineraryInput(_ItineraryInput):
     days: int = Field(
         default=1,
         ge=1,
         le=3,
-        description="规划天数：1=半日/单日（周六），2=周六+周日，3=周五晚+周六+周日",
+        description="day=auto 时：1=半日/单日，2=周六+周日，3=周五晚+周六+周日",
     )
-    district: Optional[str] = Field(default=None, description="优先城区，不指定则自动同区优先")
-    is_free: Optional[bool] = Field(default=None, description="是否偏好免费活动")
     prefer_indoor: bool = Field(default=False, description="是否优先室内活动（如雨雪/寒冷天气）")
     theme: Optional[str] = Field(default=None, description="可选主题偏好，如：看展、市集、AI沙龙、亲子")
 
@@ -149,6 +170,15 @@ class AskUserClarificationInput(BaseModel):
     )
 
 
+def _event_feedback(config: RunnableConfig) -> dict[str, str]:
+    return config.get("configurable", {}).get("event_feedback") or {}
+
+
+def _visible_events(items: list[dict[str, Any]], config: RunnableConfig) -> list[dict[str, Any]]:
+    feedback = _event_feedback(config)
+    return [ev for ev in items if feedback.get(str(ev.get("id") or ev.get("event_id"))) != "hidden"]
+
+
 def _compact_event(item: dict[str, Any]) -> dict[str, Any]:
     start_d = str(item.get("start_date") or "")
     end_d = str(item.get("end_date") or "")
@@ -163,6 +193,7 @@ def _compact_event(item: dict[str, Any]) -> dict[str, Any]:
         "is_free": item.get("is_free"),
         "category": item.get("category") or "",
         "genre": item.get("genre") or "",
+        "genre_label": item.get("genre_label") or "",
         "deadline": item.get("deadline") or "",
         "url": item.get("url") or "",
         "ai_comment": item.get("ai_comment") or "",
@@ -319,6 +350,7 @@ def build_radar_tools(
     user_id: str = "default",
     circuit_breaker: Optional[Any] = None,
     planner_llm: Optional[Any] = None,
+    reference_date: Optional[date] = None,
 ) -> list[BaseTool]:
     """Build LangChain @tool functions backed by the local Weekend Radar HTTP API.
 
@@ -365,20 +397,44 @@ def build_radar_tools(
             circuit_breaker=circuit_breaker,
         )
 
+    def _search_items(
+        items: list[dict[str, Any]], *, city: str, district: Optional[str], is_free: Optional[bool],
+        day: Optional[str], max_budget: Optional[float], prefer_district: Optional[str], prefer_free: bool,
+    ) -> list[dict[str, Any]]:
+        # Recheck even when semantic recall relaxed its filters. Preserve relevance order on ties.
+        if not (day or district or is_free is not None or max_budget is not None or prefer_district or prefer_free):
+            return items
+        matches = itinerary_candidates(
+            items, weekend_slots(1, day, reference_date) if day else None,
+            city=city, district=district, is_free=is_free, max_budget=max_budget,
+        )
+        if prefer_district or prefer_free:
+            area = _strip_district_suffix(prefer_district or "")
+            matches.sort(key=lambda pair: (
+                bool(area and _strip_district_suffix(pair[1]["district"]) == area)
+                + bool(prefer_free and pair[1]["is_free"])
+            ), reverse=True)
+        return [item for item, _ in matches]
+
     @tool(args_schema=SearchEventsInput)
     async def search_events(
+        config: RunnableConfig,
         city: str = "北京",
         keyword: Optional[str] = None,
         is_free: Optional[bool] = None,
         district: Optional[str] = None,
         category: Optional[str] = None,
         price_tier: Optional[str] = None,
+        day: Optional[str] = None,
+        max_budget: Optional[float] = None,
+        prefer_district: Optional[str] = None,
+        prefer_free: bool = False,
         limit: int = 8,
     ) -> str:
         """按城市、关键词、免费标记、城区或品类检索活跃的周末活动列表。"""
         params = _events_query_params(
             city,
-            limit=max(1, min(int(limit), 15)),
+            limit=60 if day or max_budget is not None or prefer_district or prefer_free else limit,
             keyword=keyword,
             is_free=is_free,
             district=district,
@@ -391,26 +447,41 @@ def build_radar_tools(
         except ToolExecutionError as err:
             return err.to_json()
 
-        items = [_compact_event(x) for x in (data.get("items") or [])]
+        matched = _search_items(
+            _visible_events(data.get("items") or [], config), city=city, district=district, is_free=is_free,
+            day=day, max_budget=max_budget, prefer_district=prefer_district, prefer_free=prefer_free,
+        )
+        items = [_compact_event(x) for x in matched[:limit]]
         return _dump_json(
             {
                 "ok": True,
                 "city": city,
-                "total": data.get("total", len(items)),
+                "total": len(matched) if day or max_budget is not None else data.get("total", len(matched)),
                 "returned": len(items),
                 "items": items,
             }
         )
 
     @tool(args_schema=CityOverviewInput)
-    async def get_city_overview(city: str = "北京") -> str:
-        """获取指定城市的活动概览，包括活跃总量、各周末场次分组、临近截止活动和城区分布。"""
+    async def get_city_overview(
+        config: RunnableConfig, city: str = "北京", district: Optional[str] = None,
+        is_free: Optional[bool] = None, day: Optional[str] = None, max_budget: Optional[float] = None,
+        prefer_district: Optional[str] = None, prefer_free: bool = False,
+    ) -> str:
+        """获取城市活跃总量、周末分组、临近截止活动与城区分布。条件只筛选推荐样例，不改变全市统计。"""
         try:
             data = await _request(
                 "GET", "/api/events/grouped", tool_name="get_city_overview", params={"city": city}
             )
         except ToolExecutionError as err:
             return err.to_json()
+
+        def samples(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+            selected = _search_items(
+                _visible_events(rows, config), city=city, district=district, is_free=is_free,
+                day=day, max_budget=max_budget, prefer_district=prefer_district, prefer_free=prefer_free,
+            )
+            return [_compact_event(item) for item in selected[:limit]]
 
         weekends = []
         for wk in (data.get("weekends") or [])[:3]:
@@ -421,11 +492,11 @@ def build_radar_tools(
                     "dates": wk.get("dates") or [],
                     "count": wk.get("count", 0),
                     "weather_summary": tw.get("summary", "") if isinstance(tw, dict) else "",
-                    "sample_items": [_compact_event(x) for x in (wk.get("items") or [])[:4]],
+                    "sample_items": samples(wk.get("items") or [], 4),
                 }
             )
 
-        urgent = [_compact_event(x) for x in (data.get("urgent") or [])[:5]]
+        urgent = samples(data.get("urgent") or [], 5)
         return _dump_json(
             {
                 "ok": True,
@@ -468,15 +539,22 @@ def build_radar_tools(
 
     @tool(args_schema=PlanWeekendComboInput)
     async def plan_weekend_combo(
+        config: RunnableConfig,
         city: str = "北京",
         day: Literal["auto", "sat", "sun"] = "auto",
         district: Optional[str] = None,
         genre: Optional[str] = None,
+        period: Optional[Literal["上午", "下午"]] = None,
+        ticket_limit: Optional[float] = None,
+        prefer_district: Optional[str] = None,
+        prefer_free: bool = False,
+        is_free: Optional[bool] = None,
+        max_budget: Optional[float] = None,
     ) -> str:
         """为指定城市规划同区顺路的周末半日/一日活动组合行程，包含时间段、场馆、预算和天气提示。"""
         body: dict[str, Any] = {"city": city, "day": day}
-        if district:
-            body["district"] = district
+        if district or prefer_district:
+            body["district"] = district or prefer_district
         if genre:
             body["genre"] = genre
 
@@ -487,33 +565,78 @@ def build_radar_tools(
         except ToolExecutionError as err:
             return err.to_json()
 
-        items = []
-        for it in (data.get("items") or [])[:5]:
-            sd = str(it.get("start_date") or "")
-            ed = str(it.get("end_date") or "")
-            items.append(
+        # Rust treats district as a preference, has no fee filters and can
+        # return Sunday for an elapsed Saturday. Only keep an intact, valid combo.
+        raw_items = data.get("items") or []
+        chosen_day = data.get("day") or day
+        slots = weekend_slots(1, chosen_day if day == "auto" else day, reference_date)
+        matches = itinerary_candidates(
+            _visible_events(raw_items, config), slots, city=city, district=district, is_free=is_free,
+            max_budget=max_budget, ticket_limit=ticket_limit,
+        )
+        scheduled = next(
+            (d for d, _ in slots if all(ev["start_date"] <= d <= ev["end_date"] for _, ev in matches)),
+            None,
+        )
+        total = ticket_total_upper_yuan([ev for _, ev in matches])
+        weather = data.get("weather_summary", "")
+        if (
+            matches and len(matches) == len(raw_items) and scheduled
+            and (not period or all(period in str(raw.get("slot")) for raw, _ in matches))
+            and (not prefer_free or total == 0)
+            and (day == "auto" or chosen_day == day) and data.get("city", city) == city
+            and (max_budget is None or (total is not None and total <= max_budget))
+        ):
+            items = [
                 {
-                    "slot": it.get("slot") or "",
-                    "name": it.get("name") or "",
-                    "date": sd if not ed or ed == sd else f"{sd}~{ed}",
-                    "district": it.get("district") or "",
-                    "venue": it.get("venue") or "",
-                    "price": it.get("price") or "",
-                    "genre_label": it.get("genre_label") or "",
-                    "indoor": it.get("indoor"),
-                    "url": it.get("url") or "",
+                    **public_itinerary_event(ev),
+                    "slot": raw.get("slot", ""),
+                    "scheduled_date": scheduled,
+                    "genre_label": raw.get("genre_label", ""),
+                    "indoor": raw.get("indoor"),
                 }
+                for raw, ev in matches
+            ]
+            date_label = data.get("date_label") or scheduled
+            district_note = data.get("district_note", "")
+            budget_hint = data.get("budget_hint", "")
+        else:
+            params = _events_query_params(city, limit=60, district=district, is_free=is_free)
+            try:
+                source = await _request("GET", "/api/events", tool_name="plan_weekend_combo", params=params)
+            except ToolExecutionError as err:
+                return err.to_json()
+            events = _visible_events(source.get("items") or [], config)
+            if genre and genre != "ALL":
+                events = [ev for ev in events if ev.get("genre") == genre]
+            plan = plan_tot_itinerary_from_events(
+                events, city=city, day=day, today=reference_date, district=district,
+                is_free=is_free, max_budget=max_budget, ticket_limit=ticket_limit, period=period,
+                prefer_free=prefer_free, prefer_district=prefer_district or "",
+                weather_summary=weather, graph_store=getattr(rag_pipeline, "graph_store", None),
             )
+            best = plan["best_branch"]
+            if not best:
+                return _dump_json({"ok": False, "city": city, "items": [],
+                                   "error_code": plan["error_code"], "error": plan["error"]})
+            items = best["slots"]
+            date_label = items[0]["scheduled_date"]
+            district_note = " → ".join(dict.fromkeys(it["district"] for it in items if it["district"]))
+            total = best["ticket_total_upper_yuan"]
+            budget_hint = ""
 
+        if not budget_hint or max_budget is not None:
+            budget_hint = "票价待核实" if total is None else f"人均全程门票不超过 ¥{total:.2f}"
         return _dump_json(
             {
                 "ok": True,
-                "city": data.get("city", city),
-                "date_label": data.get("date_label", ""),
-                "district_note": data.get("district_note", ""),
-                "weather_summary": data.get("weather_summary", ""),
+                "city": city,
+                "ticket_total_upper_yuan": total,
+                "date_label": date_label,
+                "district_note": district_note,
+                "weather_summary": weather,
                 "weather_tip": data.get("weather_tip", ""),
-                "budget_hint": data.get("budget_hint", ""),
+                "budget_hint": budget_hint,
                 "items": items,
             }
         )
@@ -599,10 +722,15 @@ def build_radar_tools(
 
     @tool(args_schema=SemanticSearchEventsInput)
     async def semantic_search_events(
+        config: RunnableConfig,
         query: str,
         city: str = "北京",
         district: Optional[str] = None,
         is_free: Optional[bool] = None,
+        day: Optional[str] = None,
+        max_budget: Optional[float] = None,
+        prefer_district: Optional[str] = None,
+        prefer_free: bool = False,
         limit: int = 6,
     ) -> str:
         """【Agentic RAG 语义混合检索】结合向量检索、BM25 混合召回、重排与用户画像个性化，理解口语化/模糊/氛围类活动诉求（如“雨天安静文艺去处”“适合拍照打卡”“符合我偏好的周末活动”）。"""
@@ -612,6 +740,7 @@ def build_radar_tools(
             else None
         )
         fallback_reason = "index_empty"
+        candidate_limit = max(limit * 3, 18) if day or max_budget is not None or prefer_district or prefer_free else limit
         if index_store is not None and index_store.count_docs() > 0:
             await _ensure_index_fresh(index_store)
             try:
@@ -621,9 +750,19 @@ def build_radar_tools(
                     district=district,
                     is_free=is_free,
                     user_id=user_id,
-                    top_k=max(1, min(int(limit), 12)),
+                    event_feedback=_event_feedback(config),
+                    top_k=candidate_limit,
                     use_personalization=True,
                 )
+                matched = _search_items(
+                    res.get("items") or [], city=city, district=district, is_free=is_free,
+                    day=day, max_budget=max_budget, prefer_district=prefer_district, prefer_free=prefer_free,
+                )
+                res["items"] = matched[:limit]
+                res["returned"] = len(res["items"])
+                trace = res.get("rag_trace") or {}
+                if trace.get("relaxed_filters"):
+                    trace["constraint_note"] = "已重新核对硬条件，仅保留匹配活动。" if matched else "放宽召回后仍没有符合全部硬条件的活动。"
                 return _dump_json(res)
             except Exception as exc:
                 fallback_reason = "rag_error"
@@ -632,7 +771,7 @@ def build_radar_tools(
         # 索引未就绪或检索异常时自动回退至结构化接口
         params = _events_query_params(
             city,
-            limit=max(1, min(int(limit), 12)),
+            limit=candidate_limit,
             keyword=query,
             district=district,
             is_free=is_free,
@@ -644,13 +783,17 @@ def build_radar_tools(
         except ToolExecutionError as err:
             return err.to_json()
 
-        items = [_compact_event(x) for x in (data.get("items") or [])]
+        matched = _search_items(
+            _visible_events(data.get("items") or [], config), city=city, district=district, is_free=is_free,
+            day=day, max_budget=max_budget, prefer_district=prefer_district, prefer_free=prefer_free,
+        )
+        items = [_compact_event(x) for x in matched[:limit]]
         return _dump_json(
             {
                 "ok": True,
                 "city": city,
                 "query": query,
-                "total": data.get("total", len(items)),
+                "total": len(matched) if day or max_budget is not None else data.get("total", len(matched)),
                 "returned": len(items),
                 "items": items,
                 "rag_trace": {
@@ -663,14 +806,21 @@ def build_radar_tools(
 
     @tool(args_schema=PlanToTItineraryInput)
     async def plan_tot_itinerary(
+        config: RunnableConfig,
         city: str = "北京",
         days: int = 1,
+        day: Literal["auto", "sat", "sun"] = "auto",
         district: Optional[str] = None,
         is_free: Optional[bool] = None,
+        max_budget: Optional[float] = None,
+        period: Optional[Literal["上午", "下午"]] = None,
+        ticket_limit: Optional[float] = None,
+        prefer_district: Optional[str] = None,
+        prefer_free: bool = False,
         prefer_indoor: bool = False,
         theme: Optional[str] = None,
     ) -> str:
-        """【Plan-and-Execute + 轻量 ToT 束搜索】展开多条周末行程候选路径（同区极近顺路 / 全室内避雨 / 高性价比多元），结合天气与 GraphRAG 顺路边评分剪枝，输出最优方案与备选对比。"""
+        """结合日期、预算、天气与同区关联对比多条周末行程。时段为建议排期，不代表实际开场时间；同区不保证路程短。"""
         weather_summary = ""
         try:
             w_data = await _request(
@@ -681,6 +831,13 @@ def build_radar_tools(
                 weather_summary = str(tw.get("summary") or "")
         except ToolExecutionError as exc:
             logger.warning("行程规划取天气失败，按无天气约束继续规划：%s", exc)
+
+        def eligible(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            matches = itinerary_candidates(
+                items, weekend_slots(days, day, reference_date, period), city=city, district=district,
+                is_free=is_free, max_budget=max_budget, ticket_limit=ticket_limit,
+            )
+            return [raw for raw, _ in matches]
 
         events: list[dict[str, Any]] = []
         graph_store = getattr(rag_pipeline, "graph_store", None) if rag_pipeline is not None else None
@@ -698,10 +855,11 @@ def build_radar_tools(
                     district=district,
                     is_free=is_free,
                     user_id=user_id,
+                    event_feedback=_event_feedback(config),
                     top_k=18,
                     use_personalization=True,
                 )
-                events = list(rag_res.get("items") or [])
+                events = eligible(rag_res.get("items") or [])
             except Exception as exc:
                 logger.warning("行程规划检索失败，回退到结构化接口：%s", exc, exc_info=True)
 
@@ -713,7 +871,7 @@ def build_radar_tools(
                 ev_data = await _request(
                     "GET", "/api/events", tool_name="plan_tot_itinerary", params=params
                 )
-                events = list(ev_data.get("items") or [])
+                events = eligible(_visible_events(ev_data.get("items") or [], config))
             except ToolExecutionError as err:
                 return err.to_json()
 
@@ -734,8 +892,15 @@ def build_radar_tools(
             events,
             city=city,
             days=days,
-            prefer_district=district or "",
-            prefer_free=bool(is_free is True),
+            day=day,
+            today=reference_date,
+            district=district,
+            is_free=is_free,
+            max_budget=max_budget,
+            ticket_limit=ticket_limit,
+            period=period,
+            prefer_district=district or prefer_district or "",
+            prefer_free=is_free is True or prefer_free,
             prefer_indoor=prefer_indoor,
             weather_summary=weather_summary,
             graph_store=graph_store,

@@ -185,6 +185,7 @@ async def run_graph_stream(
         "run_id": run_id,
         "trace_id": tracer.trace_id,
         "user_id": user_id,
+        "event_feedback": req.context.eventFeedback,
         "user_role": eff_role,
         "city": city,
         "active_tab": (req.context.activeTab or "intel").strip() or "intel",
@@ -322,7 +323,14 @@ async def resume_graph_stream(
         yield {"type": "done"}
         return
 
+    # Old clients omit context; only the checkpoint owner can replace (including clear) the snapshot.
+    ctx = resume_req.context
+    refresh_feedback = (
+        ctx is not None and ctx.userId == tracer.user_id and ctx.city == tracer.city
+        and "eventFeedback" in ctx.model_fields_set
+    )
     cmd = Command(
+        update={"event_feedback": ctx.eventFeedback} if refresh_feedback else None,
         resume={
             "decision": resume_req.decision,
             "edited_args": resume_req.edited_args,
@@ -567,6 +575,8 @@ async def get_graph_run_state(checkpointer: Any, run_id: str) -> Optional[dict[s
         "user_input": str(values.get("user_input") or ""),
         "interrupt": interrupts[0] if interrupts else values.get("interrupt_payload"),
         "trace": list(values.get("trace") or []),
+        "reasoning_mode": values.get("reasoning_mode") or "direct",
+        "execution_plan": list(values.get("execution_plan") or []),
         "answer": values.get("answer"),
     }
 

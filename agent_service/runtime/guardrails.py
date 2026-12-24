@@ -5,9 +5,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from .loop_controls import hash_tool_call, iter_observation_events
+from .loop_controls import hash_tool_call, iter_observation_events, observation_event_id
 from .rbac import check_tool_permission, normalize_role
-from ..schemas import AgentStructuredAnswer, PolicyAction, RiskLevel
+from ..schemas import AgentStructuredAnswer, PolicyAction, RecommendedEvent, RiskLevel
 
 MAX_INPUT_CHARS = 2000
 
@@ -306,46 +306,51 @@ def redact_secrets(text: str) -> tuple[str, bool]:
     return cleaned, redacted
 
 
-def _collect_grounded_names(observations: list[str]) -> set[str]:
-    names: set[str] = set()
+def _observed_cards(observations: list[str]) -> list[RecommendedEvent]:
+    cards: list[RecommendedEvent] = []
     for raw in observations:
         try:
             data = json.loads(raw)
-        except Exception:
+        except (TypeError, ValueError):
             continue
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or data.get("ok") is False:
             continue
         for item in iter_observation_events(data):
-            name = str(item.get("name") or "").strip().lower()
-            if name:
-                names.add(name)
-    return names
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            cards.append(RecommendedEvent(
+                event_id=observation_event_id(item), name=name, reason="",
+                date=str(item.get("date") or "").strip(),
+                district=str(item.get("district") or "").strip(),
+                venue=str(item.get("venue") or "").strip(),
+                price=str(item.get("price") or item.get("price_text") or (
+                    "免费" if item.get("is_free") is True else ""
+                )).strip(),
+                url=str(item.get("url") or "").strip(),
+            ))
+    return cards
 
 
-def _is_grounded_name(norm_name: str, grounded_names: set[str]) -> bool:
-    """Whether a recommended name matches an observed event name.
+def _match_card(rec: RecommendedEvent, cards: list[RecommendedEvent]) -> Optional[RecommendedEvent]:
+    # Never fall back to a title when the model supplied an unknown or conflicting ID.
+    name = rec.name.strip().casefold()
+    if rec.event_id is not None:
+        card = next((c for c in reversed(cards) if c.event_id == rec.event_id), None)
+        if card is None or (name and card.name.casefold() != name):
+            return None
+        return card
 
-    Bidirectional substring matching let two classes of hallucination through: a made-up
-    name that merely *contains* an observed one ("当代艺术" for "当代艺术展"), and any name
-    containing a very short observed name ("虚构的展" for "展"). So:
-
-    - the recommended name must equal the observed one, or be a near-complete prefix/suffix
-      of it (>= 80% of the longer string), which tolerates the model trimming a title
-      without accepting arbitrary substrings;
-    - an observed name shorter than 4 characters only matches exactly, since a 1-3
-      character token carries too little signal to ground anything.
-    """
-    if not norm_name:
-        return False
-    for g in grounded_names:
-        if norm_name == g:
-            return True
-        shorter, longer = sorted((norm_name, g), key=len)
-        if len(shorter) < 4:
-            continue
-        if shorter in longer and len(shorter) / len(longer) >= 0.8:
-            return True
-    return False
+    matches = [c for c in cards if c.name.casefold() == name]
+    if not matches:
+        return None
+    # Alternate routes can repeat just the title of a full observation.
+    full = [c for c in matches if c.event_id or c.date or c.district or c.venue or c.price or c.url]
+    matches = full or matches
+    card = matches[-1]
+    if any(c.event_id != card.event_id or (card.event_id is None and c != card) for c in matches):
+        return None
+    return card
 
 
 def sanitize_structured_answer(
@@ -367,45 +372,38 @@ def sanitize_structured_answer(
         weather_tip, r2 = redact_secrets(weather_tip)
         any_redacted = any_redacted or r2
 
-    combined_obs = "\n".join(observations)
-    grounded_names = _collect_grounded_names(observations)
-
+    cards = _observed_cards(observations)
     cleared_urls = 0
     stripped_recs = 0
     safe_recs = []
-
+    seen: set[int | str] = set()
     for rec in answer.recommendations:
-        name_clean, r_name = redact_secrets(rec.name)
-        reason_clean, r_reason = redact_secrets(rec.reason)
-        venue_clean, r_venue = redact_secrets(rec.venue)
-        price_clean, r_price = redact_secrets(rec.price)
-        date_clean, r_date = redact_secrets(rec.date)
-        district_clean, r_dist = redact_secrets(rec.district)
-        any_redacted = any_redacted or r_name or r_reason or r_venue or r_price or r_date or r_dist
-
-        norm_name = name_clean.strip().lower()
-        if not _is_grounded_name(norm_name, grounded_names):
+        card = _match_card(rec, cards)
+        if card is None:
             stripped_recs += 1
             continue
+        key = card.event_id or card.name.casefold()
+        if key in seen or len(safe_recs) >= 4:
+            continue
+        seen.add(key)
 
-        rec_url = (rec.url or "").strip()
-        if observations and rec_url and rec_url not in combined_obs:
-            rec_url = ""
-            cleared_urls += 1
-
-        safe_recs.append(
-            rec.model_copy(
-                update={
-                    "name": name_clean,
-                    "reason": reason_clean,
-                    "venue": venue_clean,
-                    "price": price_clean,
-                    "date": date_clean,
-                    "district": district_clean,
-                    "url": rec_url,
-                }
-            )
+        # Rebuild from one observation, never combine factual fields from the model or other hits.
+        fields = card.model_dump()
+        # A legacy answer with mixed records can repeat the wrong venue or price in its reason.
+        conflicting = any(
+            getattr(rec, key) and getattr(rec, key).strip() != fields[key]
+            for key in ("date", "district", "venue", "price", "url")
         )
+        fields["reason"] = "" if conflicting else rec.reason
+        for field, value in fields.items():
+            if isinstance(value, str):
+                fields[field], redacted = redact_secrets(value)
+                any_redacted |= redacted
+        if fields["url"] != card.url or not re.match(r"^https?://[^/\s]+", card.url, re.I):
+            fields["url"] = ""
+        if rec.url and rec.url.strip() != fields["url"]:
+            cleared_urls += 1
+        safe_recs.append(RecommendedEvent(**fields))
 
     clean_followups: list[str] = []
     for q in answer.follow_up_questions:

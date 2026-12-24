@@ -16,7 +16,10 @@ from langgraph.checkpoint.memory import MemorySaver
 from agent_service.a2a import A2AClient, A2ATaskStore, WeekendRadarA2AServer
 from agent_service.graph import (
     get_graph_mermaid,
+    get_graph_run_state,
+    resume_graph_stream,
     resume_graph_sync,
+    run_graph_stream,
     run_graph_sync,
 )
 from agent_service.graph.multi_agent import (
@@ -454,6 +457,10 @@ class TestMultiAgentAndPlanMode(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r3.status, "completed")
         self.assertEqual(r3.answer.summary, "已按计划完成推荐")
         self.assertEqual(llm.calls, 1)
+        approved = (await get_graph_run_state(cp, r1.run_id))["execution_plan"]
+        self.assertEqual(approved[0]["status"], "done")  # revision applied
+        self.assertEqual({s["status"] for s in approved if s["tool"]}, {"skipped"})
+        self.assertEqual(approved[-1]["status"], "done")
 
         # 4) Cancel flow exits cleanly without invoking LLM
         llm_cancel = _ScriptedMultiAgentLLM(
@@ -470,6 +477,87 @@ class TestMultiAgentAndPlanMode(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c2.status, "completed")
         self.assertEqual(c2.stop_reason, "plan_cancelled")
         self.assertEqual(llm_cancel.calls, 0)
+        cancelled = (await get_graph_run_state(cp, c1.run_id))["execution_plan"]
+        self.assertEqual({s["status"] for s in cancelled}, {"cancelled"})
+
+    async def test_plan_progress_tracks_separate_write_approvals(self) -> None:
+        cp = MemorySaver()
+        llm = _ScriptedMultiAgentLLM(
+            steps=[
+                AIMessage(content="", tool_calls=[
+                    {"id": "crawl", "name": "trigger_city_crawl", "args": {"city": "北京", "dry_run": True}},
+                    {"id": "digest", "name": "send_weekend_digest", "args": {"city": "北京", "dry_run": True}},
+                ]),
+                AIMessage(content="仅推送试跑。"),
+            ],
+            answer=AgentStructuredAnswer(summary="仅推送试跑。"),
+        )
+        requests = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            requests.append(request.url.path)
+            return httpx.Response(200, json={"ok": True, "dry_run": True})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            tools = build_radar_tools(client=client)
+            review = await run_graph_sync(
+                AgentChatRequest(message="/plan 试跑北京采集并推送精选"), llm, tools, cp
+            )
+            first = await resume_graph_sync(
+                AgentResumeRequest(run_id=review.run_id, decision="approve_plan"), llm, tools, cp
+            )
+            self.assertEqual(first.interrupt.tool_name, "trigger_city_crawl")
+            paused = (await get_graph_run_state(cp, review.run_id))["execution_plan"]
+            self.assertEqual([s["status"] for s in paused], ["pending", "awaiting_approval", "pending", "pending"])
+            second = await resume_graph_sync(
+                AgentResumeRequest(run_id=review.run_id, decision="reject"), llm, tools, cp
+            )
+            self.assertEqual(second.interrupt.tool_name, "send_weekend_digest")
+            events = [ev async for ev in resume_graph_stream(
+                AgentResumeRequest(run_id=review.run_id, decision="approve"), llm, tools, cp
+            )]
+        self.assertEqual(requests, ["/api/radar/digest"])
+        plans = [[s["status"] for s in ev["steps"]] for ev in events if ev["type"] == "plan"]
+        self.assertIn(["pending", "rejected", "running", "pending"], plans)
+        answer = next(ev for ev in events if ev["type"] == "answer")
+        self.assertEqual([s["status"] for s in answer["execution_plan"]], ["skipped", "rejected", "done", "done"])
+
+    async def test_automatic_plan_tracks_tool_failure_and_budget_fallback(self) -> None:
+        llm = _ScriptedMultiAgentLLM(
+            steps=[AIMessage(content="", tool_calls=[{"id": "search", "name": "search_events", "args": {}}])],
+            answer=AgentStructuredAnswer(summary="预算耗尽，不应调用合成。"),
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(400))) as client:
+            events = [ev async for ev in run_graph_stream(
+                AgentChatRequest(message="北京免费室内展览有哪些？"), llm, build_radar_tools(client=client),
+                MemorySaver(), token_budget=1,
+            )]
+        plans = [[s["status"] for s in ev["steps"]] for ev in events if ev["type"] == "plan"]
+        self.assertIn(["done", "running", "pending"], plans)
+        self.assertIn(["done", "failed", "pending"], plans)
+        answer = next(ev for ev in events if ev["type"] == "answer")
+        self.assertEqual(answer["stop_reason"], "token_budget_exceeded")
+        self.assertEqual([s["status"] for s in answer["execution_plan"]], ["done", "failed", "partial"])
+
+    async def test_automatic_plan_distinguishes_policy_denial_from_skipped_search(self) -> None:
+        llm = _ScriptedMultiAgentLLM(
+            steps=[
+                AIMessage(content="", tool_calls=[
+                    {"id": "weather", "name": "get_weekend_weather", "args": {"city": "北京"}},
+                    {"id": "route", "name": "plan_tot_itinerary", "args": {"city": "北京"}},
+                ]),
+                AIMessage(content="仅查到天气。"),
+            ],
+            answer=AgentStructuredAnswer(summary="仅查到天气。"),
+        )
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"this_weekend": {"summary": "晴"}}))
+        async with httpx.AsyncClient(transport=transport) as client:
+            events = [ev async for ev in run_graph_stream(
+                AgentChatRequest(message="规划北京周六行程"), llm, build_radar_tools(client=client),
+                MemorySaver(), max_tool_calls=1,
+            )]
+        answer = next(ev for ev in events if ev["type"] == "answer")
+        self.assertEqual([s["status"] for s in answer["execution_plan"]], ["done", "skipped", "blocked", "done"])
 
     async def test_slash_plan_prefix_activates_plan_mode_and_strips_prefix(self) -> None:
         tools = build_radar_tools("http://127.0.0.1:8000")
@@ -487,7 +575,6 @@ class TestMultiAgentAndPlanMode(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r1.interrupt.kind, "plan_approval")
         self.assertEqual(llm.calls, 0)
         # Ensure cleaned user_input has no leading /plan prefix in checkpoint
-        from agent_service.graph import get_graph_run_state
         st = await get_graph_run_state(cp, r1.run_id)
         self.assertEqual(st["user_input"], "帮我规划北京两日行程")
 

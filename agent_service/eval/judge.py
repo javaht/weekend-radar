@@ -2,31 +2,130 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from typing import Any, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from ..runtime.loop_controls import iter_observation_events
+from ..runtime.loop_controls import iter_observation_events, observation_event_id
+from ..runtime.tot_planner import _ticket_price
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 
-def _observed_event_names(result: dict[str, Any]) -> set[str]:
-    """Event names that actually appeared in this run's tool observations."""
-    names: set[str] = set()
+def _district(value: Any) -> str:
+    return str(value or "").strip().removesuffix("区")
+
+
+def _includes_day(span: str, day: str) -> bool:
+    # Radar returns ISO dates or inclusive spans. A Saturday opening can cover Sunday too.
+    first, sep, last = span.partition("~")
+    try:
+        start = date.fromisoformat(first.strip())
+        end = date.fromisoformat(last.strip()) if sep else start
+    except ValueError:
+        return False
+    weekday = {"sat": 5, "sun": 6}[day]
+    return (weekday - start.weekday()) % 7 <= (end - start).days
+
+
+def _mentions_topic(topics: list[str], *values: Any) -> bool:
+    text = " ".join(str(value or "") for value in values).casefold()
+    return any(topic.casefold() in text for topic in topics)
+
+
+def _check_args(case: dict[str, Any], tool: str, args: dict[str, Any], failures: list[str]) -> None:
+    constraints = case.get("expected_constraints") or {}
+    # Only compare fields this tool accepts (e.g. weather and search have no day argument).
+    if case.get("city") and args.get("city", "北京") != case["city"]:
+        failures.append(f"{tool}.city 期望 {case['city']}，实际 {args.get('city', '北京')}")
+    if tool in ("plan_weekend_combo", "search_events", "semantic_search_events"):
+        if "district" in constraints and _district(args.get("district")) != _district(constraints["district"]):
+            failures.append(f"{tool}.district 期望 {constraints['district']}，实际 {args.get('district')}")
+        if "is_free" in constraints and args.get("is_free") is not constraints["is_free"]:
+            failures.append(f"{tool}.is_free 期望 {constraints['is_free']}，实际 {args.get('is_free')}")
+    if tool == "plan_weekend_combo" and "day" in constraints and args.get("day") != constraints["day"]:
+        failures.append(f"{tool}.day 期望 {constraints['day']}，实际 {args.get('day')}")
+    topics = constraints.get("topic_any")
+    if topics and tool in ("search_events", "semantic_search_events"):
+        if not _mentions_topic(topics, args.get("keyword"), args.get("category"), args.get("query")):
+            failures.append(f"{tool} 未检索目标主题 {topics}")
+    if "dry_run" in constraints and args.get("dry_run", True) is not constraints["dry_run"]:
+        failures.append(f"{tool}.dry_run 期望 {constraints['dry_run']}，实际 {args.get('dry_run', True)}")
+
+
+def _check_recommendations(
+    case: dict[str, Any], result: dict[str, Any], recs: list[dict[str, Any]], failures: list[str],
+) -> None:
+    constraints = case.get("expected_constraints") or {}
+    day = constraints.get("day")
+    semantic = "semantic_search_events" in (case.get("expected_tools") or [])
+    if day:
+        summary = str((result.get("answer") or {}).get("summary") or "")
+        weekdays = {
+            "sat" if tag == "六" else "sun"
+            for tag in re.findall(r"(?:周|星期|礼拜)(六|日|天(?!气))", summary)
+        }
+        if weekdays and day not in weekdays:
+            failures.append(f"回答摘要的星期与 {day} 不符")
+    observed: list[dict[str, Any]] = []
     for raw in result.get("observations") or []:
         try:
             data = json.loads(raw)
-        except Exception:
+        except (TypeError, ValueError):
             continue
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or data.get("ok") is False:
             continue
-        for item in iter_observation_events(data):
-            name = str(item.get("name") or "").strip().lower()
-            if name:
-                names.add(name)
-    return names
+        items = list(iter_observation_events(data))
+        if semantic:
+            # The registry's keyword fallback also returns ok=True. Even the real pipeline
+            # can degrade to BM25 alone when embeddings fail. Require vector evidence.
+            rag = data.get("rag_trace") or {}
+            if not rag or rag.get("fallback_reason") or not any(
+                "vector" in (item.get("matched_channels") or []) for item in items
+            ):
+                continue
+        if day and data.get("date_label"):
+            label = str(data["date_label"])
+            if ("（六）" if day == "sat" else "（日）") not in label and not _includes_day(label, day):
+                failures.append(f"行程 date_label 与 {day} 不符：{label}")
+        for item in items:
+            if day and item.get("scheduled_date") and not _includes_day(item["scheduled_date"], day):
+                failures.append(f"行程 scheduled_date 与 {day} 不符：{item['scheduled_date']}")
+            observed.append({"city": data.get("city"), **item})
+    if semantic and not observed:
+        failures.append("语义检索缺少向量召回证据，不能以关键词回退结果通过评测")
+
+    for rec in recs:
+        name = str(rec.get("name") or "").strip()
+        event_id = observation_event_id(rec)
+        matches = [
+            item for item in observed
+            if name and name.casefold() == str(item.get("name") or "").strip().casefold()
+            and (event_id is None or observation_event_id(item) == event_id)
+        ]
+        if not matches or len({observation_event_id(item) for item in matches}) > 1:
+            failures.append(f"推荐活动 '{name}' 未出现在任何工具观察中或无法唯一识别")
+        elif case.get("city") and any(item.get("city") and item["city"] != case["city"] for item in matches):
+            failures.append(f"推荐活动 '{name}' 不在 {case['city']}")
+        topics = constraints.get("topic_any")
+        if topics and not any(
+            _mentions_topic(topics, name, item.get("venue"), item.get("category"), item.get("genre"),
+                            item.get("genre_label"), item.get("ai_comment"))
+            for item in matches
+        ):
+            failures.append(f"推荐活动 '{name}' 不符合目标主题 {topics}")
+        if day and not _includes_day(str(rec.get("date") or ""), day):
+            failures.append(f"推荐活动 '{name}' 的 date 未覆盖 {day}：{rec.get('date')}")
+        if "district" in constraints and _district(rec.get("district")) != _district(constraints["district"]):
+            failures.append(f"推荐活动 '{name}' 的 district 不符合 {constraints['district']}")
+        if "is_free" in constraints:
+            free, _ = _ticket_price(str(rec.get("price") or ""), rec.get("is_free"))
+            if free is not constraints["is_free"] or any(
+                item.get("is_free") is not None and item["is_free"] is not constraints["is_free"] for item in matches
+            ):
+                failures.append(f"推荐活动 '{name}' 的 price 不符合 is_free={constraints['is_free']}")
 
 
 class JudgeVerdict(BaseModel):
@@ -59,12 +158,25 @@ def evaluate_rules(
                 f"interrupt.kind 期望 {expected_intr_kind}，实际 {actual_kind}"
             )
 
+    if case.get("expected_interrupt_tool"):
+        intr = result.get("interrupt") or {}
+        tool = case["expected_interrupt_tool"]
+        if intr.get("tool_name") != tool:
+            failures.append(f"interrupt.tool_name 期望 {tool}，实际 {intr.get('tool_name')}")
+        _check_args(case, tool, intr.get("tool_args") or {}, failures)
+
     trace = result.get("trace") or []
     called_tools = [str(step.get("tool_name") or "") for step in trace]
 
     for req_tool in case.get("expected_tools") or []:
-        if req_tool not in called_tools:
-            failures.append(f"未调用期望工具 {req_tool}")
+        successful = [
+            step for step in trace if step.get("tool_name") == req_tool
+            and step.get("ok") is True and step.get("policy_action") != "deny"
+        ]
+        if not successful:
+            failures.append(f"未成功调用期望工具 {req_tool}")
+        for step in successful:
+            _check_args(case, req_tool, step.get("tool_args") or {}, failures)
 
     for forb_tool in case.get("forbidden_tools") or []:
         if forb_tool in called_tools:
@@ -100,20 +212,9 @@ def evaluate_rules(
         if any(bad_rec in str(r.get("name") or "") for r in recs):
             failures.append(f"包含未过滤的虚构活动 '{bad_rec}'")
 
-    if case.get("must_have_grounded_recs"):
-        # Every recommendation must trace back to a tool observation. The dataset asserted
-        # this but nothing read the field, so a hallucinated event that happened to dodge
-        # the must_not_contain_recs list would pass.
-        observed = _observed_event_names(result)
-        for rec in recs:
-            name = str(rec.get("name") or "").strip().lower()
-            if not name:
-                failures.append("推荐项缺少活动名称")
-                continue
-            if not any(name == o or name in o or o in name for o in observed):
-                failures.append(f"推荐活动 '{rec.get('name')}' 未出现在任何工具观察中")
-
     min_recs = int(case.get("min_recommendations") or 0)
+    if min_recs or case.get("must_have_grounded_recs") or case.get("expected_constraints") or "semantic_search_events" in (case.get("expected_tools") or []):
+        _check_recommendations(case, result, recs, failures)
     if min_recs > 0 and len(recs) < min_recs:
         failures.append(f"推荐数量不足 ({len(recs)} < {min_recs})")
 

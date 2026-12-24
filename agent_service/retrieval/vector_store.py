@@ -13,6 +13,7 @@ from typing import Any, Optional
 import httpx
 import sqlite_vec
 
+from ..location import _strip_district_suffix, event_district
 from .embeddings import (
     EmbeddingProvider,
     EmbeddingUnavailableError,
@@ -29,6 +30,7 @@ _FTS_RESERVED = frozenset({"and", "or", "not", "near"})
 
 # Rust clamps GET /api/events limit to 500; page with offset beyond that.
 _RADAR_EVENTS_PAGE = 500
+_GRAPH_RULES = "district-date-v1"
 
 
 def _radar_db_mtime(path: Path) -> Optional[float]:
@@ -49,6 +51,9 @@ def _radar_db_mtime(path: Path) -> Optional[float]:
 # to readable Chinese categories so vector search and GraphRAG Category nodes stay meaningful.
 GENRE_CATEGORY_MAP: dict[str, str] = {
     "expo": "展览",
+    "exhibition": "展览",
+    "outdoor": "户外",
+    "salon": "沙龙",
     "museum": "博物馆/文博",
     "anime": "二次元/漫展",
     "concert": "演出/音乐",
@@ -88,7 +93,9 @@ def normalize_event_category(
 ) -> str:
     """Convert raw macro category codes (A/B/C/other/empty) into readable Chinese labels."""
     raw = str(raw_category or "").strip()
-    if raw.upper() not in ("", "A", "B", "C", "OTHER"):
+    if raw.lower() in GENRE_CATEGORY_MAP:
+        return GENRE_CATEGORY_MAP[raw.lower()]
+    if raw.upper() not in ("", "A", "B", "C", "OTHER", "UNKNOWN"):
         return raw
     g = str(genre or "").strip().lower()
     if g in GENRE_CATEGORY_MAP:
@@ -101,8 +108,23 @@ def normalize_event_category(
     if upper == "B":
         return "科技/沙龙"
     if upper == "C":
-        return "户外/市集"
-    return "文化/休闲"
+        return GENRE_CATEGORY_MAP["expo"]  # 与 Rust genre_of_rich 的展会源默认值一致
+    return "文化/休闲" if upper == "A" else "其他"
+
+
+def event_index_fields(raw: dict[str, Any]) -> tuple[str, str, str]:
+    """共享索引与独立建图的字段口径。冲突的两处地址留在原备注，不取任意一处。"""
+    note = str(raw.get("note") or "")
+    venue = str(raw.get("venue") or "").strip()
+    if "场馆信息冲突" in note:
+        venue, district = "", ""
+    else:
+        district = event_district(str(raw.get("city") or ""), str(raw.get("district") or ""), venue)
+    category = normalize_event_category(
+        str(raw.get("category") or ""), genre=str(raw.get("genre") or ""),
+        name=str(raw.get("name") or ""), venue=venue, note=note,
+    )
+    return venue, district, category
 
 
 async def _fetch_api_enrichments(
@@ -222,14 +244,6 @@ def _format_date_span(start_date: str, end_date: str) -> str:
     sd = (start_date or "").strip()
     ed = (end_date or "").strip()
     return sd if not ed or ed == sd else f"{sd}~{ed}"
-
-
-def _normalize_district_filter(district: str) -> str:
-    d = (district or "").strip()
-    for suf in ("新区", "区", "县", "市"):
-        if d.endswith(suf) and len(d) > len(suf) + 1:
-            return d[: -len(suf)]
-    return d
 
 
 def _build_fts_match_query(query: str) -> str:
@@ -421,6 +435,9 @@ class EventIndexStore:
         """Incrementally index events by SHA-256 content_hash into docs, FTS5, and sqlite-vec."""
         conn = self._connect()
         try:
+            refresh_graph = self.graph_store is not None and prune_missing and not conn.execute(
+                "SELECT 1 FROM index_meta WHERE key = 'graph_rules' AND value = ?", (_GRAPH_RULES,)
+            ).fetchone()
             existing_hashes = {
                 int(r[0]): str(r[1] or "")
                 for r in conn.execute("SELECT event_id, content_hash FROM event_docs").fetchall()
@@ -435,13 +452,8 @@ class EventIndexStore:
         prepared_events: list[dict[str, Any]] = []
         for raw in events:
             ev_dict = dict(raw)
-            ev_dict["category"] = normalize_event_category(
-                str(ev_dict.get("category") or ""),
-                genre=str(ev_dict.get("genre") or ""),
-                name=str(ev_dict.get("name") or ""),
-                venue=str(ev_dict.get("venue") or ""),
-                note=str(ev_dict.get("note") or ""),
-            )
+            venue, district, category = event_index_fields(raw)
+            ev_dict.update(venue=venue, district=district, category=category)
             prepared_events.append(ev_dict)
 
         for raw in prepared_events:
@@ -594,7 +606,19 @@ class EventIndexStore:
 
         if self.graph_store is not None:
             upserted_raws = [item[0] for item in to_upsert]
-            if upserted_raws or removed_ids:
+            # 图谱规则变化不一定改变文档 hash。首次全量源同步重算旧边，不重嵌入未变文档。
+            if refresh_graph:
+                self.graph_store.sync_events(prepared_events, removed_event_ids=removed_ids)
+                conn = self._connect()
+                try:
+                    with conn:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('graph_rules', ?)",
+                            (_GRAPH_RULES,),
+                        )
+                finally:
+                    self._close_if_needed(conn)
+            elif upserted_raws or removed_ids:
                 self.graph_store.sync_events(
                     upserted_raws, removed_event_ids=removed_ids
                 )
@@ -665,18 +689,11 @@ class EventIndexStore:
                     except (TypeError, ValueError):
                         info = None
                     if info:
-                        if info.get("district"):
-                            ev["district"] = info["district"]
+                        api_dist = event_district(str(ev.get("city") or ""), info["district"])
+                        if api_dist:
+                            ev["district"] = api_dist
                         if info.get("genre"):
                             ev["genre"] = info["genre"]
-        for ev in events:
-            ev["category"] = normalize_event_category(
-                str(ev.get("category") or ""),
-                genre=str(ev.get("genre") or ""),
-                name=str(ev.get("name") or ""),
-                venue=str(ev.get("venue") or ""),
-                note=str(ev.get("note") or ""),
-            )
 
         stats = await self.sync_events(events, prune_missing=True)
         self._radar_db_path = str(target)
@@ -780,10 +797,10 @@ class EventIndexStore:
         is_free: Optional[bool] = None,
     ) -> bool:
         clean_city = (city or "").strip()
-        if clean_city and ev.city and ev.city != clean_city:
+        if clean_city and ev.city != clean_city:
             return False
-        clean_dist = _normalize_district_filter(district)
-        if clean_dist and clean_dist not in ev.district:
+        clean_dist = _strip_district_suffix(district or "")
+        if clean_dist and clean_dist != _strip_district_suffix(ev.district):
             return False
         if is_free is not None and ev.is_free is not is_free:
             return False

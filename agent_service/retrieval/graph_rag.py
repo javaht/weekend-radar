@@ -6,10 +6,12 @@ import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict
+from datetime import date
 from pathlib import Path
 from typing import Any, Optional
 
-from .vector_store import EventIndexStore, RetrievedEvent
+from ..location import _strip_district_suffix, event_district
+from .vector_store import EventIndexStore, RetrievedEvent, event_index_fields, normalize_event_category
 
 _TAG_SPLIT_RE = re.compile(r"[,，、/|;\s]+")
 
@@ -44,17 +46,20 @@ def _split_tags(raw_tags: Any) -> list[str]:
     return out
 
 
-def _dates_overlap(s1: str, e1: str, s2: str, e2: str) -> bool:
-    """Return True if two ISO-like YYYY-MM-DD date ranges overlap (or both empty)."""
-    a_start = (s1 or "").strip()
-    a_end = (e1 or a_start).strip()
-    b_start = (s2 or "").strip()
-    b_end = (e2 or b_start).strip()
-    if not a_start and not b_start:
-        return True
-    if not a_start or not b_start:
-        return False
-    return a_start <= b_end and b_start <= a_end
+def _date_span(attrs: dict[str, Any]) -> Optional[tuple[date, date]]:
+    start = str(attrs.get("start_date") or "").strip()
+    end = str(attrs.get("end_date") or "").strip() or start
+    try:
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+    except ValueError:
+        return None
+    return (first, last) if first <= last else None
+
+
+_UNAVAILABLE_VENUE = re.compile(
+    r"报名后|报名确认|待核实|待定|待公布|见详情|见链接|未指定|未标明|线上|未知|具体地点|全城|多地|online|tbd|unknown",
+    re.I,
+)
 
 
 def _parse_event_id_from_node(node_id: str) -> Optional[int]:
@@ -189,7 +194,7 @@ class EventGraphStore:
                 (city,),
             ).fetchall()
 
-            bucket_events: list[tuple[str, str, str, str]] = []
+            bucket_events: list[tuple[str, str, date, date]] = []
             for nid, attrs_raw in rows:
                 try:
                     attrs = json.loads(attrs_raw or "{}")
@@ -197,14 +202,9 @@ class EventGraphStore:
                     attrs = {}
                 if str(attrs.get("district") or "").strip() != district:
                     continue
-                bucket_events.append(
-                    (
-                        str(nid),
-                        str(attrs.get("venue") or "").strip(),
-                        str(attrs.get("start_date") or "").strip(),
-                        str(attrs.get("end_date") or "").strip(),
-                    )
-                )
+                span = _date_span(attrs)
+                if span:
+                    bucket_events.append((str(nid), str(attrs.get("venue") or "").strip(), *span))
 
             bucket_ids = [b[0] for b in bucket_events]
             for chunk in _chunked(bucket_ids):
@@ -228,8 +228,8 @@ class EventGraphStore:
                     if idx == jdx:
                         continue
                     same_venue = bool(venue_a and venue_b and venue_a == venue_b)
-                    overlap = _dates_overlap(sd_a, ed_a, sd_b, ed_b)
-                    if not same_venue and not overlap:
+                    # 同场馆另有 AT_VENUE；仅同城、同区且日期确定重叠时建立候选边。
+                    if sd_a > ed_b or sd_b > ed_a:
                         continue
                     w = 1.0 if same_venue else 0.85
                     candidates.append((w, nid_b, same_venue))
@@ -258,8 +258,7 @@ class EventGraphStore:
             """
             DELETE FROM graph_nodes
             WHERE node_type IN ('Venue', 'District', 'Category', 'Tag')
-              AND node_id NOT IN (SELECT dst_id FROM graph_edges)
-              AND node_id NOT IN (SELECT src_id FROM graph_edges WHERE rel_type = 'IN_DISTRICT')
+              AND node_id NOT IN (SELECT dst_id FROM graph_edges WHERE src_id LIKE 'event:%')
             """
         )
         conn.execute(
@@ -335,9 +334,13 @@ class EventGraphStore:
                         ev_nid = f"event:{ev_id}"
                         name = str(raw.get("name") or "").strip()
                         city = str(raw.get("city") or "").strip()
-                        district = str(raw.get("district") or "").strip()
-                        venue = str(raw.get("venue") or "").strip()
-                        category = str(raw.get("category") or "").strip()
+                        venue, district, category = event_index_fields(raw)
+                        if (
+                            not city or _UNAVAILABLE_VENUE.search(venue)
+                            or venue in {city, city + "市", district, city + district,
+                                         city + "市" + district, _strip_district_suffix(district), "-", "—", "N/A"}
+                        ):
+                            venue = ""
                         start_date = str(raw.get("start_date") or "").strip()
                         end_date = str(raw.get("end_date") or "").strip()
                         is_free_raw = raw.get("is_free")
@@ -390,7 +393,7 @@ class EventGraphStore:
                                 affected_buckets.add((city, district))
 
                         if venue:
-                            venue_nid = f"venue:{city}:{venue}"
+                            venue_nid = f"venue:{city}:{district}:{venue}"
                             conn.execute(
                                 """
                                 INSERT OR REPLACE INTO graph_nodes(node_id, node_type, label, city, attrs_json, updated_at)
@@ -450,7 +453,7 @@ class EventGraphStore:
 
                     if affected_buckets:
                         self._refresh_nearby_buckets(conn, affected_buckets)
-                    if removed_ids:
+                    if target_event_ids:
                         self._prune_orphan_entities(conn)
             finally:
                 self._close_if_needed(conn)
@@ -558,9 +561,9 @@ class EventGraphStore:
                 for seed_idx, seed in enumerate(seed_events[:4]):
                     seed_nid = f"event:{seed.event_id}"
                     seed_scale = 1.0 / (1.0 + 0.25 * seed_idx)
-                    seed_dist = (seed.district or "").strip()
+                    seed_dist = event_district(seed.city, seed.district)
 
-                    # 1-hop NEARBY (same district + overlapping date or same venue)
+                    # 1-hop NEARBY (same district + overlapping dates, not routing evidence)
                     nearby_rows = conn.execute(
                         """
                         SELECT dst_id, weight FROM graph_edges
@@ -573,7 +576,7 @@ class EventGraphStore:
                         if nb_eid is None or nb_eid == seed.event_id:
                             continue
                         scores[nb_eid] += 0.85 * float(w or 1.0) * seed_scale
-                        _add_reason(nb_eid, "图谱关联: 同区同日顺路")
+                        _add_reason(nb_eid, "图谱关联: 同区且日期重叠")
 
                     # 2-hop via shared Venue
                     venue_rows = conn.execute(
@@ -629,9 +632,9 @@ class EventGraphStore:
                             JOIN graph_nodes n_cat ON n_cat.node_id = e1.dst_id
                             JOIN graph_nodes n_ev ON n_ev.node_id = e2.src_id
                             WHERE e1.src_id = ? AND e1.rel_type = 'HAS_CATEGORY'
-                              AND e2.src_id != ?
+                              AND e2.src_id != ? AND n_ev.city = ?
                             """,
-                            (seed_nid, seed_nid),
+                            (seed_nid, seed_nid, seed.city),
                         ).fetchall()
                         for nb_nid, c_label, attrs_raw in cat_rows:
                             nb_eid = _parse_event_id_from_node(str(nb_nid))
@@ -676,9 +679,9 @@ class EventGraphStore:
                         low_lbl = lbl.lower()
                         is_match = False
                         if ent_type == "District":
-                            short = lbl[:-1] if len(lbl) > 2 else lbl
+                            short = _strip_district_suffix(lbl)
                             is_match = (
-                                (bool(hint_dist) and (hint_dist == lbl or hint_dist in lbl))
+                                (bool(hint_dist) and _strip_district_suffix(hint_dist) == short)
                                 or (low_lbl in low_q)
                                 or (len(short) >= 2 and short.lower() in low_q)
                             )
@@ -779,18 +782,22 @@ class EventGraphStore:
                 ).fetchall()
 
                 events_by_nid: dict[str, dict[str, Any]] = {}
+                unknown_count = 0
                 for nid, label, attrs_raw in ev_rows:
                     try:
                         attrs = json.loads(attrs_raw or "{}")
                     except Exception:
                         attrs = {}
-                    ev_dist = str(attrs.get("district") or "").strip()
-                    if clean_dist and clean_dist not in ev_dist:
+                    ev_dist = event_district(clean_city, str(attrs.get("district") or ""))
+                    if clean_dist and _strip_district_suffix(clean_dist) != _strip_district_suffix(ev_dist):
+                        continue
+                    if not ev_dist:
+                        unknown_count += 1
                         continue
                     events_by_nid[str(nid)] = {
                         "name": str(label or ""),
-                        "district": ev_dist or "未知城区",
-                        "category": str(attrs.get("category") or "other").strip() or "other",
+                        "district": ev_dist,
+                        "category": normalize_event_category(str(attrs.get("category") or "")),
                         "is_free": attrs.get("is_free"),
                         "tags": list(attrs.get("tags") or []),
                     }
@@ -800,8 +807,8 @@ class EventGraphStore:
                 if events_by_nid:
                     nids = list(events_by_nid.keys())
                     nb_rows: list[Any] = []
-                    # The statement binds nids twice, so chunk at half the parameter budget.
-                    for chunk in _chunked(nids, _MAX_SQL_PARAMS // 2):
+                    # 只按起点分批，终点可能在另一批中。
+                    for chunk in _chunked(nids):
                         placeholders = ",".join("?" for _ in chunk)
                         nb_rows.extend(
                             conn.execute(
@@ -809,13 +816,14 @@ class EventGraphStore:
                                 SELECT src_id, dst_id FROM graph_edges
                                 WHERE rel_type = 'NEARBY'
                                   AND src_id IN ({placeholders})
-                                  AND dst_id IN ({placeholders})
                                 """,
-                                tuple(chunk) + tuple(chunk),
+                                tuple(chunk),
                             ).fetchall()
                         )
                     seen_pairs: set[tuple[str, str]] = set()
                     for s, d in nb_rows:
+                        if d not in events_by_nid:
+                            continue
                         pair = (min(str(s), str(d)), max(str(s), str(d)))
                         if pair not in seen_pairs:
                             seen_pairs.add(pair)
@@ -874,18 +882,22 @@ class EventGraphStore:
             )
 
         scope = f"{clean_city}{clean_dist}" if clean_dist else clean_city
-        if communities:
+        total = len(events_by_nid) + unknown_count
+        if total:
             summary_text = (
-                f"{scope}活动图谱概览（共 {len(events_by_nid)} 场，{nearby_pairs} 组同区顺路关联）："
-                + "；".join(snippet_parts[:5])
+                f"{scope}活动图谱概览（共 {total} 场，{unknown_count} 场城区待确认，"
+                f"{nearby_pairs} 组同区且日期重叠，实际距离待核实）"
             )
+            if snippet_parts:
+                summary_text += "：" + "；".join(snippet_parts[:5])
         else:
             summary_text = f"{scope}暂无已构建的活动图谱数据。"
 
         return {
             "city": clean_city,
             "district": clean_dist,
-            "total_events": len(events_by_nid),
+            "total_events": total,
+            "unknown_district_count": unknown_count,
             "nearby_pairs": nearby_pairs,
             "communities": communities,
             "summary_text": summary_text,

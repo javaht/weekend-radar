@@ -210,16 +210,18 @@ def build_plan_approval_payload(
             estimated_tools.append("trigger_city_crawl")
         steps = [
             {"id": 1, "title": f"检查 {target_city} 当前活跃活动与数据概览", "tool": "get_city_overview", "read_only": True, "status": "pending"},
-            {"id": 2, "title": "按参数触发受控写操作（执行前会再次弹出写审批）", "tool": estimated_tools[1], "read_only": False, "status": "pending"},
-            {"id": 3, "title": "汇总任务结果并给出后续建议", "tool": None, "read_only": True, "status": "pending"},
         ]
+        for tool in estimated_tools[1:]:
+            action = "触发城市采集" if tool == "trigger_city_crawl" else "触发周末精选推送"
+            steps.append({"id": len(steps) + 1, "title": f"{action}（执行前再次审批）", "tool": tool, "read_only": False, "status": "pending"})
+        steps.append({"id": len(steps) + 1, "title": "汇总任务结果并给出后续建议", "tool": None, "read_only": True, "status": "pending"})
     elif active_agent == "planner":
         estimated_tools = ["get_weekend_weather", "semantic_search_events", "plan_tot_itinerary"]
         steps = [
             {"id": 1, "title": f"查询 {target_city} 本周末天气与室内外建议", "tool": "get_weekend_weather", "read_only": True, "status": "pending"},
             {"id": 2, "title": "召回符合约束的候选活动与同区顺路关系", "tool": "semantic_search_events", "read_only": True, "status": "pending"},
             {"id": 3, "title": "使用 ToT 束搜索展开并对比备选路线方案", "tool": "plan_tot_itinerary", "read_only": True, "status": "pending"},
-            {"id": 4, "title": "输出最优分时段行程与取舍说明", "tool": None, "read_only": True, "status": "pending"},
+            {"id": 4, "title": "汇总行程规划结果与取舍说明", "tool": None, "read_only": True, "status": "pending"},
         ]
     else:
         estimated_tools = ["semantic_search_events", "search_events"]

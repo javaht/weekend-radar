@@ -21,6 +21,7 @@ from .retrieval import (
     create_reranker,
 )
 from .runtime.tot_planner import plan_tot_itinerary_from_events
+from .tools.registry import PlanToTItineraryInput
 
 logger = logging.getLogger(__name__)
 
@@ -71,17 +72,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "plan_tot_itinerary",
         "description": "使用轻量 ToT 束搜索规划多时段/多日顺路周末行程，自动结合天气与 GraphRAG 顺路边并输出备选对比。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "city": {"type": "string", "default": "北京"},
-                "days": {"type": "integer", "default": 1, "minimum": 1, "maximum": 3},
-                "district": {"type": "string"},
-                "is_free": {"type": "boolean"},
-                "prefer_indoor": {"type": "boolean", "default": False},
-                "theme": {"type": "string"},
-            },
-        },
+        "inputSchema": PlanToTItineraryInput.model_json_schema(),
     },
     {
         "name": "get_city_graph_summary",
@@ -318,12 +309,10 @@ class WeekendRadarMCPServer:
                 return resp.json()
 
         if name == "plan_tot_itinerary":
-            city = str(args.get("city") or "北京")
-            days = max(1, min(3, int(args.get("days") or 1)))
-            district = str(args.get("district") or "").strip()
-            is_free = args.get("is_free")
-            prefer_indoor = bool(args.get("prefer_indoor", False))
-            theme = str(args.get("theme") or "").strip()
+            request = PlanToTItineraryInput.model_validate(args)
+            city = request.city.strip() or "北京"
+            district = (request.district or "").strip()
+            theme = (request.theme or "").strip()
             weather_summary = await self._fetch_weather_summary(city)
 
             self._require_rag_pipeline()
@@ -331,17 +320,24 @@ class WeekendRadarMCPServer:
                 query=theme or f"{city} 周末 展览 市集 演出 活动",
                 city=city,
                 district=district or None,
-                is_free=is_free,
+                is_free=request.is_free,
                 top_k=18,
                 use_personalization=False,
             )
             return plan_tot_itinerary_from_events(
                 list(rag_res.get("items") or []),
                 city=city,
-                days=days,
-                prefer_district=district,
-                prefer_free=bool(is_free is True),
-                prefer_indoor=prefer_indoor,
+                days=request.days,
+                day=request.day,
+                district=district,
+                is_free=request.is_free,
+                max_budget=request.max_budget,
+                ticket_limit=request.ticket_limit,
+                period=request.period,
+                prefer_district=district or request.prefer_district or "",
+                prefer_free=request.is_free is True or request.prefer_free,
+                prefer_indoor=request.prefer_indoor,
+                theme=theme,
                 weather_summary=weather_summary,
                 graph_store=self.graph_store,
             )

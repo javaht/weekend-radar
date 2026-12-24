@@ -12,7 +12,7 @@ use std::path::{Path as FsPath, PathBuf};
 
 use crate::core::config::abspath;
 use crate::core::fetch::Fetcher;
-use crate::core::genre::genre_of_rich;
+use crate::core::genre::{genre_label, genre_of_rich};
 use crate::core::geo::{amap_search_url, extract_district, is_indoor_event};
 use crate::core::llm::LLM;
 use crate::core::models::{configure_city, price_tier, price_tier_label, Event};
@@ -81,6 +81,7 @@ fn serialize_event(ev: &Event, today: NaiveDate, city: &str, extra: Option<(&str
         "is_free": ev.is_free,
         "category": ev.category,
         "genre": genre,
+        "genre_label": genre_label(genre),
         "price_tier": tier,
         "price_tier_label": price_tier_label(tier),
         "derived_tags": derived_tags(ev, today),

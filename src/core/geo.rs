@@ -29,6 +29,11 @@ fn landmark_districts() -> &'static HashMap<&'static str, Vec<(&'static str, &'s
             ("顺义馆", "顺义区"),
             ("大红门", "丰台区"),
             ("王府井", "东城区"),
+            ("酒仙桥", "朝阳区"),
+            ("西二旗", "海淀区"),
+            ("魏公村", "海淀区"),
+            ("回龙观", "昌平区"),
+            ("天通苑", "昌平区"),
             ("清华", "海淀区"),
             ("北大", "海淀区"),
             ("国图", "海淀区"),
@@ -170,6 +175,8 @@ fn landmark_districts() -> &'static HashMap<&'static str, Vec<(&'static str, &'s
             ("上海话剧艺术中心", "徐汇区"),
             ("上海交响音乐厅", "徐汇区"),
             ("安福路", "徐汇区"),
+            ("武康路", "徐汇区"),
+            ("世纪公园", "浦东新区"),
         ]);
         m.insert("广州", vec![
             ("珠江新城", "天河区"),
@@ -245,14 +252,9 @@ const FAKE_DISTRICT_WORDS: &[&str] = &[
     "中区", "郊区", "山区", "湾区", "校区", "厂区", "库区", "禁区", "误区",
 ];
 
-fn suffix_strip_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:新区|区|县|市)$").unwrap())
-}
-
 fn generic_district_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"([\u{4e00}-\u{9fa5}]{2,4}(?:新区|区|县))").unwrap())
+    RE.get_or_init(|| Regex::new(r"^[\u{4e00}-\u{9fa5}]{2,4}(?:新区|区|县)$").unwrap())
 }
 
 fn unavailable_venue_re() -> &'static Regex {
@@ -292,74 +294,63 @@ fn is_fake_district(cand: &str, city_name: &str) -> bool {
     false
 }
 
-fn match_city_district(city_name: &str, text: &str) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    let preset = get_city_preset(city_name);
-    for d in &preset.districts {
-        if text.contains(d.as_str()) {
-            return d.clone();
-        }
-    }
-    for d in &preset.districts {
-        let short = suffix_strip_re().replace(d, "");
-        if short.chars().count() >= 2 && text.contains(short.as_ref()) {
-            return d.clone();
-        }
-    }
-    if let Some(landmarks) = landmark_districts().get(city_name) {
-        let low = text.to_lowercase();
-        let mut sorted = landmarks.clone();
-        sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        for (kw, dist) in sorted {
-            if low.contains(kw) {
-                return dist.to_string();
-            }
-        }
-    }
-    String::new()
-}
-
 pub fn extract_district(
     city: &str,
     venue: &str,
     note: &str,
-    name: &str,
+    _name: &str,
     raw_district: &str,
 ) -> String {
+    let venue = venue.trim();
+    if city.trim().is_empty() || note.contains("场馆信息冲突")
+        || venue.contains("线上") || venue.eq_ignore_ascii_case("online")
+    {
+        return String::new();
+    }
     let city_name = normalize_city_name(city);
+    let preset = get_city_preset(&city_name);
     let raw = raw_district.trim();
-    if !raw.is_empty() {
-        let hit = match_city_district(&city_name, raw);
-        if !hit.is_empty() {
-            return hit;
-        }
-        if (raw.ends_with('区') || raw.ends_with('县') || raw.ends_with("新区"))
-            && !FAKE_DISTRICT_WORDS.contains(&raw)
-        {
-            return raw.to_string();
+    let local_raw = raw.strip_prefix(&city_name).unwrap_or(raw).trim_start_matches('市');
+    // 只接受独立简称，避免把“朝阳门”“和平路”等当成行政区。
+    for d in &preset.districts {
+        let short = d.strip_suffix("新区").filter(|s| s.chars().count() >= 2)
+            .unwrap_or_else(|| d.trim_end_matches(['区', '县', '市']));
+        if raw == d || raw == short || local_raw == d {
+            return d.clone();
         }
     }
-
-    for field in [venue, note, name] {
-        let txt = field.trim();
-        if txt.is_empty() {
-            continue;
-        }
-        let hit = match_city_district(&city_name, txt);
-        if !hit.is_empty() {
-            return hit;
-        }
+    if preset.districts.is_empty() && generic_district_re().is_match(raw)
+        && !is_fake_district(raw, &city_name)
+    {
+        return raw.to_string();
     }
 
-    let venue_txt = venue.trim();
-    if !venue_txt.is_empty() {
-        for cap in generic_district_re().captures_iter(venue_txt) {
-            let cand = &cap[1];
-            if !is_fake_district(cand, &city_name) {
-                return cand.to_string();
-            }
+    // 活动主题、宣传文案不是举办地点。备注只接受显式地址，多个城区不猜。
+    static ADDRESS: OnceLock<Regex> = OnceLock::new();
+    let address = ADDRESS.get_or_init(|| {
+        Regex::new(r"(?:^|[；;。\s])(?:举办地点|活动地点|活动地址|地址|地点)[:：]\s*([^；;。\n]+)").unwrap()
+    });
+    let addresses: Vec<_> = address.captures_iter(note).filter_map(|c| c.get(1)).collect();
+    let mut hits = preset.districts.iter().filter(|d| {
+        venue.contains(d.as_str()) || venue == d.trim_end_matches(['区', '县', '市'])
+            || addresses.iter().any(|m| m.as_str().contains(d.as_str()))
+    });
+    if let Some(d) = hits.next() {
+        return if hits.next().is_none() { d.clone() } else { String::new() };
+    }
+    if venue.is_empty() || unavailable_venue_re().is_match(venue) {
+        return String::new();
+    }
+    // 同一段地名以最长匹配为准（如深圳国际会展中心）；独立地标冲突则留空。
+    let Some(landmarks) = landmark_districts().get(city_name.as_str()) else {
+        return String::new();
+    };
+    let low = venue.to_lowercase();
+    let mut matches: Vec<_> = landmarks.iter().filter(|(kw, _)| low.contains(kw)).collect();
+    matches.sort_by_key(|(kw, _)| std::cmp::Reverse(kw.len()));
+    if let Some(&(key, district)) = matches.first().copied() {
+        if matches.iter().all(|(kw, d)| *d == district || key.contains(kw)) {
+            return district.to_string();
         }
     }
     String::new()
@@ -409,4 +400,23 @@ pub fn is_indoor_event(name: &str, venue: &str, genre: &str, category: &str) -> 
         return Some(true);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn district_requires_city_and_location_evidence() {
+        assert_eq!(extract_district("北京", "西二旗站", "", "", "未知城区"), "海淀区");
+        assert_eq!(extract_district("北京", "", "活动地址：北京市东城区东长安街", "", ""), "东城区");
+        assert_eq!(extract_district("深圳", "深圳国际会展中心", "", "", ""), "宝安区");
+        assert_eq!(extract_district("北京", "", "", "", "海淀"), "海淀区");
+        for venue in ["某艺术区", "朝阳门", "东城区/西城区", "中关村·三里屯", "线上"] {
+            assert_eq!(extract_district("北京", venue, "回顾海淀区", "故宫讲座", "浦东新区"), "");
+        }
+        assert_eq!(extract_district("", "中关村", "", "", ""), "");
+        assert_eq!(extract_district("成都", "", "", "", "高新"), "高新区");
+        assert_eq!(extract_district("北京", "中关村", "场馆信息冲突（待核实）", "", "海淀区"), "");
+    }
 }

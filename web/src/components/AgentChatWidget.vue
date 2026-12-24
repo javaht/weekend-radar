@@ -200,8 +200,8 @@
                       class="rounded-xl border border-hairline bg-white px-2.5 py-2 text-[11px]"
                     >
                       <div class="mb-1 flex items-center justify-between text-[10px] font-medium text-muted">
-                        <span>执行计划 · {{ msg.reasoningMode === 'tot' ? 'ToT 多路径规划' : '自适应 CoT' }}</span>
-                        <span>{{ msg.executionPlan.length }} 步</span>
+                        <span>执行计划<template v-if="msg.reasoningMode === 'tot'"> · ToT 多路径规划</template><template v-else-if="msg.reasoningMode === 'cot'"> · CoT 拆解</template></span>
+                        <span>{{ planProgress(msg.executionPlan) }}</span>
                       </div>
                       <ul class="space-y-0.5 text-[11px] text-ink-soft">
                         <li
@@ -209,7 +209,7 @@
                           :key="`${msg.id}-live-plan-${ps.id}`"
                           class="flex items-center gap-1.5"
                         >
-                          <span class="h-1.5 w-1.5 rounded-full bg-accent-blue/70"></span>
+                          <span class="shrink-0" :class="planStatus[ps.status]?.color">{{ planStepLabel(ps, msg) }}</span>
                           <span>{{ ps.title }}</span>
                         </li>
                       </ul>
@@ -510,7 +510,7 @@
                         <template v-if="msg.reasoningMode === 'tot'"> · ToT 规划</template>
                         <template v-else-if="msg.reasoningMode === 'cot'"> · CoT 拆解</template>
                         <template v-if="msg.executionPlan && msg.executionPlan.length > 0">
-                          （{{ msg.executionPlan.length }} 步）
+                          · {{ planProgress(msg.executionPlan) }}
                         </template>
                       </span>
                       <ChevronDown
@@ -530,7 +530,7 @@
                           :key="`${msg.id}-plan-${ps.id}`"
                           class="flex items-center gap-1.5"
                         >
-                          <span class="text-accent-green">✓</span>
+                          <span class="shrink-0" :class="planStatus[ps.status]?.color">{{ planStepLabel(ps, msg) }}</span>
                           <span>{{ ps.title }}</span>
                         </li>
                       </ul>
@@ -1269,8 +1269,9 @@ import { copyTextSafe } from '../api/client'
 import {
   AGENT_LOCATION_EVENT,
   RADAR_LOCATE_EVENT,
-  RADAR_TOGGLE_WANT_EVENT,
-  RADAR_USER_STATE_KEY,
+  currentEventFeedback,
+  eventStateKey,
+  radarUserStateKey,
   RADAR_USER_STATES_CHANGED,
   buildAmapSearchUrl,
   clearSavedAgentLocation,
@@ -1287,6 +1288,7 @@ import {
   streamAgentReply,
   type AgentHealthResponse,
   type AgentMessage,
+  type AgentPlanStep,
   type AgentSkillSummary,
   type AgentStreamCallbacks,
   type AgentUserLocation,
@@ -1309,13 +1311,15 @@ const expandedReasoningIds = ref<Record<string, boolean>>({})
 const pendingEditArgs = ref<Record<string, Record<string, any>>>({})
 const agentHealth = ref<AgentHealthResponse | null>(null)
 const agentUserId = getOrCreateAgentUserId()
+const RADAR_USER_STATE_KEY = radarUserStateKey(agentUserId)
 const memoryModalOpen = ref(false)
 const userStatesSnapshot = ref<Record<string, string>>(readUserStatesSnapshot())
 
 function readUserStatesSnapshot(): Record<string, string> {
   try {
     const raw = window.localStorage.getItem(RADAR_USER_STATE_KEY)
-    return raw ? JSON.parse(raw) : {}
+    const parsed = raw ? JSON.parse(raw) : null
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
   } catch {
     return {}
   }
@@ -1325,25 +1329,23 @@ function syncUserStatesSnapshot() {
   userStatesSnapshot.value = readUserStatesSnapshot()
 }
 
-function normEventKeyName(name: string): string {
-  return String(name || '')
-    .toLowerCase()
-    .replace(/[\s·•\-—_()（）【】[\]「」『』《》"'"'，。！？：；、]/g, '')
+function feedbackContext() {
+  const city = props.city || '北京'
+  const userId = getOrCreateAgentUserId()
+  if (userId !== agentUserId) return { city, userId }
+  return { city, userId, eventFeedback: currentEventFeedback(city, readUserStatesSnapshot()) }
 }
 
-function isRecWanted(item: { name: string }): boolean {
-  const target = normEventKeyName(item.name)
-  if (!target) return false
-  const cityPrefix = `${props.city || '北京'}|`
-  for (const [key, val] of Object.entries(userStatesSnapshot.value)) {
-    if (val !== 'want' || !key.startsWith(cityPrefix)) continue
-    const parts = key.split('|')
-    const keyNorm = normEventKeyName(parts[1] || '')
-    if (keyNorm && (keyNorm === target || keyNorm.includes(target) || target.includes(keyNorm))) {
-      return true
-    }
-  }
-  return false
+type RecMarkItem = { name: string; date?: string; event_id?: number | null }
+
+function recStateKey(item: RecMarkItem, states: Record<string, string>) {
+  const date = (item.date || '').split('~')[0].trim()
+  return eventStateKey(props.city || '北京', item.event_id, item.name, date, states)
+}
+
+function isRecWanted(item: RecMarkItem): boolean {
+  const states = userStatesSnapshot.value
+  return states[recStateKey(item, states)] === 'want'
 }
 
 function locateRecInList(item: { name: string; district?: string; venue?: string }) {
@@ -1356,39 +1358,17 @@ function locateRecInList(item: { name: string; district?: string; venue?: string
   )
 }
 
-function toggleRecWant(item: { name: string; date?: string }) {
-  const name = String(item.name || '').trim()
-  if (!name) return
-  const cityVal = props.city || '北京'
-  const detail: { name: string; date: string; city: string; handled: boolean } = {
-    name,
-    date: String(item.date || '').split('~')[0].trim(),
-    city: cityVal,
-    handled: false,
+function toggleRecWant(item: RecMarkItem) {
+  const next = readUserStatesSnapshot()
+  const key = recStateKey(item, next)
+  if (next[key] === 'want') delete next[key]
+  else next[key] = 'want'
+  try {
+    window.localStorage.setItem(RADAR_USER_STATE_KEY, JSON.stringify(next))
+  } catch {
+    return
   }
-  window.dispatchEvent(new CustomEvent(RADAR_TOGGLE_WANT_EVENT, { detail }))
-  if (!detail.handled) {
-    const next = { ...readUserStatesSnapshot() }
-    const target = normEventKeyName(name)
-    const cityPrefix = `${cityVal}|`
-    let removed = false
-    for (const [key, val] of Object.entries(next)) {
-      if (val !== 'want' || !key.startsWith(cityPrefix)) continue
-      const keyNorm = normEventKeyName(key.split('|')[1] || '')
-      if (keyNorm && (keyNorm === target || keyNorm.includes(target) || target.includes(keyNorm))) {
-        delete next[key]
-        removed = true
-      }
-    }
-    if (!removed) {
-      next[`${cityVal}|${name}|${detail.date}`] = 'want'
-    }
-    try {
-      window.localStorage.setItem(RADAR_USER_STATE_KEY, JSON.stringify(next))
-    } catch {}
-    window.dispatchEvent(new CustomEvent(RADAR_USER_STATES_CHANGED))
-  }
-  syncUserStatesSnapshot()
+  window.dispatchEvent(new CustomEvent(RADAR_USER_STATES_CHANGED))
 }
 
 const planMode = ref(false)
@@ -1625,6 +1605,31 @@ function formatArgs(args: Record<string, any>) {
   }
 }
 
+const planStatus: Record<AgentPlanStep['status'], { label: string; color: string }> = {
+  pending: { label: '待执行', color: 'text-muted' },
+  awaiting_approval: { label: '待审批', color: 'text-accent-amber' },
+  running: { label: '执行中', color: 'text-accent-blue' },
+  done: { label: '已完成', color: 'text-accent-green' },
+  failed: { label: '执行失败', color: 'text-accent' },
+  blocked: { label: '策略拦截', color: 'text-accent-amber' },
+  rejected: { label: '已拒绝', color: 'text-accent' },
+  skipped: { label: '已跳过', color: 'text-muted' },
+  cancelled: { label: '已取消', color: 'text-muted' },
+  partial: { label: '部分完成', color: 'text-accent-amber' },
+}
+
+function planProgress(steps: AgentPlanStep[]) {
+  return `已完成 ${steps.filter((s) => s.status === 'done').length}/${steps.length} 步`
+}
+
+function planStepLabel(step: AgentPlanStep, msg: AgentMessage) {
+  if (msg.status === 'stopped' || msg.status === 'error') {
+    if (step.status === 'pending') return '未开始'
+    if (step.status === 'running' || step.status === 'awaiting_approval') return '结果未知'
+  }
+  return planStatus[step.status]?.label || '状态未知'
+}
+
 function formatMetrics(msg: AgentMessage): string {
   const parts: string[] = []
   if (typeof msg.elapsedMs === 'number' && msg.elapsedMs > 0) {
@@ -1810,6 +1815,8 @@ async function restorePendingRunIfNeeded() {
       status: 'paused',
       trace: state.trace || [],
       interrupt: state.interrupt,
+      reasoningMode: state.reasoning_mode,
+      executionPlan: state.interrupt.kind === 'plan_approval' ? undefined : state.execution_plan,
     }
     const last = messages.value[messages.value.length - 1]
     const shouldAppendUser = !(last && last.role === 'user' && last.content === userPrompt)
@@ -2200,9 +2207,8 @@ async function submitQuestion(presetText?: string) {
         message: text,
         history,
         context: {
-          city: props.city || '北京',
+          ...feedbackContext(),
           activeTab: props.activeTab,
-          userId: getOrCreateAgentUserId(),
           userLocation: activeCityLocation.value || undefined,
           planMode: turnPlanMode,
         },
@@ -2299,7 +2305,7 @@ async function _resumeWithStream(
   const controller = new AbortController()
   activeAbortController = controller
   try {
-    await resumeAgentReply(req, buildStreamCallbacks(msg, controller), controller.signal)
+    await resumeAgentReply({ ...req, context: feedbackContext() }, buildStreamCallbacks(msg, controller), controller.signal)
   } finally {
     if (activeAbortController === controller) {
       activeAbortController = null
@@ -2515,6 +2521,7 @@ async function handleInterruptDecision(msg: AgentMessage, action: 'approve' | 'r
     await resumeAgentReply(
       {
         run_id: payload.run_id,
+        context: feedbackContext(),
         decision,
         edited_args: editedArgs,
         idempotencyKey: `resume-${payload.run_id}-${payload.step}-${decision}`,

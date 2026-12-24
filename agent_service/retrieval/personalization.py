@@ -4,31 +4,13 @@ import json
 import re
 import sqlite3
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
 
-from ..memory import MemoryItem
+from ..memory import GENRE_RULES, MemoryItem, active_memories, extract_memories_from_turn, preference_signals
 from .vector_store import RetrievedEvent
 
-_GENRE_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("exhibition", ("展览", "美术馆", "艺术展", "画展", "摄影展", "博物馆", "当代艺术")),
-    ("tech", ("技术", "沙龙", "开源", "ai", "大模型", "开发者", "meetup", "编程", "算法")),
-    ("anime", ("漫展", "二次元", "动漫", "cos", "同人", "acg")),
-    ("market", ("市集", "文创", "手作", "集市", "快闪")),
-    ("theater", ("话剧", "音乐剧", "戏剧", "舞剧", "舞台剧")),
-    ("comedy", ("脱口秀", "相声", "喜剧", "漫才")),
-    ("concert", ("livehouse", "音乐会", "演唱会", "乐队", "音乐节")),
-    ("outdoor", ("户外", "露营", "徒步", "公园", "草坪", "登山", "骑行")),
-    ("indoor", ("室内", "美术馆", "博物馆", "展厅", "剧场", "书店", "沙龙", "避雨")),
-)
-
-_DISTRICTS = (
-    "朝阳", "海淀", "东城", "西城", "丰台", "石景山", "通州", "昌平",
-    "浦东", "静安", "徐汇", "黄浦", "长宁", "杨浦",
-    "南山", "福田", "罗湖", "宝安", "龙岗",
-    "西湖", "滨江", "余杭", "武侯", "锦江", "天河", "越秀",
-)
 _PRICE_NUM_RE = re.compile(r"(\d{2,4})\s*元?")
 
 
@@ -44,6 +26,30 @@ class UserProfile:
     max_budget: Optional[int] = None
     interaction_count: int = 0
     updated_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        # 旧画像可能对同一品类既喜欢又避开，读取时优先明确的否定。
+        for genre in self.disliked_genres:
+            self.clear_opposite(genre, liked=False)
+
+    def clear_opposite(self, genre: str, liked: bool) -> None:
+        opposite = self.disliked_genres if liked else self.preferred_genres
+        opposite.pop(genre, None)
+        if not liked and genre == "indoor":
+            self.prefer_indoor = 0.0
+        if not liked and genre == "free":
+            self.prefer_free = 0.0
+
+    @property
+    def has_signal(self) -> bool:
+        return bool(
+            self.preferred_districts
+            or self.preferred_genres
+            or self.disliked_genres
+            or self.prefer_free > 0.1
+            or self.prefer_indoor > 0.1
+            or self.max_budget is not None
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -101,7 +107,7 @@ def infer_event_genres(event: RetrievedEvent) -> set[str]:
         ]
     ).lower()
     genres: set[str] = set()
-    for tag, kws in _GENRE_RULES:
+    for tag, kws in GENRE_RULES.items():
         if any(kw in blob for kw in kws):
             genres.add(tag)
     return genres
@@ -124,18 +130,7 @@ def apply_personalization(
     alpha: float = 0.25,
 ) -> list[RetrievedEvent]:
     """Blend retrieval relevance with explainable user-profile affinity and re-sort."""
-    if not candidates or profile is None:
-        return candidates
-
-    has_signal = bool(
-        profile.preferred_districts
-        or profile.preferred_genres
-        or profile.disliked_genres
-        or profile.prefer_free > 0.1
-        or profile.prefer_indoor > 0.1
-        or profile.max_budget is not None
-    )
-    if not has_signal:
+    if not candidates or profile is None or not profile.has_signal:
         return candidates
 
     w_alpha = max(0.0, min(0.5, float(alpha)))
@@ -143,6 +138,8 @@ def apply_personalization(
         affinity = 0.25  # Neutral baseline
         reasons: list[str] = []
         ev_genres = infer_event_genres(ev)
+        if ev.is_free is True or "免费" in ev.price:
+            ev_genres.add("free")
 
         # 1. District preference
         for pref_dist, weight in profile.preferred_districts.items():
@@ -168,7 +165,7 @@ def apply_personalization(
         affinity -= 0.45 * neg_hit
 
         # 3. Free / Indoor / Budget preferences
-        if profile.prefer_free >= 0.35 and (ev.is_free is True or "免费" in ev.price):
+        if profile.prefer_free >= 0.35 and "free" in ev_genres:
             affinity += 0.18 * min(1.0, profile.prefer_free)
             reasons.append("偏好免费/免票")
         if profile.prefer_indoor >= 0.35:
@@ -195,6 +192,29 @@ def apply_personalization(
 
     candidates.sort(key=lambda c: c.final_score, reverse=True)
     return candidates
+
+
+def apply_event_feedback(
+    candidates: list[RetrievedEvent], feedback: dict[str, str],
+) -> tuple[list[RetrievedEvent], int, int]:
+    """Apply one local snapshot after profile scoring, without changing shared candidates."""
+    visible = []
+    wanted = hidden = 0
+    for ev in candidates:
+        mark = feedback.get(str(ev.event_id))
+        if mark == "hidden":
+            hidden += 1
+            continue
+        if mark == "want":
+            wanted += 1
+            ev = replace(
+                ev, final_score=min(1.0, ev.final_score + 0.10),
+                personalization_reasons=["已标记想去", *ev.personalization_reasons[:2]],
+            )
+        visible.append(ev)
+    if wanted:
+        visible.sort(key=lambda ev: (ev.final_score, feedback.get(str(ev.event_id)) == "want"), reverse=True)
+    return visible, wanted, hidden
 
 
 class UserProfileStore:
@@ -311,47 +331,59 @@ class UserProfileStore:
             self._close_if_needed(conn)
 
     @staticmethod
-    def _bump(mapping: dict[str, float], key: str, delta: float) -> None:
-        if not key:
-            return
-        mapping[key] = round(min(1.0, max(0.0, mapping.get(key, 0.0) + delta)), 3)
+    def _apply_memories(profile: UserProfile, memories: list[MemoryItem]) -> None:
+        # 同一信号重复同步取强度上限，不累计词频；反向声明和预算以后一次为准。
+        for mem in sorted(memories, key=lambda m: m.updated_at):
+            if mem.kind == "experience":
+                continue
+            signals = preference_signals(mem.content, stored=True)
+            conf = max(0.5, min(1.0, float(mem.confidence or 0.8)))
+            if mem.city and mem.kind == "fact":
+                cities = profile.preferred_cities
+                cities[mem.city] = max(cities.get(mem.city, 0.0), round(0.25 * conf, 3))
+            if signals.district:
+                districts = profile.preferred_districts
+                districts[signals.district] = max(districts.get(signals.district, 0.0), round(0.45 * conf, 3))
+            for genre, liked in signals.genres.items():
+                profile.clear_opposite(genre, liked)
+                if liked and genre == "free":
+                    profile.prefer_free = max(profile.prefer_free, round(0.65 * conf, 3))
+                    continue
+                if liked and genre == "indoor":
+                    profile.prefer_indoor = max(profile.prefer_indoor, round(0.65 * conf, 3))
+                target = profile.preferred_genres if liked else profile.disliked_genres
+                target[genre] = max(target.get(genre, 0.0), round(0.5 * conf, 3))
+            if signals.budget is not None:
+                profile.max_budget = signals.budget
+
+    def context_for_turn(
+        self, user_id: str, query: str, recalled: list[MemoryItem]
+    ) -> tuple[str, list[MemoryItem]]:
+        """只读视图：当前要求覆盖画像，画像覆盖可能过时的召回结果。"""
+        profile = self.get_profile(user_id)
+        current = preference_signals(query, current=True)
+        for genre, liked in current.genres.items():
+            profile.clear_opposite(genre, liked)
+        if current.budget is not None and current.budget != profile.max_budget:
+            profile.max_budget = None
+
+        known = dict.fromkeys(profile.preferred_genres, True)
+        known.update(dict.fromkeys(profile.disliked_genres, False))
+        if profile.prefer_free:
+            known["free"] = True
+        known.update(current.genres)
+        budget = current.budget if current.budget is not None else profile.max_budget
+        visible = active_memories(recalled, known, budget)
+        if not profile.updated_at:
+            # 仅有记忆、还没有画像的用户仍可获得本轮摘要，不回写。
+            self._apply_memories(profile, visible)
+        return profile.to_context_summary(), visible
 
     def sync_from_memories(
         self, user_id: str, memories: list[MemoryItem]
     ) -> UserProfile:
         profile = self.get_profile(user_id)
-        for mem in memories:
-            txt = (mem.content or "").strip()
-            low = txt.lower()
-            conf = max(0.5, float(mem.confidence or 0.8))
-            if mem.city:
-                self._bump(profile.preferred_cities, mem.city, 0.25 * conf)
-
-            for d in _DISTRICTS:
-                if d in txt:
-                    d_name = f"{d}区" if not d.endswith("区") else d
-                    self._bump(profile.preferred_districts, d_name, 0.45 * conf)
-
-            is_neg = any(w in txt for w in ("不喜欢", "不想看", "别推", "排除", "避开"))
-            target_map = profile.disliked_genres if is_neg else profile.preferred_genres
-            for genre, kws in _GENRE_RULES:
-                if any(kw in low for kw in kws):
-                    self._bump(target_map, genre, 0.5 * conf)
-
-            if not is_neg and any(w in txt for w in ("免费", "0元", "免票")):
-                profile.prefer_free = round(min(1.0, max(profile.prefer_free, 0.65 * conf)), 3)
-            if not is_neg and any(w in txt for w in ("室内", "美术馆", "博物馆")):
-                profile.prefer_indoor = round(min(1.0, max(profile.prefer_indoor, 0.65 * conf)), 3)
-            if is_neg and "户外" in txt:
-                profile.prefer_indoor = round(min(1.0, max(profile.prefer_indoor, 0.55)), 3)
-
-            m = _PRICE_NUM_RE.search(txt)
-            if m and ("预算" in txt or "以内" in txt):
-                budget = int(m.group(1))
-                profile.max_budget = (
-                    budget if profile.max_budget is None else min(profile.max_budget, budget)
-                )
-
+        self._apply_memories(profile, memories)
         self.save_profile(profile)
         return profile
 
@@ -362,24 +394,13 @@ class UserProfileStore:
         city: str = "",
         query: str = "",
         district: str = "",
+        memories: Optional[list[MemoryItem]] = None,
     ) -> UserProfile:
+        # 旧调用方只传 query 时也走相同的显式偏好提取，不按词频、定位或默认城市加权。
+        if memories is None:
+            memories = extract_memories_from_turn(user_id, query, city, [])
         profile = self.get_profile(user_id)
         profile.interaction_count += 1
-        if city:
-            self._bump(profile.preferred_cities, city.strip(), 0.1)
-        if district:
-            d_clean = district.strip()
-            self._bump(profile.preferred_districts, d_clean, 0.25)
-
-        q_low = (query or "").strip().lower()
-        if q_low:
-            for genre, kws in _GENRE_RULES:
-                if any(kw in q_low for kw in kws):
-                    self._bump(profile.preferred_genres, genre, 0.15)
-            if any(w in q_low for w in ("免费", "0元", "免票")):
-                profile.prefer_free = round(min(1.0, profile.prefer_free + 0.15), 3)
-            if any(w in q_low for w in ("室内", "雨天", "避雨", "安静")):
-                profile.prefer_indoor = round(min(1.0, profile.prefer_indoor + 0.15), 3)
-
+        self._apply_memories(profile, memories)
         self.save_profile(profile)
         return profile

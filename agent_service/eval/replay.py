@@ -4,21 +4,19 @@ import argparse
 import asyncio
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-import httpx
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import MemorySaver
 
-from ..config import create_chat_model, load_agent_settings
 from ..graph import run_graph_sync
 from ..runtime.tracing import TraceStore
 from ..schemas import AgentChatContext, AgentChatRequest, AgentStructuredAnswer
 from ..tools.cache import ReadOnlyToolCache
-from ..tools.registry import build_radar_tools
 from .judge import HeuristicJudge
-from .run_eval import _city_sample_rec, _fixture_transport
+from .run_eval import _EvalRuntime, _city_sample_rec, _eval_runtime
 
 DATASETS_DIR = Path(__file__).resolve().parent / "datasets"
 
@@ -120,6 +118,7 @@ async def replay_trace_async(
     trace_record: dict[str, Any],
     *,
     mode: Literal["mock", "live"] = "mock",
+    runtime: _EvalRuntime | None = None,
 ) -> dict[str, Any]:
     """Replay a recorded Trace against the current Agent graph and return a diff dict."""
     trace_id = str(trace_record.get("trace_id") or "")
@@ -149,32 +148,18 @@ async def replay_trace_async(
     error_msg = ""
 
     try:
-        if mode == "live":
-            settings = load_agent_settings()
-            llm = create_chat_model(settings)
-            tools = build_radar_tools(settings.radar_api_base, user_id=user_id)
-            resp = await run_graph_sync(
-                req,
-                llm=llm,
-                tools=tools,
-                checkpointer=MemorySaver(),
-                tool_cache=ReadOnlyToolCache(),
+        offline_llm = None
+        if mode == "mock":
+            offline_llm = (
+                _TraceReplayModel(recorded_steps, recorded_answer, city) if recorded_steps
+                else _tool_only_replay_model(old_tools, city)
             )
-        else:
-            transport = _fixture_transport()
-            async with httpx.AsyncClient(transport=transport) as mock_client:
-                tools = build_radar_tools("http://127.0.0.1:8000", client=mock_client, user_id=user_id)
-                if recorded_steps:
-                    llm: Any = _TraceReplayModel(recorded_steps, recorded_answer, city)
-                else:
-                    llm = _tool_only_replay_model(old_tools, city)
-                resp = await run_graph_sync(
-                    req,
-                    llm=llm,
-                    tools=tools,
-                    checkpointer=MemorySaver(),
-                    tool_cache=ReadOnlyToolCache(),
-                )
+        context = nullcontext(runtime) if runtime else _eval_runtime("offline" if mode == "mock" else "live")
+        async with context as rt:
+            resp = await run_graph_sync(
+                req, checkpointer=MemorySaver(), tool_cache=ReadOnlyToolCache(),
+                **rt.graph_args(user_id, offline_llm), **rt.limits(),
+            )
 
         new_status = str(resp.status)
         new_tools = [s.tool_name for s in resp.trace]
@@ -234,8 +219,10 @@ async def replay_traces_from_store_async(
                 targets.append(full)
 
     diffs: list[dict[str, Any]] = []
-    for rec in targets:
-        diffs.append(await replay_trace_async(rec, mode=mode))
+    if targets:
+        async with _eval_runtime("offline" if mode == "mock" else "live") as runtime:
+            for rec in targets:
+                diffs.append(await replay_trace_async(rec, mode=mode, runtime=runtime))
 
     regressions = sum(1 for d in diffs if d["regressed"])
     return {

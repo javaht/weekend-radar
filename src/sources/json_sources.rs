@@ -178,6 +178,7 @@ fn damai_parse_item(item: &Value, default_url: &str) -> Option<Event> {
         "start_date": start,
         "end_date": end.unwrap_or_default(),
         "venue": first_str(m, &["venueName", "venue"]),
+        "district": first_str(m, &["districtName", "district_name"]),
         "price_text": first_str(m, &["priceStr", "formattedPriceStr", "priceLow"]),
         "url": url,
         "note": first_str(m, &["guideCategoryName", "categoryName"]),
@@ -1449,6 +1450,15 @@ mod damai_tests {
         assert_eq!(make("101020100").resolve_city_id(&cities), 872);
         assert_eq!(make("893").resolve_city_id(&cities), 893);
         assert_eq!(make("火星").resolve_city_id(&cities), 0);
+    }
+
+    #[test]
+    fn damai_preserves_structured_district() {
+        let item = json!({
+            "name": "周末演出", "showTime": "2026.12.19", "venueName": "剧场",
+            "districtName": "海淀区", "id": "123"
+        });
+        assert_eq!(damai_parse_item(&item, "").unwrap().district, "海淀区");
     }
 
     #[test]
