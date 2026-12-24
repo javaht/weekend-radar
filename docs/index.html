@@ -7,30 +7,35 @@
   <meta name="description" content="多城市线下活动情报与差分引擎。Rust 原生单二进制全栈实现，自带 Web 控制台、顺路约伴、iCalendar/RSS 订阅与 MCP Server，支持 13 城预设、主流 AI Provider 与 7 大 Webhook 交付渠道。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <style>
     :root {
-      /* Monochrome Black / White / Space Gray Palette */
-      --bg-pure: #000000;
-      --bg-elevated: #0a0a0c;
-      --surface-1: rgba(24, 24, 27, 0.56);
-      --surface-2: rgba(39, 39, 42, 0.48);
-      --surface-glass: rgba(18, 18, 20, 0.68);
-      --border-hairline: rgba(255, 255, 255, 0.08);
-      --border-specular: rgba(255, 255, 255, 0.18);
+      /* 方案 A：日光白纸 / Apple 地图质感 */
+      --bg-page: #F7F8FA;
+      --surface: #FFFFFF;
+      --surface-glass: rgba(255, 255, 255, 0.84);
+      --surface-subtle: #F1F5F9;
+      --border: #E5E7EB;
+      --border-strong: #CBD5E1;
 
-      --text-primary: #fafafa;
-      --text-secondary: #a1a1aa;
-      --text-tertiary: #71717a;
-      --text-muted: #52525b;
+      --text-primary: #111827;
+      --text-secondary: #4B5563;
+      --text-tertiary: #6B7280;
 
-      /* Sparse, Jewel-like Micro-Accents (Used < 5% of screen area) */
-      --accent-orange: #ff5500;   /* Apple Ultra Action Orange */
-      --accent-blue: #0a84ff;     /* Apple System Electric Blue */
-      --accent-green: #30d158;    /* Apple System Mint Green */
-      --accent-amber: #ffd60a;    /* Apple System Amber */
+      --accent-orange: #FF5A36;
+      --accent-orange-soft: rgba(255, 90, 54, 0.11);
+      --accent-blue: #0EA5E9;
+      --accent-green: #10B981;
+      --accent-green-soft: rgba(16, 185, 129, 0.12);
+      --accent-amber: #F59E0B;
 
-      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Switzer", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --shadow-nav: 0 12px 32px -12px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+      --shadow-stage: 0 24px 60px -20px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      --shadow-card: 0 16px 40px -22px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      --shadow-pill: 0 8px 24px -10px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+      --shadow-bubble: 0 12px 28px -10px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
       --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
       --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
@@ -45,7 +50,7 @@
 
     html {
       scroll-behavior: smooth;
-      background-color: var(--bg-pure);
+      background-color: var(--bg-page);
       color: var(--text-primary);
       font-family: var(--font-sans);
       -webkit-font-smoothing: antialiased;
@@ -55,81 +60,18 @@
     body {
       min-height: 100vh;
       overflow-x: hidden;
-      background:
-        radial-gradient(ellipse 80% 50% at 50% -15%, rgba(255, 255, 255, 0.07), transparent 70%),
-        var(--bg-pure);
-      selection-background-color: #ffffff;
-      selection-color: #000000;
+      background-color: var(--bg-page);
+      background-image:
+        radial-gradient(ellipse 68% 45% at 12% 0%, rgba(255, 120, 70, 0.09), transparent 65%),
+        radial-gradient(ellipse 60% 42% at 92% 4%, rgba(14, 165, 233, 0.08), transparent 60%);
     }
 
     ::selection {
-      background: rgba(255, 255, 255, 0.9);
-      color: #000000;
+      background: rgba(17, 24, 39, 0.9);
+      color: #FFFFFF;
     }
 
-    /* Custom Apple iPadOS / VisionOS Magnetic Cursor Halo */
-    .cursor-halo {
-      position: fixed;
-      top: 0;
-      left: 0;
-      width: 28px;
-      height: 28px;
-      border-radius: 50%;
-      background: rgba(255, 255, 255, 0.08);
-      border: 1px solid rgba(255, 255, 255, 0.22);
-      pointer-events: none;
-      z-index: 9999;
-      transform: translate3d(-100px, -100px, 0);
-      transition: width 0.28s var(--ease-spring),
-                  height 0.28s var(--ease-spring),
-                  border-radius 0.28s var(--ease-spring),
-                  background 0.25s ease,
-                  border-color 0.25s ease;
-      backdrop-filter: invert(0.06);
-      mix-blend-mode: screen;
-    }
-
-    .cursor-halo.is-active {
-      background: rgba(255, 85, 0, 0.18);
-      border-color: rgba(255, 85, 0, 0.65);
-    }
-
-    .cursor-dot {
-      position: fixed;
-      top: 0;
-      left: 0;
-      width: 5px;
-      height: 5px;
-      border-radius: 50%;
-      background: #ffffff;
-      pointer-events: none;
-      z-index: 10000;
-      transform: translate3d(-100px, -100px, 0);
-      transition: transform 0.06s linear, background 0.2s ease, opacity 0.2s ease;
-    }
-
-    @media (hover: none) and (pointer: coarse) {
-      .cursor-halo, .cursor-dot { display: none; }
-    }
-
-    /* Click Touch Ripple */
-    .touch-ripple {
-      position: fixed;
-      border-radius: 50%;
-      pointer-events: none;
-      z-index: 9998;
-      border: 1px solid rgba(255, 255, 255, 0.45);
-      background: radial-gradient(circle, rgba(255,255,255,0.12) 0%, transparent 70%);
-      transform: translate(-50%, -50%) scale(0.1);
-      animation: ripple-burst 0.75s var(--ease-out) forwards;
-    }
-
-    @keyframes ripple-burst {
-      0% { transform: translate(-50%, -50%) scale(0.15); opacity: 0.9; }
-      100% { transform: translate(-50%, -50%) scale(2.6); opacity: 0; }
-    }
-
-    /* Floating Apple-style Frosted Glass Navbar */
+    /* Floating Frosted-White Header */
     .nav-wrapper {
       position: fixed;
       top: 18px;
@@ -148,12 +90,10 @@
       padding: 0 8px 0 18px;
       border-radius: 999px;
       background: var(--surface-glass);
-      backdrop-filter: saturate(180%) blur(24px);
-      -webkit-backdrop-filter: saturate(180%) blur(24px);
-      border: 1px solid var(--border-hairline);
-      box-shadow:
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.14),
-        0 12px 32px -8px rgba(0, 0, 0, 0.65);
+      backdrop-filter: saturate(180%) blur(22px);
+      -webkit-backdrop-filter: saturate(180%) blur(22px);
+      border: 1px solid rgba(15, 23, 42, 0.08);
+      box-shadow: var(--shadow-nav);
       display: flex;
       align-items: center;
       gap: 28px;
@@ -175,7 +115,7 @@
       height: 7px;
       border-radius: 50%;
       background: var(--accent-orange);
-      box-shadow: 0 0 10px var(--accent-orange);
+      box-shadow: 0 0 0 3px var(--accent-orange-soft);
     }
 
     .nav-links {
@@ -188,7 +128,7 @@
       color: var(--text-secondary);
       text-decoration: none;
       font-size: 13px;
-      font-weight: 400;
+      font-weight: 500;
       transition: color 0.2s ease;
     }
 
@@ -203,8 +143,8 @@
       height: 32px;
       padding: 0 14px;
       border-radius: 999px;
-      background: #fafafa;
-      color: #09090b !important;
+      background: #111827;
+      color: #FFFFFF;
       font-size: 12.5px;
       font-weight: 600;
       text-decoration: none;
@@ -212,7 +152,7 @@
     }
 
     .nav-cta:hover {
-      background: #ffffff;
+      background: #1F2937;
       transform: scale(1.03);
     }
 
@@ -225,68 +165,36 @@
 
     /* Hero Section */
     .hero {
-      padding-top: 118px;
-      padding-bottom: 72px;
+      padding-top: 108px;
+      padding-bottom: 68px;
       display: flex;
       flex-direction: column;
       align-items: center;
       text-align: center;
     }
 
-    .hero-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 14px;
-      border-radius: 999px;
-      background: rgba(255, 255, 255, 0.04);
-      border: 1px solid var(--border-hairline);
-      box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.1);
-      font-size: 12px;
-      color: var(--text-secondary);
-      margin-bottom: 26px;
-      letter-spacing: 0.01em;
-    }
-
-    .hero-badge .dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--accent-orange);
-    }
-
-    .hero-badge strong {
-      color: var(--text-primary);
-      font-weight: 500;
-    }
-
     .hero h1 {
-      font-size: clamp(32px, 5.2vw, 64px);
+      font-size: clamp(32px, 5vw, 60px);
       font-weight: 700;
-      line-height: 1.06;
-      letter-spacing: -0.038em;
+      line-height: 1.08;
+      letter-spacing: -0.036em;
       max-width: 900px;
-      margin-bottom: 22px;
-      background: linear-gradient(180deg, #ffffff 0%, #ffffff 45%, #8e8e98 100%);
+      margin-bottom: 16px;
+      background: linear-gradient(180deg, #0F172A 0%, #334155 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
 
     .hero-sub {
-      font-size: clamp(16px, 1.6vw, 19px);
+      font-size: clamp(15px, 1.5vw, 18px);
       line-height: 1.65;
       color: var(--text-secondary);
-      max-width: 650px;
+      max-width: 640px;
       font-weight: 400;
-      margin-bottom: 34px;
+      margin-bottom: 28px;
     }
 
-    .hero-sub em {
-      font-style: normal;
-      color: var(--text-primary);
-    }
-
-    /* Apple-style Segmented City Switcher */
+    /* Segmented City Switcher */
     .segmented-wrap {
       display: inline-flex;
       flex-wrap: wrap;
@@ -294,10 +202,10 @@
       gap: 4px;
       padding: 5px;
       border-radius: 999px;
-      background: rgba(24, 24, 27, 0.78);
-      border: 1px solid var(--border-hairline);
-      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.6);
-      margin-bottom: 32px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      margin-bottom: 28px;
+      max-width: 100%;
     }
 
     .seg-btn {
@@ -305,21 +213,14 @@
       border: none;
       background: transparent;
       color: var(--text-secondary);
-      padding: 7px 16px;
+      padding: 7px 15px;
       border-radius: 999px;
       font-size: 13px;
       font-weight: 500;
       font-family: var(--font-sans);
-      transition: all 0.28s var(--ease-spring);
+      transition: all 0.24s var(--ease-spring);
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-    }
-
-    .seg-btn .code-tag {
-      font-family: var(--font-mono);
-      font-size: 10px;
-      opacity: 0.55;
     }
 
     .seg-btn:hover {
@@ -327,181 +228,37 @@
     }
 
     .seg-btn.active {
-      background: #fafafa;
-      color: #09090b;
-      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
-    }
-
-    .seg-btn.active .code-tag {
-      opacity: 0.7;
-      color: var(--accent-orange);
+      background: var(--surface);
+      color: var(--text-primary);
       font-weight: 600;
+      box-shadow: 0 2px 10px -2px rgba(15, 23, 42, 0.14);
     }
 
-    /* Interactive Three.js Stage Showcase Card */
+    /* Interactive Three.js Daylight Map Stage */
     .stage-container {
       width: 100%;
       height: 520px;
       border-radius: 28px;
       position: relative;
       overflow: hidden;
-      background:
-        radial-gradient(circle at 50% 45%, rgba(39, 39, 42, 0.38) 0%, rgba(9, 9, 11, 0.95) 75%);
-      border: 1px solid var(--border-hairline);
-      box-shadow:
-        inset 0 1px 0 0 var(--border-specular),
-        0 40px 90px -20px rgba(0, 0, 0, 0.85);
-      margin-bottom: 28px;
+      background: radial-gradient(circle at 50% 42%, #FFFFFF 0%, #EEF2F7 100%);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-stage);
+      margin-bottom: 26px;
     }
 
     #radar-canvas {
       width: 100%;
       height: 100%;
       display: block;
-      cursor: crosshair;
+      cursor: grab;
     }
 
-    /* Minimalist Apple HUD Pills inside Stage */
-    .stage-hud-top {
-      position: absolute;
-      top: 22px;
-      left: 24px;
-      right: 24px;
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      pointer-events: none;
-      z-index: 4;
-      flex-wrap: wrap;
-      gap: 12px;
+    #radar-canvas:active {
+      cursor: grabbing;
     }
 
-    .glass-pill {
-      padding: 10px 16px;
-      border-radius: 16px;
-      background: rgba(12, 12, 14, 0.65);
-      backdrop-filter: saturate(180%) blur(20px);
-      -webkit-backdrop-filter: saturate(180%) blur(20px);
-      border: 1px solid var(--border-hairline);
-      box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.1);
-      text-align: left;
-      font-family: var(--font-mono);
-      font-size: 11.5px;
-      line-height: 1.6;
-      color: var(--text-secondary);
-    }
-
-    .glass-pill .k {
-      color: var(--text-tertiary);
-      font-size: 10px;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-    }
-
-    .glass-pill .v {
-      color: var(--text-primary);
-      font-weight: 500;
-    }
-
-    .dot-orange {
-      display: inline-block;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--accent-orange);
-      margin-right: 6px;
-      vertical-align: middle;
-    }
-
-    .dot-blue {
-      display: inline-block;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--accent-blue);
-      margin-right: 6px;
-      vertical-align: middle;
-    }
-
-    .dot-green {
-      display: inline-block;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--accent-green);
-      margin-right: 6px;
-      vertical-align: middle;
-    }
-
-    .dot-amber {
-      display: inline-block;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: #ffb300;
-      box-shadow: 0 0 8px rgba(255, 179, 0, 0.75);
-      margin-right: 6px;
-      vertical-align: middle;
-    }
-
-    .dot-white {
-      display: inline-block;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: #fafafa;
-      margin-right: 6px;
-      vertical-align: middle;
-    }
-
-    .dot-silver {
-      display: inline-block;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: #a1a1aa;
-      margin-right: 6px;
-      vertical-align: middle;
-    }
-
-    .stage-hud-bottom {
-      position: absolute;
-      bottom: 20px;
-      left: 24px;
-      right: 24px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      pointer-events: none;
-      z-index: 4;
-      flex-wrap: wrap;
-      gap: 10px;
-    }
-
-    .legend-bar {
-      display: inline-flex;
-      align-items: center;
-      gap: 18px;
-      padding: 8px 16px;
-      border-radius: 999px;
-      background: rgba(12, 12, 14, 0.65);
-      backdrop-filter: blur(16px);
-      border: 1px solid var(--border-hairline);
-      font-size: 12px;
-      color: var(--text-secondary);
-    }
-
-    .stage-hint {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: var(--text-tertiary);
-      padding: 6px 12px;
-      border-radius: 999px;
-      background: rgba(12, 12, 14, 0.55);
-      border: 1px solid var(--border-hairline);
-    }
-
-    /* 3D District Label Layer (projected from city polygon centroids) */
+    /* 3D Projected District Labels */
     .label-layer {
       position: absolute;
       inset: 0;
@@ -516,31 +273,217 @@
       top: 0;
       left: 0;
       transform: translate(-50%, -50%);
-      font-size: 10.5px;
+      font-size: 11px;
       font-weight: 500;
       letter-spacing: 0.02em;
       white-space: nowrap;
-      color: #f4f4f5;
+      color: #1E293B;
       opacity: 0;
       text-shadow:
-        0 0 10px rgba(0, 0, 0, 0.95),
-        0 1px 3px rgba(0, 0, 0, 0.9),
-        0 0 2px rgba(0, 0, 0, 0.8);
+        0 1px 4px rgba(255, 255, 255, 0.96),
+        0 0 8px rgba(255, 255, 255, 0.95);
       will-change: transform, opacity;
+    }
+
+    /* Floating Frosted Event Capsules */
+    .bubble-layer {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      pointer-events: none;
+      z-index: 4;
+      contain: layout size style;
+    }
+
+    .event-bubble {
+      position: absolute;
+      top: 0;
+      left: 0;
+      max-width: 232px;
+      padding: 9px 13px;
+      border-radius: 16px;
+      background: rgba(255, 255, 255, 0.90);
+      backdrop-filter: saturate(170%) blur(14px);
+      -webkit-backdrop-filter: saturate(170%) blur(14px);
+      border: 1px solid rgba(15, 23, 42, 0.09);
+      box-shadow: var(--shadow-bubble);
+      text-align: left;
+      transform: translate(-50%, -100%);
+      opacity: 0;
+      will-change: transform, opacity;
+      pointer-events: none;
+    }
+
+    .bubble-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 3px;
+      font-size: 11px;
+    }
+
+    .bubble-dist {
+      font-weight: 600;
+      color: var(--text-primary);
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+    }
+
+    .bubble-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent-orange);
+      flex-shrink: 0;
+    }
+
+    .bubble-dot.free {
+      background: var(--accent-green);
+    }
+
+    .bubble-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--accent-orange);
+      background: var(--accent-orange-soft);
+      padding: 1px 6px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .bubble-badge.free {
+      color: var(--accent-green);
+      background: var(--accent-green-soft);
+    }
+
+    .bubble-title {
+      font-size: 11.5px;
+      line-height: 1.35;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Minimalist De-militarized HUD Pills */
+    .stage-hud-top {
+      position: absolute;
+      top: 20px;
+      left: 22px;
+      right: 22px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      pointer-events: none;
+      z-index: 5;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .glass-pill {
+      padding: 10px 15px;
+      border-radius: 16px;
+      background: var(--surface-glass);
+      backdrop-filter: saturate(180%) blur(18px);
+      -webkit-backdrop-filter: saturate(180%) blur(18px);
+      border: 1px solid rgba(15, 23, 42, 0.08);
+      box-shadow: var(--shadow-pill);
+      text-align: left;
+      font-size: 11.5px;
+      line-height: 1.6;
+      color: var(--text-secondary);
+    }
+
+    .glass-pill .k {
+      font-family: var(--font-mono);
+      color: var(--text-tertiary);
+      font-size: 9.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+
+    .glass-pill .v {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .dot-orange,
+    .dot-blue,
+    .dot-green {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+
+    .dot-orange { background: var(--accent-orange); }
+    .dot-blue { background: var(--accent-blue); }
+    .dot-green { background: var(--accent-green); }
+
+    .stage-hud-bottom {
+      position: absolute;
+      bottom: 18px;
+      left: 22px;
+      right: 22px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      pointer-events: none;
+      z-index: 5;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .legend-bar {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 16px;
+      padding: 8px 15px;
+      border-radius: 999px;
+      background: var(--surface-glass);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid rgba(15, 23, 42, 0.08);
+      box-shadow: var(--shadow-pill);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .legend-bar span {
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .stage-hint {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-tertiary);
+      padding: 7px 13px;
+      border-radius: 999px;
+      background: var(--surface-glass);
+      border: 1px solid rgba(15, 23, 42, 0.08);
+      backdrop-filter: blur(14px);
     }
 
     /* Quick Command Bar under Stage */
     .quick-cmd-bar {
       display: inline-flex;
       align-items: center;
-      gap: 16px;
-      padding: 10px 12px 10px 20px;
+      gap: 14px;
+      padding: 9px 10px 9px 18px;
       border-radius: 999px;
-      background: var(--surface-1);
-      border: 1px solid var(--border-hairline);
-      box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.1);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-pill);
       font-family: var(--font-mono);
-      font-size: 13px;
+      font-size: 12.5px;
       color: var(--text-secondary);
       max-width: 100%;
     }
@@ -553,34 +496,37 @@
 
     .quick-cmd-bar .hl {
       color: var(--accent-orange);
+      font-weight: 500;
     }
 
     .btn-pill-copy {
       cursor: pointer;
-      border: 1px solid var(--border-hairline);
-      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
       color: var(--text-primary);
       padding: 6px 14px;
       border-radius: 999px;
       font-family: var(--font-mono);
       font-size: 11.5px;
       font-weight: 500;
+      white-space: nowrap;
       transition: all 0.2s var(--ease-spring);
     }
 
     .btn-pill-copy:hover {
-      background: #fafafa;
-      color: #09090b;
+      background: #111827;
+      border-color: #111827;
+      color: #FFFFFF;
     }
 
     /* Section Layout */
     section {
-      padding: 96px 0;
-      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      padding: 80px 0;
+      border-top: 1px solid var(--border);
     }
 
     .sec-header {
-      margin-bottom: 52px;
+      margin-bottom: 42px;
       display: flex;
       justify-content: space-between;
       align-items: flex-end;
@@ -597,153 +543,43 @@
       margin-bottom: 10px;
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
     }
 
     .sec-title {
-      font-size: clamp(28px, 3.6vw, 42px);
+      font-size: clamp(28px, 3.6vw, 40px);
       font-weight: 700;
       letter-spacing: -0.03em;
       line-height: 1.15;
-      background: linear-gradient(180deg, #ffffff 0%, #a1a1aa 100%);
+      background: linear-gradient(180deg, #0F172A 0%, #334155 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
 
     .sec-desc {
       color: var(--text-secondary);
-      font-size: 15px;
-      line-height: 1.65;
-      max-width: 460px;
-    }
-
-    /* Apple Bento Grid with Mouse Spotlight & 3D Tilt */
-    .bento-grid {
-      display: grid;
-      grid-template-columns: repeat(12, 1fr);
-      gap: 20px;
-    }
-
-    .bento-card {
-      --mouse-x: 50%;
-      --mouse-y: 50%;
-      position: relative;
-      border-radius: 24px;
-      background: var(--surface-1);
-      border: 1px solid var(--border-hairline);
-      padding: 32px;
-      overflow: hidden;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      gap: 22px;
-      box-shadow:
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.12),
-        0 20px 40px -20px rgba(0, 0, 0, 0.7);
-      transition: transform 0.35s var(--ease-out), border-color 0.3s ease;
-      transform-style: preserve-3d;
-      will-change: transform;
-    }
-
-    /* Cursor-tracking Specular Spotlight inside each Bento Card */
-    .bento-card::before {
-      content: "";
-      position: absolute;
-      inset: 0;
-      border-radius: 24px;
-      background: radial-gradient(
-        520px circle at var(--mouse-x) var(--mouse-y),
-        rgba(255, 255, 255, 0.085),
-        transparent 45%
-      );
-      opacity: 0;
-      transition: opacity 0.35s ease;
-      pointer-events: none;
-    }
-
-    .bento-card:hover::before {
-      opacity: 1;
-    }
-
-    .bento-card:hover {
-      border-color: rgba(255, 255, 255, 0.2);
-    }
-
-    .span-7 { grid-column: span 7; }
-    .span-5 { grid-column: span 5; }
-    .span-6 { grid-column: span 6; }
-
-    .card-meta {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: var(--text-tertiary);
-    }
-
-    .micro-tag {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(255, 255, 255, 0.07);
-      color: var(--text-secondary);
-      font-size: 11px;
-    }
-
-    .bento-card h3 {
-      font-size: 21px;
-      font-weight: 600;
-      letter-spacing: -0.02em;
-      color: var(--text-primary);
-      margin-top: 10px;
-      margin-bottom: 10px;
-    }
-
-    .bento-card p {
       font-size: 14.5px;
       line-height: 1.7;
-      color: var(--text-secondary);
+      max-width: 460px;
     }
-
-    .mono-snippet {
-      padding: 16px 18px;
-      border-radius: 16px;
-      background: rgba(0, 0, 0, 0.65);
-      border: 1px solid rgba(255, 255, 255, 0.07);
-      font-family: var(--font-mono);
-      font-size: 12px;
-      line-height: 1.7;
-      color: #d4d4d8;
-      overflow-x: auto;
-    }
-
-    .mono-snippet .m-comment { color: #52525b; }
-    .mono-snippet .m-white { color: #fafafa; font-weight: 500; }
-    .mono-snippet .m-orange { color: var(--accent-orange); }
-    .mono-snippet .m-blue { color: var(--accent-blue); }
-    .mono-snippet .m-green { color: var(--accent-green); }
 
     /* Interactive Config Studio */
     .studio-grid {
       display: grid;
       grid-template-columns: 1fr 1.15fr;
-      gap: 24px;
+      gap: 22px;
       align-items: stretch;
     }
 
     .studio-controls {
-      padding: 32px;
+      padding: 30px;
       border-radius: 24px;
-      background: var(--surface-1);
-      border: 1px solid var(--border-hairline);
-      box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.12);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-card);
       display: flex;
       flex-direction: column;
-      gap: 26px;
+      gap: 24px;
     }
 
     .ctrl-head {
@@ -753,7 +589,8 @@
       font-size: 12px;
       font-family: var(--font-mono);
       color: var(--text-secondary);
-      margin-bottom: 12px;
+      margin-bottom: 11px;
+      gap: 10px;
     }
 
     .ctrl-chips {
@@ -766,8 +603,8 @@
       cursor: pointer;
       padding: 7px 14px;
       border-radius: 999px;
-      border: 1px solid var(--border-hairline);
-      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
       color: var(--text-secondary);
       font-size: 12.5px;
       font-weight: 500;
@@ -776,38 +613,37 @@
     }
 
     .apple-chip:hover {
-      border-color: rgba(255, 255, 255, 0.24);
+      border-color: var(--border-strong);
       color: var(--text-primary);
       transform: translateY(-1px);
     }
 
     .apple-chip.selected {
-      background: #fafafa;
-      color: #09090b;
-      border-color: #fafafa;
-      box-shadow: 0 4px 14px rgba(255, 255, 255, 0.14);
+      background: #111827;
+      color: #FFFFFF;
+      border-color: #111827;
+      box-shadow: 0 4px 14px -4px rgba(15, 23, 42, 0.28);
     }
 
     .studio-terminal {
       border-radius: 24px;
-      background: #070709;
-      border: 1px solid var(--border-hairline);
-      box-shadow:
-        inset 0 1px 0 0 rgba(255, 255, 255, 0.12),
-        0 24px 48px -18px rgba(0, 0, 0, 0.8);
+      background: #F8FAFC;
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-card);
       display: flex;
       flex-direction: column;
       overflow: hidden;
     }
 
     .term-bar {
-      padding: 14px 20px;
-      border-bottom: 1px solid var(--border-hairline);
-      background: rgba(255, 255, 255, 0.02);
+      padding: 13px 18px;
+      border-bottom: 1px solid var(--border);
+      background: #F1F5F9;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
+      flex-wrap: wrap;
     }
 
     .traffic-lights {
@@ -820,21 +656,20 @@
       width: 10px;
       height: 10px;
       border-radius: 50%;
-      background: #27272a;
-      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: #CBD5E1;
     }
 
-    .traffic-lights span:nth-child(1) { background: #3f3f46; }
-    .traffic-lights span:nth-child(2) { background: #52525b; }
-    .traffic-lights span:nth-child(3) { background: var(--accent-orange); border: none; }
+    .traffic-lights span:nth-child(1) { background: #FDA4AF; }
+    .traffic-lights span:nth-child(2) { background: #FCD34D; }
+    .traffic-lights span:nth-child(3) { background: #6EE7B7; }
 
     .term-tabs {
       display: flex;
       gap: 4px;
       padding: 3px;
       border-radius: 999px;
-      background: rgba(255, 255, 255, 0.04);
-      border: 1px solid var(--border-hairline);
+      background: rgba(15, 23, 42, 0.05);
+      border: 1px solid var(--border);
     }
 
     .term-tab {
@@ -846,12 +681,14 @@
       border-radius: 999px;
       font-family: var(--font-mono);
       font-size: 11.5px;
+      font-weight: 500;
       transition: all 0.2s ease;
     }
 
     .term-tab.active {
-      background: rgba(255, 255, 255, 0.12);
+      background: #FFFFFF;
       color: var(--text-primary);
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
     }
 
     .term-body {
@@ -859,73 +696,16 @@
       font-family: var(--font-mono);
       font-size: 12.5px;
       line-height: 1.75;
-      color: #e4e4e7;
+      color: #1E293B;
       white-space: pre;
       overflow-x: auto;
       flex: 1;
     }
 
-    /* Dual Preview Showcase */
-    .preview-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 20px;
-    }
-
-    .feed-item {
-      padding: 16px 18px;
-      border-radius: 16px;
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid rgba(255, 255, 255, 0.07);
-      margin-bottom: 12px;
-      transition: background 0.2s ease, border-color 0.2s ease;
-    }
-
-    .feed-item:last-child {
-      margin-bottom: 0;
-    }
-
-    .feed-item:hover {
-      background: rgba(255, 255, 255, 0.055);
-      border-color: rgba(255, 255, 255, 0.14);
-    }
-
-    .feed-top {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 8px;
-    }
-
-    .feed-name {
-      font-size: 14.5px;
-      font-weight: 600;
-      color: var(--text-primary);
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .feed-price {
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: var(--text-primary);
-      padding: 2px 8px;
-      border-radius: 6px;
-      background: rgba(255, 255, 255, 0.07);
-    }
-
-    .feed-meta {
-      font-size: 12.5px;
-      color: var(--text-secondary);
-      line-height: 1.6;
-    }
-
     /* Footer */
     footer {
-      padding: 48px 0 64px;
-      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      padding: 40px 0 56px;
+      border-top: 1px solid var(--border);
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -946,31 +726,27 @@
     }
 
     @media (max-width: 960px) {
-      .span-7, .span-5, .span-6 { grid-column: span 12; }
-      .studio-grid, .preview-grid { grid-template-columns: 1fr; }
+      .studio-grid { grid-template-columns: 1fr; }
       .stage-container { height: 420px; }
       .nav-links { display: none; }
+      main { padding: 0 18px; }
     }
   </style>
 </head>
 <body>
 
-  <!-- Magnetic Cursor & Dot -->
-  <div class="cursor-halo" id="cursor-halo"></div>
-  <div class="cursor-dot" id="cursor-dot"></div>
-
-  <!-- Apple Floating Glass Header -->
+  <!-- Floating Frosted-White Header -->
   <div class="nav-wrapper">
     <header class="nav">
-      <a href="#" class="brand" data-magnetic>
+      <a href="#" class="brand">
         <span class="brand-pulse"></span>
         <span>Weekend Radar</span>
       </a>
       <nav class="nav-links">
-        <a href="#studio" data-magnetic>配置生成器</a>
+        <a href="#studio">配置生成器</a>
       </nav>
-      <a href="https://github.com/javaht/weekend-radar" target="_blank" rel="noopener" class="nav-cta" data-magnetic>
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.05 11.05 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.62 1.59.23 2.76.11 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+      <a href="https://github.com/javaht/weekend-radar" target="_blank" rel="noopener" class="nav-cta">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.05 11.05 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.62 1.59.23 2.76.11 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
         GitHub
       </a>
     </header>
@@ -979,67 +755,66 @@
   <main>
     <!-- HERO -->
     <div class="hero">
-      <div class="hero-badge">
-        <span class="dot"></span>
-        <span>Open Source · <strong>13 Cities</strong> · <strong>9 AI Providers</strong> · <strong>7 Webhooks</strong></span>
-      </div>
+      <h1>活动雷达，等你参加。</h1>
+      <p class="hero-sub">
+        周末去哪玩？自动追踪全城漫展、特展、市集与演出，在好去处刚上线时轻声提醒你。
+      </p>
 
-      <h1 style="white-space:nowrap">活动雷达，等你参加。</h1>
-
-      <!-- Apple Segmented Control for Target City -->
+      <!-- 13-City Segmented Switcher -->
       <div class="segmented-wrap" id="hero-city-seg">
-        <button class="seg-btn active" data-city="北京" data-magnetic>北京 <span class="code-tag">110000</span></button>
-        <button class="seg-btn" data-city="上海" data-magnetic>上海 <span class="code-tag">310000</span></button>
-        <button class="seg-btn" data-city="广州" data-magnetic>广州 <span class="code-tag">440100</span></button>
-        <button class="seg-btn" data-city="深圳" data-magnetic>深圳 <span class="code-tag">440300</span></button>
-        <button class="seg-btn" data-city="杭州" data-magnetic>杭州 <span class="code-tag">330100</span></button>
-        <button class="seg-btn" data-city="成都" data-magnetic>成都 <span class="code-tag">510100</span></button>
-        <button class="seg-btn" data-city="武汉" data-magnetic>武汉 <span class="code-tag">420100</span></button>
-        <button class="seg-btn" data-city="南京" data-magnetic>南京 <span class="code-tag">320100</span></button>
-        <button class="seg-btn" data-city="西安" data-magnetic>西安 <span class="code-tag">610100</span></button>
-        <button class="seg-btn" data-city="重庆" data-magnetic>重庆 <span class="code-tag">500000</span></button>
-        <button class="seg-btn" data-city="苏州" data-magnetic>苏州 <span class="code-tag">320500</span></button>
-        <button class="seg-btn" data-city="天津" data-magnetic>天津 <span class="code-tag">120000</span></button>
-        <button class="seg-btn" data-city="长沙" data-magnetic>长沙 <span class="code-tag">430100</span></button>
+        <button class="seg-btn active" data-city="北京">北京</button>
+        <button class="seg-btn" data-city="上海">上海</button>
+        <button class="seg-btn" data-city="广州">广州</button>
+        <button class="seg-btn" data-city="深圳">深圳</button>
+        <button class="seg-btn" data-city="杭州">杭州</button>
+        <button class="seg-btn" data-city="成都">成都</button>
+        <button class="seg-btn" data-city="武汉">武汉</button>
+        <button class="seg-btn" data-city="南京">南京</button>
+        <button class="seg-btn" data-city="西安">西安</button>
+        <button class="seg-btn" data-city="重庆">重庆</button>
+        <button class="seg-btn" data-city="苏州">苏州</button>
+        <button class="seg-btn" data-city="天津">天津</button>
+        <button class="seg-btn" data-city="长沙">长沙</button>
       </div>
 
-      <!-- THREE.JS TITANIUM MONOCHROME + ACCENT STAGE -->
+      <!-- THREE.JS DAYLIGHT MAP STAGE -->
       <div class="stage-container" id="radar-stage">
         <canvas id="radar-canvas"></canvas>
         <div class="label-layer" id="district-label-layer"></div>
+        <div class="bubble-layer" id="event-bubble-layer"></div>
 
         <div class="stage-hud-top">
           <div class="glass-pill">
-            <div class="k">Target Lock</div>
+            <div class="k">当前城市 · Weekend Radar</div>
             <div><span class="dot-orange"></span><span class="v" id="hud-city">北京 · BEIJING</span></div>
-            <div><span class="v" id="hud-coords" style="color:var(--text-secondary)">39.9042° N, 116.4074° E</span></div>
+            <div id="hud-coverage">已覆盖 16 个城区 · 实时监测中</div>
           </div>
 
           <div class="glass-pill" style="text-align:right">
-            <div class="k">Telemetry</div>
-            <div>ADCODE <span class="v" id="hud-adcode">110000</span> · DAMAI <span class="v" id="hud-damai">101010100</span></div>
-            <div><span class="dot-green"></span><span class="v" id="hud-nodes">28 Active Signals</span> · Confirm ×2</div>
+            <div class="k">实时雷达 · Live Coverage</div>
+            <div><span class="dot-green"></span><span class="v" id="hud-nodes">本周发现 28 场活动</span></div>
+            <div>双源核验 · 漫展 / 特展 / 市集 / 演出</div>
           </div>
         </div>
 
         <div class="stage-hud-bottom">
           <div class="legend-bar">
-            <span><i class="dot-amber"></i>金色节点 = 被天雷击中的活动区</span>
-            <span><i class="dot-white"></i>白色节点 = 待点亮城区</span>
-            <span><i class="dot-silver"></i>分形电弧 = 从天而降的闪电</span>
+            <span><i class="dot-orange"></i>暖色光点 = 热门活动区</span>
+            <span><i class="dot-blue"></i>扫描波纹 = 雷达巡检中</span>
+            <span><i class="dot-green"></i>悬浮胶囊 = 实时活动速览</span>
           </div>
-          <div class="stage-hint">闪电自云层劈落击中节点 · 拖拽旋转视角 · 点击激起脉冲</div>
+          <div class="stage-hint">拖拽旋转视角 · 悬停抬升点阵 · 点击泛起涟漪</div>
         </div>
       </div>
 
       <!-- Quick Copy CLI Pill -->
       <div class="quick-cmd-bar">
         <code id="hero-cmd-text">$ ./weekend-radar <span class="hl">--city</span> 北京 <span class="hl">--provider</span> deepseek <span class="hl">--channel</span> feishu <span class="hl">--run</span></code>
-        <button class="btn-pill-copy" id="hero-copy-btn" data-magnetic>复制命令</button>
+        <button class="btn-pill-copy" id="hero-copy-btn">复制命令</button>
       </div>
     </div>
 
-    <!-- SECTION 02: INTERACTIVE STUDIO -->
+    <!-- SECTION 01: INTERACTIVE STUDIO -->
     <section id="studio">
       <div class="sec-header">
         <div>
@@ -1056,71 +831,71 @@
           <div>
             <div class="ctrl-head">
               <span>TARGET CITY / 目标城市</span>
-              <span id="st-city-meta" style="color:var(--text-primary)">北京 · 110000</span>
+              <span id="st-city-meta" style="color:var(--text-primary);font-weight:600">北京 · BEIJING</span>
             </div>
             <div class="ctrl-chips" id="st-cities">
-              <button class="apple-chip selected" data-city="北京" data-magnetic>北京</button>
-              <button class="apple-chip" data-city="上海" data-magnetic>上海</button>
-              <button class="apple-chip" data-city="广州" data-magnetic>广州</button>
-              <button class="apple-chip" data-city="深圳" data-magnetic>深圳</button>
-              <button class="apple-chip" data-city="杭州" data-magnetic>杭州</button>
-              <button class="apple-chip" data-city="成都" data-magnetic>成都</button>
-              <button class="apple-chip" data-city="武汉" data-magnetic>武汉</button>
-              <button class="apple-chip" data-city="南京" data-magnetic>南京</button>
-              <button class="apple-chip" data-city="西安" data-magnetic>西安</button>
-              <button class="apple-chip" data-city="重庆" data-magnetic>重庆</button>
-              <button class="apple-chip" data-city="苏州" data-magnetic>苏州</button>
-              <button class="apple-chip" data-city="天津" data-magnetic>天津</button>
-              <button class="apple-chip" data-city="长沙" data-magnetic>长沙</button>
+              <button class="apple-chip selected" data-city="北京">北京</button>
+              <button class="apple-chip" data-city="上海">上海</button>
+              <button class="apple-chip" data-city="广州">广州</button>
+              <button class="apple-chip" data-city="深圳">深圳</button>
+              <button class="apple-chip" data-city="杭州">杭州</button>
+              <button class="apple-chip" data-city="成都">成都</button>
+              <button class="apple-chip" data-city="武汉">武汉</button>
+              <button class="apple-chip" data-city="南京">南京</button>
+              <button class="apple-chip" data-city="西安">西安</button>
+              <button class="apple-chip" data-city="重庆">重庆</button>
+              <button class="apple-chip" data-city="苏州">苏州</button>
+              <button class="apple-chip" data-city="天津">天津</button>
+              <button class="apple-chip" data-city="长沙">长沙</button>
             </div>
           </div>
 
           <div>
             <div class="ctrl-head">
               <span>AI PROVIDER / 模型服务商</span>
-              <span id="st-prov-meta" style="color:var(--accent-blue)">deepseek-chat</span>
+              <span id="st-prov-meta" style="color:var(--accent-blue);font-weight:600">deepseek-chat</span>
             </div>
             <div class="ctrl-chips" id="st-providers">
-              <button class="apple-chip selected" data-provider="deepseek" data-magnetic>DeepSeek</button>
-              <button class="apple-chip" data-provider="openai" data-magnetic>OpenAI</button>
-              <button class="apple-chip" data-provider="anthropic" data-magnetic>Anthropic</button>
-              <button class="apple-chip" data-provider="siliconflow" data-magnetic>SiliconFlow</button>
-              <button class="apple-chip" data-provider="openrouter" data-magnetic>OpenRouter</button>
-              <button class="apple-chip" data-provider="dashscope" data-magnetic>阿里百炼</button>
-              <button class="apple-chip" data-provider="zhipu" data-magnetic>智谱 GLM</button>
-              <button class="apple-chip" data-provider="ollama" data-magnetic>Ollama</button>
-              <button class="apple-chip" data-provider="magic" data-magnetic>Magic 网关</button>
+              <button class="apple-chip selected" data-provider="deepseek">DeepSeek</button>
+              <button class="apple-chip" data-provider="openai">OpenAI</button>
+              <button class="apple-chip" data-provider="anthropic">Anthropic</button>
+              <button class="apple-chip" data-provider="siliconflow">SiliconFlow</button>
+              <button class="apple-chip" data-provider="openrouter">OpenRouter</button>
+              <button class="apple-chip" data-provider="dashscope">阿里百炼</button>
+              <button class="apple-chip" data-provider="zhipu">智谱 GLM</button>
+              <button class="apple-chip" data-provider="ollama">Ollama</button>
+              <button class="apple-chip" data-provider="magic">Magic 网关</button>
             </div>
           </div>
 
           <div>
             <div class="ctrl-head">
               <span>WEBHOOK CHANNELS / 推送渠道（可多选）</span>
-              <span id="st-ch-meta" style="color:var(--accent-orange)">feishu</span>
+              <span id="st-ch-meta" style="color:var(--accent-orange);font-weight:600">feishu</span>
             </div>
             <div class="ctrl-chips" id="st-channels">
-              <button class="apple-chip selected" data-channel="feishu" data-magnetic>飞书</button>
-              <button class="apple-chip" data-channel="wecom" data-magnetic>企业微信</button>
-              <button class="apple-chip" data-channel="dingtalk" data-magnetic>钉钉</button>
-              <button class="apple-chip" data-channel="bark" data-magnetic>Bark</button>
-              <button class="apple-chip" data-channel="telegram" data-magnetic>Telegram</button>
-              <button class="apple-chip" data-channel="serverchan" data-magnetic>Server酱</button>
-              <button class="apple-chip" data-channel="pushdeer" data-magnetic>PushDeer</button>
+              <button class="apple-chip selected" data-channel="feishu">飞书</button>
+              <button class="apple-chip" data-channel="wecom">企业微信</button>
+              <button class="apple-chip" data-channel="dingtalk">钉钉</button>
+              <button class="apple-chip" data-channel="bark">Bark</button>
+              <button class="apple-chip" data-channel="telegram">Telegram</button>
+              <button class="apple-chip" data-channel="serverchan">Server酱</button>
+              <button class="apple-chip" data-channel="pushdeer">PushDeer</button>
             </div>
           </div>
         </div>
 
         <div class="studio-terminal">
           <div class="term-bar">
-            <div class="traffic-lights">
+            <div class="traffic-lights" aria-hidden="true">
               <span></span><span></span><span></span>
             </div>
             <div class="term-tabs">
-              <button class="term-tab active" data-tab="docker" data-magnetic>Docker</button>
-              <button class="term-tab" data-tab="cli" data-magnetic>CLI</button>
-              <button class="term-tab" data-tab="ini" data-magnetic>config.ini</button>
+              <button class="term-tab active" data-tab="docker">Docker</button>
+              <button class="term-tab" data-tab="cli">CLI</button>
+              <button class="term-tab" data-tab="ini">config.ini</button>
             </div>
-            <button class="btn-pill-copy" id="st-copy-btn" data-magnetic>复制代码</button>
+            <button class="btn-pill-copy" id="st-copy-btn">复制代码</button>
           </div>
           <pre class="term-body" id="st-code-output"></pre>
         </div>
@@ -1128,7 +903,7 @@
     </section>
 
     <footer>
-      <div>Weekend Radar · Designed with precision · MIT License</div>
+      <div>Weekend Radar · MIT License</div>
       <div>
         <a href="https://github.com/javaht/weekend-radar" target="_blank" rel="noopener">github.com/javaht/weekend-radar</a>
       </div>
@@ -1143,48 +918,109 @@
     // =========================================================================
     const CITY_DATA = {
       "北京": {
-        en: "BEIJING", lat: 39.9042, lon: 116.4074, adcode: "110000", damai: "101010100",
-        bendibao: "bj", douban: "beijing", nodes: 28,
+        en: "BEIJING", nodes: 28,
         events: [
-          { name: "第三届赤马 EDC Showcase 动漫展", date: "11-07 ~ 11-08", venue: "北京首钢国际会展中心 1号馆", price: "¥168-399", tags: "★有实物 ｜ ◆i人友好", dot: "orange" },
-          { name: "中国国家博物馆 · 古代科技文物特展", date: "11-07 ~ 11-30", venue: "中国国家博物馆 北3展厅", price: "免费预约", tags: "◆i人友好 ｜ 官方特展", dot: "green" },
-          { name: "OpenAtom 开源开发者周北京沙龙", date: "11-08", venue: "中关村创业大街 3W", price: "免费", tags: "🔄 变更：地址 望京SOHO → 中关村创业大街", dot: "blue" }
+          { short: "赤马动漫展", district: "石景山区", price: "¥168" },
+          { short: "国博古代科技展", district: "东城区", price: "免费预约" },
+          { short: "开源开发者沙龙", district: "海淀区", price: "免费" }
         ]
       },
       "上海": {
-        en: "SHANGHAI", lat: 31.2304, lon: 121.4737, adcode: "310000", damai: "101020100",
-        bendibao: "sh", douban: "shanghai", nodes: 34,
+        en: "SHANGHAI", nodes: 34,
         events: [
-          { name: "COMICUP 同人创作交流展 (上海站)", date: "11-07 ~ 11-08", venue: "国家会展中心(上海)", price: "¥98-168", tags: "★有实物 ｜ ◆i人友好", dot: "orange" },
-          { name: "上海博物馆东馆 · 江南造物特展", date: "11-01 ~ 11-30", venue: "上海博物馆东馆", price: "免费", tags: "◆i人友好 ｜ 持续展出", dot: "green" },
-          { name: "Indienova 独立游戏开发者周末试玩会", date: "11-08", venue: "上海世博展览馆 H2", price: "¥68起", tags: "★有实物(试玩集章) ｜ ◆i人友好", dot: "blue" }
+          { short: "CP 同人交流展", district: "青浦区", price: "¥98起" },
+          { short: "江南造物特展", district: "浦东新区", price: "免费" },
+          { short: "独游周末试玩会", district: "徐汇区", price: "¥68起" }
         ]
       },
       "广州": {
-        en: "GUANGZHOU", lat: 23.1291, lon: 113.2644, adcode: "440100", damai: "101280100",
-        bendibao: "gz", douban: "guangzhou", nodes: 22,
+        en: "GUANGZHOU", nodes: 22,
         events: [
-          { name: "萤火虫动漫游戏嘉年华 · 秋季特展", date: "11-07 ~ 11-08", venue: "保利世贸博览馆 1-4号馆", price: "¥75-128", tags: "★有实物 ｜ ◆i人友好", dot: "orange" },
-          { name: "广交会展馆 · 华南数字创客博览会", date: "11-06 ~ 11-08", venue: "中国进出口商品交易会展馆", price: "官网预登记", tags: "★周末场 ｜ B2B博览会", dot: "blue" }
+          { short: "萤火虫动漫展", district: "海珠区", price: "¥75起" },
+          { short: "潮州木雕特展", district: "天河区", price: "免费预约" },
+          { short: "独立咖啡市集", district: "越秀区", price: "免费" }
         ]
       },
       "深圳": {
-        en: "SHENZHEN", lat: 22.5431, lon: 114.0579, adcode: "440300", damai: "101280600",
-        bendibao: "sz", douban: "shenzhen", nodes: 25,
+        en: "SHENZHEN", nodes: 25,
         events: [
-          { name: "深圳国际电玩节 & 潮玩艺术市集", date: "11-07 ~ 11-08", venue: "深圳国际会展中心(宝安)", price: "¥80起", tags: "★有实物 ｜ ◆i人友好", dot: "orange" },
-          { name: "AI Agent & Rust 系统工程深圳 Meetup", date: "11-07", venue: "南山科技园 讯美广场", price: "免费", tags: "⏰ 剩 2 天截止 ｜ ★有实物", dot: "blue" }
+          { short: "潮玩艺术市集", district: "宝安区", price: "¥80起" },
+          { short: "Rust 技术沙龙", district: "南山区", price: "免费" },
+          { short: "复古黑胶淘货日", district: "福田区", price: "免费" }
         ]
       },
-      "杭州": { en: "HANGZHOU", lat: 30.2741, lon: 120.1551, adcode: "330100", damai: "101210100", bendibao: "hz", douban: "hangzhou", nodes: 19, events: [] },
-      "成都": { en: "CHENGDU", lat: 30.5728, lon: 104.0668, adcode: "510100", damai: "101270100", bendibao: "cd", douban: "chengdu", nodes: 21, events: [] },
-      "武汉": { en: "WUHAN", lat: 30.5928, lon: 114.3055, adcode: "420100", damai: "101200100", bendibao: "wh", douban: "wuhan", nodes: 16, events: [] },
-      "南京": { en: "NANJING", lat: 32.0603, lon: 118.7969, adcode: "320100", damai: "101190100", bendibao: "nj", douban: "nanjing", nodes: 17, events: [] },
-      "西安": { en: "XI'AN", lat: 34.3416, lon: 108.9398, adcode: "610100", damai: "101110100", bendibao: "xa", douban: "xian", nodes: 15, events: [] },
-      "重庆": { en: "CHONGQING", lat: 29.5630, lon: 106.5516, adcode: "500000", damai: "101040100", bendibao: "cq", douban: "chongqing", nodes: 18, events: [] },
-      "苏州": { en: "SUZHOU", lat: 31.2989, lon: 120.5853, adcode: "320500", damai: "101190400", bendibao: "suzhou", douban: "suzhou", nodes: 14, events: [] },
-      "天津": { en: "TIANJIN", lat: 39.0842, lon: 117.2010, adcode: "120000", damai: "101030100", bendibao: "tj", douban: "tianjin", nodes: 13, events: [] },
-      "长沙": { en: "CHANGSHA", lat: 28.2282, lon: 112.9388, adcode: "430100", damai: "101250100", bendibao: "cs", douban: "changsha", nodes: 15, events: [] }
+      "杭州": {
+        en: "HANGZHOU", nodes: 19,
+        events: [
+          { short: "秋冬同人市集", district: "滨江区", price: "¥68起" },
+          { short: "山水意境特展", district: "西湖区", price: "免费预约" },
+          { short: "独立插画书展", district: "余杭区", price: "免费" }
+        ]
+      },
+      "成都": {
+        en: "CHENGDU", nodes: 21,
+        events: [
+          { short: "CD 同人祭", district: "武侯区", price: "¥70起" },
+          { short: "古蜀光影特展", district: "青羊区", price: "免费预约" },
+          { short: "独立黑胶派对", district: "锦江区", price: "¥58" }
+        ]
+      },
+      "武汉": {
+        en: "WUHAN", nodes: 16,
+        events: [
+          { short: "艾妮动漫展", district: "汉阳区", price: "¥75起" },
+          { short: "楚地青铜特展", district: "武昌区", price: "免费预约" },
+          { short: "城市摄影漫步", district: "江岸区", price: "免费" }
+        ]
+      },
+      "南京": {
+        en: "NANJING", nodes: 17,
+        events: [
+          { short: "GJ 动漫展", district: "建邺区", price: "¥68起" },
+          { short: "金陵非遗特展", district: "玄武区", price: "免费预约" },
+          { short: "独立出版沙龙", district: "鼓楼区", price: "免费" }
+        ]
+      },
+      "西安": {
+        en: "XI'AN", nodes: 15,
+        events: [
+          { short: "长安国风游园", district: "曲江新区", price: "¥65起" },
+          { short: "丝路遗珍特展", district: "雁塔区", price: "免费预约" },
+          { short: "设计陶器市集", district: "新城区", price: "免费" }
+        ]
+      },
+      "重庆": {
+        en: "CHONGQING", nodes: 18,
+        events: [
+          { short: "西漫 WJ 展", district: "九龙坡区", price: "¥70起" },
+          { short: "青年雕塑特展", district: "沙坪坝区", price: "免费" },
+          { short: "落日独立市集", district: "渝中区", price: "免费" }
+        ]
+      },
+      "苏州": {
+        en: "SUZHOU", nodes: 14,
+        events: [
+          { short: "吴门雅集特展", district: "姑苏区", price: "免费预约" },
+          { short: "青年插画潮玩展", district: "吴中区", price: "¥58起" },
+          { short: "江南纸艺体验", district: "工业园区", price: "免费旁听" }
+        ]
+      },
+      "天津": {
+        en: "TIANJIN", nodes: 13,
+        events: [
+          { short: "洋楼建筑特展", district: "河西区", price: "免费预约" },
+          { short: "五大道咖啡市集", district: "和平区", price: "免费" },
+          { short: "电影原声音乐会", district: "河东区", price: "¥99起" }
+        ]
+      },
+      "长沙": {
+        en: "CHANGSHA", nodes: 15,
+        events: [
+          { short: "ACC 动漫展", district: "开福区", price: "¥65起" },
+          { short: "马王堆美学特展", district: "芙蓉区", price: "免费预约" },
+          { short: "光影文创市集", district: "岳麓区", price: "¥49起" }
+        ]
+      }
     };
 
     const PROVIDER_INFO = {
@@ -1217,115 +1053,49 @@
     };
 
     // =========================================================================
-    // 2. MAGNETIC CURSOR, TOUCH RIPPLE & BENTO 3D TILT + SPOTLIGHT
+    // 2. THREE.JS DAYLIGHT MAP + RADAR SWEEP + FLOATING EVENT CAPSULES
     // =========================================================================
-    (function initMicroInteractions() {
-      const halo = document.getElementById("cursor-halo");
-      const dot = document.getElementById("cursor-dot");
-      let mouseX = -100, mouseY = -100;
-      let haloX = -100, haloY = -100;
-      let hoveredEl = null;
-
-      window.addEventListener("pointermove", (e) => {
-        mouseX = e.clientX;
-        mouseY = e.clientY;
-        dot.style.transform = `translate3d(${mouseX - 2.5}px, ${mouseY - 2.5}px, 0)`;
-      });
-
-      // Touch / click ripple wave
-      window.addEventListener("pointerdown", (e) => {
-        halo.classList.add("is-active");
-        const ripple = document.createElement("div");
-        ripple.className = "touch-ripple";
-        ripple.style.width = "36px";
-        ripple.style.height = "36px";
-        ripple.style.left = `${e.clientX}px`;
-        ripple.style.top = `${e.clientY}px`;
-        document.body.appendChild(ripple);
-        setTimeout(() => ripple.remove(), 750);
-      });
-
-      window.addEventListener("pointerup", () => {
-        halo.classList.remove("is-active");
-      });
-
-      // Magnetic hover elements
-      document.querySelectorAll("[data-magnetic]").forEach((el) => {
-        el.addEventListener("pointerenter", () => {
-          hoveredEl = el;
-          const rect = el.getBoundingClientRect();
-          halo.style.width = `${rect.width + 10}px`;
-          halo.style.height = `${rect.height + 8}px`;
-          halo.style.borderRadius = getComputedStyle(el).borderRadius || "999px";
-          halo.style.background = "rgba(255, 255, 255, 0.06)";
-          halo.style.borderColor = "rgba(255, 255, 255, 0.28)";
-          dot.style.opacity = "0";
-        });
-        el.addEventListener("pointerleave", () => {
-          hoveredEl = null;
-          halo.style.width = "28px";
-          halo.style.height = "28px";
-          halo.style.borderRadius = "50%";
-          halo.style.background = "rgba(255, 255, 255, 0.08)";
-          halo.style.borderColor = "rgba(255, 255, 255, 0.22)";
-          dot.style.opacity = "1";
-          el.style.transform = "";
-        });
-        el.addEventListener("pointermove", (e) => {
-          const rect = el.getBoundingClientRect();
-          const dx = (e.clientX - (rect.left + rect.width / 2)) * 0.16;
-          const dy = (e.clientY - (rect.top + rect.height / 2)) * 0.16;
-          el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
-        });
-      });
-
-      function tickCursor() {
-        requestAnimationFrame(tickCursor);
-        if (hoveredEl) {
-          const rect = hoveredEl.getBoundingClientRect();
-          const tx = rect.left + rect.width / 2 - (rect.width + 10) / 2;
-          const ty = rect.top + rect.height / 2 - (rect.height + 8) / 2;
-          haloX += (tx - haloX) * 0.28;
-          haloY += (ty - haloY) * 0.28;
-        } else {
-          haloX += (mouseX - 14 - haloX) * 0.22;
-          haloY += (mouseY - 14 - haloY) * 0.22;
-        }
-        halo.style.transform = `translate3d(${haloX}px, ${haloY}px, 0)`;
-      }
-      tickCursor();
-
-      // Bento Card Specular Spotlight + Subtle 3D Tilt
-      document.querySelectorAll("[data-tilt]").forEach((card) => {
-        card.addEventListener("pointermove", (e) => {
-          const rect = card.getBoundingClientRect();
-          const x = e.clientX - rect.left;
-          const y = e.clientY - rect.top;
-          card.style.setProperty("--mouse-x", `${x}px`);
-          card.style.setProperty("--mouse-y", `${y}px`);
-          const rx = ((y / rect.height) - 0.5) * -3.2;
-          const ry = ((x / rect.width) - 0.5) * 3.2;
-          card.style.transform = `perspective(900px) rotateX(${rx}deg) rotateY(${ry}deg) translateY(-2px)`;
-        });
-        card.addEventListener("pointerleave", () => {
-          card.style.transform = "";
-        });
-      });
-    })();
-
-    // =========================================================================
-    // 3. THREE.JS 3D CITY MAP SILHOUETTE + DISTRICT MESH + TOUCH PARTICLE FIELD
-    // =========================================================================
-    let emitThreeShockwave = () => {};
+    let emitThreeRipple = () => {};
     let switchThreeCity = () => {};
 
     (function initThreeStage() {
       const canvas = document.getElementById("radar-canvas");
       const stage = document.getElementById("radar-stage");
+      const labelLayer = document.getElementById("district-label-layer");
+      const bubbleLayer = document.getElementById("event-bubble-layer");
       if (!canvas || typeof THREE === "undefined") return;
 
+      const PALETTE = {
+        fogColor: 0xEEF2F7,
+        fogDensity: 0.042,
+        axisColor: 0x94A3B8,
+        axisOpacity: 0.28,
+        rangeRingColor: 0x0EA5E9,
+        rangeRingOpacity: 0.14,
+        distLineColor: 0x64748B,
+        distLineOpacity: 0.28,
+        outerTopColor: 0x334155,
+        outerTopOpacity: 0.72,
+        outerBotColor: 0x94A3B8,
+        outerBotOpacity: 0.34,
+        strutColor: 0x94A3B8,
+        strutOpacity: 0.22,
+        dotBaseRGB: [0.58, 0.65, 0.75],
+        dotScanRGB: [0.055, 0.647, 0.914],
+        dotGlowRGB: [1.0, 0.353, 0.212],
+        dotOpacity: 0.78,
+        dotSize: 0.032,
+        nodeIdleHex: 0x94A3B8,
+        nodeActiveHex: 0xFF5A36,
+        stemColor: 0x64748B,
+        stemOpacity: 0.38,
+        radarSweepHex: 0x0EA5E9,
+        rippleHex: 0x0EA5E9,
+        rippleWarmHex: 0xFF5A36
+      };
+
       const scene = new THREE.Scene();
-      scene.fog = new THREE.FogExp2(0x050507, 0.075);
+      scene.fog = new THREE.FogExp2(PALETTE.fogColor, PALETTE.fogDensity);
 
       const camera = new THREE.PerspectiveCamera(38, stage.clientWidth / stage.clientHeight, 0.1, 100);
       camera.position.set(0, 4.35, 4.95);
@@ -1338,17 +1108,99 @@
       const root = new THREE.Group();
       scene.add(root);
 
-      // Subtle reference coordinate crosshairs underneath the city slab (non-circular)
+      // Subtle base coordinate crosshairs
       const axisPts = [
-        new THREE.Vector3(-2.8, -0.18, 0), new THREE.Vector3(2.8, -0.18, 0),
-        new THREE.Vector3(0, -0.18, -2.8), new THREE.Vector3(0, -0.18, 2.8)
+        new THREE.Vector3(-2.75, -0.18, 0), new THREE.Vector3(2.75, -0.18, 0),
+        new THREE.Vector3(0, -0.18, -2.75), new THREE.Vector3(0, -0.18, 2.75)
       ];
       root.add(new THREE.LineSegments(
         new THREE.BufferGeometry().setFromPoints(axisPts),
-        new THREE.LineBasicMaterial({ color: 0x3f3f46, transparent: true, opacity: 0.25 })
+        new THREE.LineBasicMaterial({ color: PALETTE.axisColor, transparent: true, opacity: PALETTE.axisOpacity })
       ));
 
-      // Groups that rebuild when switching city
+      // Concentric radar range rings
+      const rangeRingMat = new THREE.MeshBasicMaterial({
+        color: PALETTE.rangeRingColor,
+        transparent: true,
+        opacity: PALETTE.rangeRingOpacity,
+        side: THREE.DoubleSide,
+        depthWrite: false
+      });
+      [0.85, 1.65, 2.45].forEach((r) => {
+        const rg = new THREE.RingGeometry(r - 0.012, r + 0.012, 96);
+        rg.rotateX(-Math.PI / 2);
+        const rm = new THREE.Mesh(rg, rangeRingMat);
+        rm.position.y = -0.175;
+        root.add(rm);
+      });
+
+      // Soft rotating radar sweep sector (NormalBlending for light backdrop)
+      function makeSweepTexture() {
+        const size = 512;
+        const c = document.createElement("canvas");
+        c.width = c.height = size;
+        const ctx = c.getContext("2d");
+        const cx = size / 2;
+        const cy = size / 2;
+        const R = size / 2 - 4;
+        const arcSpan = Math.PI * 0.28;
+        const steps = 42;
+        for (let i = 0; i < steps; i++) {
+          const t0 = i / steps;
+          const t1 = (i + 1.2) / steps;
+          const a0 = t0 * arcSpan;
+          const a1 = Math.min(arcSpan, t1 * arcSpan);
+          const alpha = Math.pow(1 - t0, 1.8) * 0.92;
+          const grad = ctx.createRadialGradient(cx, cy, R * 0.04, cx, cy, R);
+          grad.addColorStop(0, `rgba(255,255,255,${(alpha * 0.30).toFixed(3)})`);
+          grad.addColorStop(0.65, `rgba(255,255,255,${(alpha * 0.65).toFixed(3)})`);
+          grad.addColorStop(1, `rgba(255,255,255,${(alpha * 0.95).toFixed(3)})`);
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.arc(cx, cy, R, a0, a1);
+          ctx.closePath();
+          ctx.fill();
+        }
+        const tex = new THREE.CanvasTexture(c);
+        tex.needsUpdate = true;
+        return tex;
+      }
+
+      const radarGroup = new THREE.Group();
+      const sweepGeo = new THREE.PlaneGeometry(5.2, 5.2);
+      sweepGeo.rotateX(-Math.PI / 2);
+      const sweepSector = new THREE.Mesh(
+        sweepGeo,
+        new THREE.MeshBasicMaterial({
+          map: makeSweepTexture(),
+          color: PALETTE.radarSweepHex,
+          transparent: true,
+          opacity: 0.34,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.NormalBlending
+        })
+      );
+      sweepSector.position.y = 0.016;
+      radarGroup.add(sweepSector);
+
+      const sweepLine = new THREE.Line(
+        new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0.02, 0),
+          new THREE.Vector3(2.58, 0.02, 0)
+        ]),
+        new THREE.LineBasicMaterial({
+          color: PALETTE.radarSweepHex,
+          transparent: true,
+          opacity: 0.58,
+          depthWrite: false,
+          blending: THREE.NormalBlending
+        })
+      );
+      radarGroup.add(sweepLine);
+      root.add(radarGroup);
+
       const mapWireGroup = new THREE.Group();
       const beaconGroup = new THREE.Group();
       root.add(mapWireGroup);
@@ -1356,22 +1208,77 @@
 
       let cloudPoints = null;
       let cloudGeo = null;
+      let cloudMat = null;
       let basePos = [];
-      const beacons = [];
-      const lightnings = [];
-      let lastSpawn = -1e9;
-      const GOLD = new THREE.Color(0xffb300);
-      const SILVER = new THREE.Color(0xe4e4e7);
-      const labelLayer = document.getElementById("district-label-layer");
+      let beacons = [];
       let districtLabels = [];
+      const ripples = [];
+      const bubbles = [];
+
+      let sweepAngle = 0.4;
+      let lastBubbleSpawn = -10;
+      let bubbleCursor = 0;
+
+      const tmpIdleColor = new THREE.Color(PALETTE.nodeIdleHex);
+      const tmpActiveColor = new THREE.Color(PALETTE.nodeActiveHex);
+      const tmpProjVec = new THREE.Vector3();
+
+      function normalizeAngle(a) {
+        let r = a % (Math.PI * 2);
+        if (r < 0) r += Math.PI * 2;
+        return r;
+      }
+
+      function disposeGroup(grp) {
+        while (grp.children.length) {
+          const obj = grp.children[0];
+          grp.remove(obj);
+          if (obj.geometry) obj.geometry.dispose();
+          if (obj.material) {
+            if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+            else obj.material.dispose();
+          }
+        }
+      }
+
+      function clearEffects() {
+        while (ripples.length) {
+          const w = ripples.pop();
+          root.remove(w.mesh);
+          w.mesh.geometry.dispose();
+          w.mat.dispose();
+        }
+        while (bubbles.length) {
+          const b = bubbles.pop();
+          if (b.el.parentNode) b.el.parentNode.removeChild(b.el);
+        }
+      }
+
+      function pointInRing(x, z, ring) {
+        let inside = false;
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+          const xi = ring[i][0], zi = ring[i][1];
+          const xj = ring[j][0], zj = ring[j][1];
+          const intersect = ((zi > z) !== (zj > z)) &&
+            (x < (xj - xi) * (z - zi) / ((zj - zi) || 1e-9) + xi);
+          if (intersect) inside = !inside;
+        }
+        return inside;
+      }
+
+      function pointInCity(x, z, outerRings) {
+        for (let i = 0; i < outerRings.length; i++) {
+          if (pointInRing(x, z, outerRings[i])) return true;
+        }
+        return false;
+      }
 
       function rebuildDistrictLabels(cityName) {
         labelLayer.innerHTML = "";
         districtLabels = [];
         const geoData = (window.CITY_GEO && window.CITY_GEO[cityName]) || (window.CITY_GEO && window.CITY_GEO["北京"]);
         if (!geoData) return;
-        const items = geoData.labels || [];
-        items.forEach((item) => {
+        (geoData.labels || []).forEach((item) => {
           const el = document.createElement("span");
           el.className = "district-label";
           el.textContent = item.n;
@@ -1391,17 +1298,15 @@
         root.updateMatrixWorld(true);
         for (let i = 0; i < districtLabels.length; i++) {
           const item = districtLabels[i];
-          const projected = item.vec.clone();
-          root.localToWorld(projected);
-          projected.project(camera);
-          const px = (projected.x * 0.5 + 0.5) * w;
-          const py = (-projected.y * 0.5 + 0.5) * h;
+          tmpProjVec.copy(item.vec);
+          root.localToWorld(tmpProjVec);
+          tmpProjVec.project(camera);
+          const px = (tmpProjVec.x * 0.5 + 0.5) * w;
+          const py = (-tmpProjVec.y * 0.5 + 0.5) * h;
 
-          // Fade based on visible district area
           const baseAlpha = Math.min(1, item.area * 3.4);
-          let alpha = projected.z > 1 ? 0 : baseAlpha * 0.85;
+          let alpha = tmpProjVec.z > 1 ? 0 : baseAlpha * 0.88;
 
-          // Soft de-clutter for dense central districts
           if (alpha > 0.03) {
             for (let j = 0; j < i; j++) {
               const other = districtLabels[j];
@@ -1423,45 +1328,75 @@
         }
       }
 
-      // 2D Ray-casting Point-in-Polygon helper
-      function pointInRing(x, z, ring) {
-        let inside = false;
-        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-          const xi = ring[i][0], zi = ring[i][1];
-          const xj = ring[j][0], zj = ring[j][1];
-          const intersect = ((zi > z) !== (zj > z)) &&
-            (x < (xj - xi) * (z - zi) / ((zj - zi) || 1e-9) + xi);
-          if (intersect) inside = !inside;
+      emitThreeRipple = function (wx, wz, hexOverride, maxScale = 22, startOpacity = 0.6) {
+        const rGeo = new THREE.RingGeometry(0.045, 0.072, 64);
+        rGeo.rotateX(-Math.PI / 2);
+        const color = hexOverride !== undefined ? hexOverride : PALETTE.rippleHex;
+        const rMat = new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: startOpacity,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          blending: THREE.NormalBlending
+        });
+        const mesh = new THREE.Mesh(rGeo, rMat);
+        mesh.position.set(wx, 0.022, wz);
+        root.add(mesh);
+        ripples.push({
+          mesh,
+          mat: rMat,
+          s: 1,
+          maxScale,
+          startOpacity,
+          x: wx,
+          z: wz,
+          radius: 0.058,
+          isWarm: color === PALETTE.rippleWarmHex
+        });
+      };
+
+      function spawnEventBubble(beacon, eventObj) {
+        if (bubbles.length >= 2) {
+          const oldest = bubbles.shift();
+          if (oldest.el.parentNode) oldest.el.parentNode.removeChild(oldest.el);
         }
-        return inside;
+        const el = document.createElement("div");
+        el.className = "event-bubble";
+        const isFree = eventObj.price.includes("免费");
+        el.innerHTML = `
+          <div class="bubble-head">
+            <span class="bubble-dist"><i class="bubble-dot ${isFree ? "free" : ""}"></i>${beacon.name}</span>
+            <span class="bubble-badge ${isFree ? "free" : ""}">${eventObj.price}</span>
+          </div>
+          <div class="bubble-title">${eventObj.short}</div>
+        `;
+        bubbleLayer.appendChild(el);
+        bubbles.push({ el, beacon, life: 0, maxLife: 3.6 });
       }
 
-      function pointInCity(x, z, outerRings) {
-        for (let i = 0; i < outerRings.length; i++) {
-          if (pointInRing(x, z, outerRings[i])) return true;
+      function findBeaconForEvent(ev) {
+        if (!beacons.length) return null;
+        if (ev.district) {
+          const exact = beacons.find((b) => b.name === ev.district);
+          if (exact) return exact;
         }
-        return false;
+        return beacons[Math.floor(Math.random() * beacons.length)];
       }
 
-      function disposeGroup(grp) {
-        while (grp.children.length) {
-          const obj = grp.children[0];
-          grp.remove(obj);
-          if (obj.geometry) obj.geometry.dispose();
-          if (obj.material) obj.material.dispose();
-        }
-      }
+      const clock = new THREE.Clock();
 
       function buildCityMap(cityName) {
         disposeGroup(mapWireGroup);
         disposeGroup(beaconGroup);
-        beacons.length = 0;
+        clearEffects();
+        beacons = [];
         basePos = [];
 
         if (cloudPoints) {
           root.remove(cloudPoints);
           cloudGeo.dispose();
-          cloudPoints.material.dispose();
+          cloudMat.dispose();
           cloudPoints = null;
         }
 
@@ -1472,28 +1407,26 @@
         const distRings = geoData.districts || [];
         const slabDepth = -0.18;
 
-        // 1) Internal District Division Lines (Subtle Space Gray)
         const distMat = new THREE.LineBasicMaterial({
-          color: 0xa1a1aa,
+          color: PALETTE.distLineColor,
           transparent: true,
-          opacity: 0.22
+          opacity: PALETTE.distLineOpacity
         });
         distRings.forEach((ring) => {
-          const pts = ring.map(p => new THREE.Vector3(p[0], 0.004, p[1]));
+          const pts = ring.map((p) => new THREE.Vector3(p[0], 0.004, p[1]));
           pts.push(new THREE.Vector3(ring[0][0], 0.004, ring[0][1]));
           mapWireGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), distMat));
         });
 
-        // 2) Crisp Titanium-White Top Outer Boundary + Extruded Base Rim + Vertical Edge Struts
         const topRimMat = new THREE.LineBasicMaterial({
-          color: 0xfafafa,
+          color: PALETTE.outerTopColor,
           transparent: true,
-          opacity: 0.92
+          opacity: PALETTE.outerTopOpacity
         });
         const botRimMat = new THREE.LineBasicMaterial({
-          color: 0x52525b,
+          color: PALETTE.outerBotColor,
           transparent: true,
-          opacity: 0.42
+          opacity: PALETTE.outerBotOpacity
         });
         const strutPts = [];
 
@@ -1520,21 +1453,20 @@
         if (strutPts.length) {
           mapWireGroup.add(new THREE.LineSegments(
             new THREE.BufferGeometry().setFromPoints(strutPts),
-            new THREE.LineBasicMaterial({ color: 0x71717a, transparent: true, opacity: 0.25 })
+            new THREE.LineBasicMaterial({ color: PALETTE.strutColor, transparent: true, opacity: PALETTE.strutOpacity })
           ));
         }
 
-        // 3) Acoustic Particle Lattice Strictly Clipped Inside the City Map Silhouette
+        // Clipped particle lattice inside the city silhouette
         const posArr = [];
         const colArr = [];
         const step = 0.072;
         for (let x = -2.45; x <= 2.45; x += step) {
           for (let z = -2.45; z <= 2.45; z += step) {
             if (pointInCity(x, z, outerRings)) {
-              const d = Math.hypot(x, z);
               posArr.push(x, 0, z);
-              colArr.push(0.72, 0.72, 0.76);
-              basePos.push({ x, z, d });
+              colArr.push(PALETTE.dotBaseRGB[0], PALETTE.dotBaseRGB[1], PALETTE.dotBaseRGB[2]);
+              basePos.push({ x, z, angle: normalizeAngle(Math.atan2(z, x)) });
             }
           }
         }
@@ -1542,27 +1474,25 @@
         cloudGeo = new THREE.BufferGeometry();
         cloudGeo.setAttribute("position", new THREE.Float32BufferAttribute(posArr, 3));
         cloudGeo.setAttribute("color", new THREE.Float32BufferAttribute(colArr, 3));
-        const cloudMat = new THREE.PointsMaterial({
-          size: 0.028,
+        cloudMat = new THREE.PointsMaterial({
+          size: PALETTE.dotSize,
           vertexColors: true,
           transparent: true,
-          opacity: 0.78
+          opacity: PALETTE.dotOpacity
         });
         cloudPoints = new THREE.Points(cloudGeo, cloudMat);
         root.add(cloudPoints);
 
-        // 4) District Event Nodes (one per district centroid) — white by default, gold when lightning passes
-        const geoForNodes = (window.CITY_GEO && window.CITY_GEO[cityName]) || (window.CITY_GEO && window.CITY_GEO["北京"]);
-        const nodeItems = (geoForNodes && geoForNodes.labels) || [];
-        nodeItems.forEach((item, idx) => {
+        // District nodes
+        (geoData.labels || []).forEach((item, idx) => {
           const x = item.p[0];
           const z = item.p[1];
-          const h = 0.12 + (idx % 5) * 0.055;
+          const h = 0.12 + (idx % 4) * 0.048;
 
           const stemMat = new THREE.LineBasicMaterial({
-            color: 0xfafafa,
+            color: PALETTE.stemColor,
             transparent: true,
-            opacity: 0.42
+            opacity: PALETTE.stemOpacity
           });
           const stem = new THREE.Line(
             new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(x, 0, z), new THREE.Vector3(x, h, z)]),
@@ -1570,292 +1500,41 @@
           );
           beaconGroup.add(stem);
 
-          const tipGeo = new THREE.SphereGeometry(0.034, 14, 14);
-          const tipMat = new THREE.MeshBasicMaterial({ color: 0xe4e4e7 });
+          const tipGeo = new THREE.SphereGeometry(0.036, 16, 16);
+          const tipMat = new THREE.MeshBasicMaterial({ color: PALETTE.nodeIdleHex });
           const tip = new THREE.Mesh(tipGeo, tipMat);
           tip.position.set(x, h, z);
           beaconGroup.add(tip);
 
-          beacons.push({ x, z, h, tip, tipMat, stemMat, gold: 0 });
+          beacons.push({
+            name: item.n,
+            x,
+            z,
+            h,
+            angle: normalizeAngle(Math.atan2(z, x)),
+            tip,
+            tipMat,
+            stemMat,
+            energy: 0
+          });
         });
-
-        // Cancel any in-flight lightning bolts when the city changes
-        clearLightnings();
 
         rebuildDistrictLabels(cityName);
-      }
 
-      // 5) Shockwaves on Click / City Switch
-      const waves = [];
-
-      // 6) Sky lightning: jagged bolts fall from the clouds onto district nodes like a lightning rod strike
-      function clearLightnings() {
-        lightnings.forEach(L => {
-          root.remove(L.line);
-          (L.strokes || []).forEach(s => { root.remove(s); s.material.dispose(); });
-          (L.halos || []).forEach(h => { root.remove(h); h.material.dispose(); });
-          root.remove(L.landRing);
-          root.remove(L.flash);
-          (L.branches || []).forEach(b => {
-            root.remove(b);
-            b.geometry.dispose();
-            b.material.dispose();
-          });
-          L.line.geometry.dispose();
-          L.line.material.dispose();
-          L.landRing.geometry.dispose();
-          L.landRing.material.dispose();
-          L.flash.geometry.dispose();
-          L.flash.material.dispose();
-        });
-        lightnings.length = 0;
-      }
-
-      // Soft radial glow texture (procedural, no external asset)
-      const flashCanvas = document.createElement("canvas");
-      flashCanvas.width = flashCanvas.height = 128;
-      const fc = flashCanvas.getContext("2d");
-      const grad = fc.createRadialGradient(64, 64, 0, 64, 64, 64);
-      grad.addColorStop(0, "rgba(255,244,196,1)");
-      grad.addColorStop(0.22, "rgba(255,196,56,0.85)");
-      grad.addColorStop(0.55, "rgba(255,152,0,0.25)");
-      grad.addColorStop(1, "rgba(255,140,0,0)");
-      fc.fillStyle = grad;
-      fc.fillRect(0, 0, 128, 128);
-      const flashTexture = new THREE.CanvasTexture(flashCanvas);
-
-      function makeSkyLightning(target) {
-        const N = 30;
-        const startY = 3.1 + Math.random() * 0.6;
-        const tx = target.x;
-        const ty = target.h;
-        const tz = target.z;
-
-        // Cloud origin above the node with a random offset
-        const sx = tx + (Math.random() - 0.5) * 1.5;
-        const sz = tz + (Math.random() - 0.5) * 1.5;
-
-        const pts = new Float32Array(N * 3);
-        let bx = sx, bz = sz;
-        for (let i = 0; i < N; i++) {
-          const f = i / (N - 1);
-          bx = sx + (tx - sx) * f + (Math.random() - 0.5) * 0.2 * (1 - f) + (Math.random() - 0.5) * 0.05;
-          bz = sz + (tz - sz) * f + (Math.random() - 0.5) * 0.2 * (1 - f) + (Math.random() - 0.5) * 0.05;
-          const by = startY + (ty - startY) * f;
-          if (i === N - 1) { bx = tx; bz = tz; }
-          pts[i * 3] = bx;
-          pts[i * 3 + 1] = by;
-          pts[i * 3 + 2] = bz;
-        }
-
-        const geo = new THREE.BufferGeometry();
-        geo.setAttribute("position", new THREE.BufferAttribute(pts, 3));
-        geo.setDrawRange(0, 1);
-        const line = new THREE.Line(geo, new THREE.LineBasicMaterial({
-          color: 0xffffff,
-          transparent: true,
-          opacity: 0.95,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false
-        }));
-        root.add(line);
-
-        // 5 offset passes fake a thick stroke (WebGL ignores linewidth), + 3 glow passes
-        const strokes = [];
-        [[0.012, 0, 0], [-0.008, 0, 0.007]].forEach((off) => {
-          const s = new THREE.Line(geo, new THREE.LineBasicMaterial({
-            color: 0xffffff,
-            transparent: true,
-            opacity: 0.82,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false
-          }));
-          s.position.set(off[0], off[1], off[2]);
-          root.add(s);
-          strokes.push(s);
-        });
-        const halos = [];
-        [[0.024, 0, 0], [-0.019, 0, 0.015]].forEach((off) => {
-          const halo = new THREE.Line(geo, new THREE.LineBasicMaterial({
-            color: 0x93c5fd,
-            transparent: true,
-            opacity: 0.4,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false
-          }));
-          halo.position.set(off[0], off[1], off[2]);
-          root.add(halo);
-          halos.push(halo);
-        });
-
-        const landGeo = new THREE.RingGeometry(0.085, 0.13, 48);
-        landGeo.rotateX(-Math.PI / 2);
-        const landRing = new THREE.Mesh(landGeo, new THREE.MeshBasicMaterial({
-          color: 0xffb300, transparent: true, opacity: 0, side: THREE.DoubleSide,
-          blending: THREE.AdditiveBlending, depthWrite: false
-        }));
-        landRing.position.set(tx, 0.02, tz);
-        root.add(landRing);
-
-        // Impact flash sprite (glow at strike point)
-        const flash = new THREE.Sprite(new THREE.SpriteMaterial({
-          map: flashTexture,
-          color: 0xffffff,
-          transparent: true,
-          opacity: 0,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false
-        }));
-        flash.position.set(tx, ty + 0.02, tz);
-        flash.scale.set(0.85, 0.85, 1);
-        root.add(flash);
-
-        lightnings.push({
-          target,
-          N, pts, line, strokes, halos, landRing, flash,
-          branches: [],
-          landT: -1,
-          progress: 0,
-          speed: 2.0 + Math.random() * 0.8,
-          life: 0,
-          branched: false
-        });
-      }
-
-      function spawnBranch(L) {
-        // Spawn 1–2 short jagged side branches from a mid-bolt point (like real lightning)
-        const N = L.N;
-        const branchCount = 1 + Math.floor(Math.random() * 2);
-        for (let k = 0; k < branchCount; k++) {
-          const idx = Math.floor(N * (0.35 + Math.random() * 0.35));
-          const x0 = L.pts[idx * 3], y0 = L.pts[idx * 3 + 1], z0 = L.pts[idx * 3 + 2];
-          const len = 5 + Math.floor(Math.random() * 4);
-          const dirX = (Math.random() - 0.5) * 0.8;
-          const dirZ = (Math.random() - 0.5) * 0.8;
-          const dirY = -0.5 - Math.random() * 0.4;
-          const bPts = new Float32Array(len * 3);
-          let x = x0, y = y0, z = z0;
-          for (let i = 0; i < len; i++) {
-            const f = i / (len - 1);
-            x = x0 + dirX * f * 0.7 + (Math.random() - 0.5) * 0.09;
-            y = y0 + dirY * f * 0.6;
-            z = z0 + dirZ * f * 0.7 + (Math.random() - 0.5) * 0.09;
-            bPts[i * 3] = x;
-            bPts[i * 3 + 1] = y;
-            bPts[i * 3 + 2] = z;
-          }
-          const bGeo = new THREE.BufferGeometry();
-          bGeo.setAttribute("position", new THREE.BufferAttribute(bPts, 3));
-          const bLine = new THREE.Line(bGeo, new THREE.LineBasicMaterial({
-            color: 0xffffff,
-            transparent: true,
-            opacity: 0.55,
-            blending: THREE.AdditiveBlending,
-            depthWrite: false
-          }));
-          root.add(bLine);
-          L.branches.push(bLine);
-        }
-      }
-
-      function updateLightnings(t, dt) {
-        // Spawn a new sky bolt every 0.9s ~ 1.6s when fewer than 2 are in flight
-        if (beacons.length >= 1 && lightnings.length < 2 && t - lastSpawn > 0.9 + Math.random() * 0.7) {
-          lastSpawn = t;
-          const target = beacons[Math.floor(Math.random() * beacons.length)];
-          makeSkyLightning(target);
-        }
-
-        for (let li = lightnings.length - 1; li >= 0; li--) {
-          const L = lightnings[li];
-          const N = L.N;
-
-          // Strike phase: bolt fully visible, flashing & fading out
-          if (L.progress >= 1) {
-            L.life += dt;
-            // Two-stage flicker: bright flash then dim afterglow
-            const flicker = Math.max(0, Math.sin(L.life * 38)) * 0.6 + 0.4;
-            const fade = Math.max(0, 0.95 - L.life * 2.4);
-            L.line.material.opacity = fade * flicker;
-            (L.strokes || []).forEach(s => { s.material.opacity = fade * 0.82 * flicker; });
-            (L.halos || []).forEach(h => { h.material.opacity = fade * 0.42 * flicker; });
-            L.flash.material.opacity = Math.max(0, 0.9 - L.life * 2.0);
-            const fs = 0.85 + L.life * 2.1;
-            L.flash.scale.set(fs, fs, 1);
-            (L.branches || []).forEach(b => {
-              b.material.opacity = fade * 0.55 * flicker;
-            });
-
-            if (fade <= 0.01) {
-              root.remove(L.line);
-              (L.strokes || []).forEach(s => { root.remove(s); s.material.dispose(); });
-              (L.halos || []).forEach(h => { root.remove(h); h.material.dispose(); });
-              root.remove(L.landRing);
-              root.remove(L.flash);
-              (L.branches || []).forEach(b => {
-                root.remove(b);
-                b.geometry.dispose();
-                b.material.dispose();
-              });
-              L.line.geometry.dispose();
-              L.line.material.dispose();
-              L.landRing.geometry.dispose();
-              L.landRing.material.dispose();
-              L.flash.geometry.dispose();
-              L.flash.material.dispose();
-              lightnings.splice(li, 1);
-            }
-            continue;
-          }
-
-          // Descending phase: reveal jagged path from cloud down toward the rod
-          L.progress = Math.min(1, L.progress + dt * L.speed);
-          const count = Math.max(2, Math.round(L.progress * (N - 1)) + 1);
-          L.line.geometry.setDrawRange(0, count);
-          (L.strokes || []).forEach(s => { s.geometry.setDrawRange(0, count); });
-          (L.halos || []).forEach(h => { h.geometry.setDrawRange(0, count); });
-
-          // Spawn side branches once the bolt has descended halfway
-          if (!L.branched && L.progress > 0.45) {
-            L.branched = true;
-            spawnBranch(L);
-          }
-
-          // Impact: lightning-rod strike — flash, gold ignition, ground pulse ring
-          if (L.progress >= 1) {
-            L.landT = 0;
-            L.target.gold = 1;
-            L.landRing.position.set(L.target.x, 0.02, L.target.z);
-            L.flash.position.set(L.target.x, L.target.h + 0.02, L.target.z);
-            L.flash.material.opacity = 0.95;
+        const cInfo = CITY_DATA[cityName] || CITY_DATA["北京"];
+        bubbleCursor = 0;
+        if (cInfo.events && cInfo.events.length) {
+          const ev = cInfo.events[0];
+          const b = findBeaconForEvent(ev);
+          if (b) {
+            b.energy = 1;
+            emitThreeRipple(b.x, b.z, PALETTE.rippleWarmHex, 12, 0.55);
+            spawnEventBubble(b, ev);
+            bubbleCursor = 1;
           }
         }
-
-        // Landing rings expand & fade
-        for (const L of lightnings) {
-          if (L.landT >= 0) {
-            L.landT += dt;
-            const s = 1 + L.landT * 16;
-            L.landRing.scale.set(s, 1, s);
-            L.landRing.material.opacity = Math.max(0, 0.88 - L.landT * 1.9);
-          }
-        }
+        lastBubbleSpawn = clock.getElapsedTime();
       }
-
-      emitThreeShockwave = function (wx = 0, wz = 0, hex = 0xffffff) {
-        const rGeo = new THREE.RingGeometry(0.04, 0.075, 72);
-        rGeo.rotateX(-Math.PI / 2);
-        const rMat = new THREE.MeshBasicMaterial({
-          color: hex,
-          transparent: true,
-          opacity: 0.85,
-          side: THREE.DoubleSide
-        });
-        const mesh = new THREE.Mesh(rGeo, rMat);
-        mesh.position.set(wx, 0.02, wz);
-        root.add(mesh);
-        waves.push({ mesh, mat: rMat, s: 1, x: wx, z: wz, radius: 0.06 });
-      };
 
       let targetRotY = 0;
       let targetRotX = 0.06;
@@ -1863,13 +1542,13 @@
 
       switchThreeCity = function (cityName) {
         buildCityMap(cityName);
-        transitionScale = 0.86;
-        emitThreeShockwave(0, 0, 0xffb300);
+        transitionScale = 0.88;
+        emitThreeRipple(0, 0, PALETTE.rippleHex, 26, 0.55);
       };
 
-      buildCityMap("北京");
+      buildCityMap(state.city);
 
-      // Raycaster for direct 3D mouse-touch deformation on the city map
+      // Interactive drag / hover / click
       const raycaster = new THREE.Raycaster();
       const pointerNDC = new THREE.Vector2(99, 99);
       const hitPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -1877,6 +1556,7 @@
       const localHit = new THREE.Vector3(99, 0, 99);
 
       let dragging = false;
+      let dragMoved = false;
       let lastX = 0, lastY = 0;
 
       stage.addEventListener("pointermove", (e) => {
@@ -1885,8 +1565,11 @@
         pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
         if (dragging) {
-          targetRotY += (e.clientX - lastX) * 0.007;
-          targetRotX = Math.max(-0.4, Math.min(0.5, targetRotX + (e.clientY - lastY) * 0.005));
+          const dx = e.clientX - lastX;
+          const dy = e.clientY - lastY;
+          if (Math.hypot(dx, dy) > 3) dragMoved = true;
+          targetRotY += dx * 0.007;
+          targetRotX = Math.max(-0.38, Math.min(0.48, targetRotX + dy * 0.005));
           lastX = e.clientX;
           lastY = e.clientY;
         }
@@ -1898,16 +1581,21 @@
 
       stage.addEventListener("pointerdown", (e) => {
         dragging = true;
+        dragMoved = false;
         lastX = e.clientX;
         lastY = e.clientY;
-        if (localHit.length() <= 3.0) {
-          emitThreeShockwave(localHit.x, localHit.z, 0xffb300);
-        } else {
-          emitThreeShockwave(0, 0, 0xffffff);
-        }
       });
 
-      window.addEventListener("pointerup", () => { dragging = false; });
+      window.addEventListener("pointerup", () => {
+        if (dragging && !dragMoved) {
+          if (localHit.length() <= 3.0) {
+            emitThreeRipple(localHit.x, localHit.z, PALETTE.rippleWarmHex, 20, 0.65);
+          } else {
+            emitThreeRipple(0, 0, PALETTE.rippleHex, 24, 0.55);
+          }
+        }
+        dragging = false;
+      });
 
       window.addEventListener("resize", () => {
         camera.aspect = stage.clientWidth / stage.clientHeight;
@@ -1915,22 +1603,48 @@
         renderer.setSize(stage.clientWidth, stage.clientHeight);
       });
 
-      const clock = new THREE.Clock();
+      function updateBubbles(dt) {
+        if (!bubbles.length) return;
+        const w = stage.clientWidth;
+        const h = stage.clientHeight;
+        root.updateMatrixWorld(true);
+
+        for (let i = bubbles.length - 1; i >= 0; i--) {
+          const b = bubbles[i];
+          b.life += dt;
+          if (b.life >= b.maxLife) {
+            if (b.el.parentNode) b.el.parentNode.removeChild(b.el);
+            bubbles.splice(i, 1);
+            continue;
+          }
+
+          tmpProjVec.set(b.beacon.x, b.beacon.h + 0.14, b.beacon.z);
+          root.localToWorld(tmpProjVec);
+          tmpProjVec.project(camera);
+
+          const px = Math.max(122, Math.min(w - 122, (tmpProjVec.x * 0.5 + 0.5) * w));
+          const py = Math.max(116, Math.min(h - 76, (-tmpProjVec.y * 0.5 + 0.5) * h));
+
+          const fadeIn = Math.min(1, b.life / 0.35);
+          const fadeOut = Math.min(1, (b.maxLife - b.life) / 0.55);
+          const alpha = Math.min(fadeIn, fadeOut);
+          const floatY = (1 - fadeIn) * 8 - (b.life / b.maxLife) * 6;
+
+          b.el.style.opacity = alpha.toFixed(3);
+          b.el.style.transform = `translate(-50%, -100%) translate(${px.toFixed(1)}px, ${(py + floatY).toFixed(1)}px)`;
+        }
+      }
+
       function animate() {
         requestAnimationFrame(animate);
-        const dt = clock.getDelta();
+        const dt = Math.min(0.05, clock.getDelta());
         const t = clock.getElapsedTime();
 
-        // Holographic linear scan wave sweeping across the city map (north-to-south)
-        const scanZ = ((t * 1.15) % 5.6) - 2.8;
-
-        // Smoothly damp rotation and city switch spring scale
         root.rotation.y += (targetRotY - root.rotation.y) * 0.08;
         root.rotation.x += (targetRotX - root.rotation.x) * 0.08;
         transitionScale += (1 - transitionScale) * 0.12;
         root.scale.set(transitionScale, transitionScale, transitionScale);
 
-        // Compute 3D cursor intersection on the city plane
         if (pointerNDC.x < 10) {
           raycaster.setFromCamera(pointerNDC, camera);
           if (raycaster.ray.intersectPlane(hitPlane, hitPoint)) {
@@ -1941,122 +1655,165 @@
           localHit.set(99, 0, 99);
         }
 
-        // Deform & illuminate city particle lattice
+        // Advance radar sweep and awaken districts as leading edge passes
+        const prevSweep = sweepAngle;
+        sweepAngle = normalizeAngle(sweepAngle + dt * 0.72);
+        radarGroup.rotation.y = -sweepAngle;
+
+        for (let i = 0; i < beacons.length; i++) {
+          const nd = beacons[i];
+          const crossed = prevSweep <= sweepAngle
+            ? (nd.angle >= prevSweep && nd.angle < sweepAngle)
+            : (nd.angle >= prevSweep || nd.angle < sweepAngle);
+          if (crossed) {
+            nd.energy = 1.0;
+            emitThreeRipple(nd.x, nd.z, PALETTE.rippleWarmHex, 10, 0.52);
+          }
+        }
+
+        // Periodically surface an event capsule over a district
+        if (t - lastBubbleSpawn > 2.7) {
+          lastBubbleSpawn = t;
+          const cInfo = CITY_DATA[state.city] || CITY_DATA["北京"];
+          const evList = cInfo.events || [];
+          if (evList.length) {
+            const ev = evList[bubbleCursor % evList.length];
+            bubbleCursor++;
+            const b = findBeaconForEvent(ev);
+            if (b) {
+              b.energy = 1.0;
+              emitThreeRipple(b.x, b.z, PALETTE.rippleWarmHex, 12, 0.58);
+              spawnEventBubble(b, ev);
+            }
+          }
+        }
+
+        // Particle lattice gentle wave, sweep highlight, hover lift & ripples
         if (cloudGeo && basePos.length) {
           const pos = cloudGeo.getAttribute("position");
           const col = cloudGeo.getAttribute("color");
+          const [br, bg, bb] = PALETTE.dotBaseRGB;
+          const [sr, sg, sb] = PALETTE.dotScanRGB;
+          const [gr, gg, gb] = PALETTE.dotGlowRGB;
+
           for (let i = 0; i < basePos.length; i++) {
             const bp = basePos[i];
-            let y = Math.sin(bp.x * 1.8 + bp.z * 1.8 - t * 1.6) * 0.022;
-            let glow = 0;
+            let y = Math.sin(bp.x * 1.6 + bp.z * 1.6 - t * 1.25) * 0.018;
+            let scanF = 0;
+            let warmF = 0;
 
-            // Scan line pass highlight
-            const dScan = Math.abs(bp.z - scanZ);
-            if (dScan < 0.28) {
-              const sFactor = 1 - dScan / 0.28;
-              y += sFactor * 0.045;
-              glow = Math.max(glow, sFactor * 0.85);
+            let deltaA = sweepAngle - bp.angle;
+            if (deltaA < 0) deltaA += Math.PI * 2;
+            if (deltaA < 0.72) {
+              const sf = 1 - deltaA / 0.72;
+              scanF = Math.max(scanF, sf * sf * 0.85);
+              y += sf * 0.025;
             }
 
-            // Cursor touch magnetic elevation
             const distCursor = Math.hypot(bp.x - localHit.x, bp.z - localHit.z);
-            if (distCursor < 0.78) {
-              const factor = Math.cos((distCursor / 0.78) * (Math.PI / 2));
-              y += factor * factor * 0.24;
-              glow = Math.max(glow, factor);
+            if (distCursor < 0.76) {
+              const f = Math.cos((distCursor / 0.76) * (Math.PI / 2));
+              y += f * f * 0.22;
+              warmF = Math.max(warmF, f * 0.85);
             }
 
-            // Shockwave ring displacement
-            for (let w = 0; w < waves.length; w++) {
-              const dWave = Math.abs(Math.hypot(bp.x - waves[w].x, bp.z - waves[w].z) - waves[w].radius);
-              if (dWave < 0.22) {
-                const wf = (1 - dWave / 0.22) * waves[w].mat.opacity;
-                y += wf * 0.14;
-                glow = Math.max(glow, wf);
+            for (let w = 0; w < ripples.length; w++) {
+              const rw = ripples[w];
+              const dWave = Math.abs(Math.hypot(bp.x - rw.x, bp.z - rw.z) - rw.radius);
+              if (dWave < 0.20) {
+                const wf = (1 - dWave / 0.20) * (rw.mat.opacity / rw.startOpacity);
+                y += wf * 0.095;
+                if (rw.isWarm) warmF = Math.max(warmF, wf * 0.9);
+                else scanF = Math.max(scanF, wf * 0.85);
               }
             }
 
             pos.setY(i, y);
-            const cVal = 0.58 + glow * 0.42;
-            col.setXYZ(i, cVal, cVal, cVal + 0.04);
+            let cr = br + (sr - br) * scanF;
+            let cg = bg + (sg - bg) * scanF;
+            let cb = bb + (sb - bb) * scanF;
+            cr = cr + (gr - cr) * warmF;
+            cg = cg + (gg - cg) * warmF;
+            cb = cb + (gb - cb) * warmF;
+            col.setXYZ(i, cr, cg, cb);
           }
           pos.needsUpdate = true;
           col.needsUpdate = true;
         }
 
-        // District nodes: white by default, gold when a lightning flash passes through
+        // District nodes animation
         for (let i = 0; i < beacons.length; i++) {
           const nd = beacons[i];
-          const nearCursor = Math.hypot(nd.x - localHit.x, nd.z - localHit.z) < 0.4;
-          if (nearCursor && nd.gold < 0.55) nd.gold = 0.55;
-          nd.gold = Math.max(0, nd.gold - dt * 1.25);
-          nd.tipMat.color.copy(SILVER).lerp(GOLD, nd.gold);
-          nd.stemMat.opacity = 0.38 + nd.gold * 0.55;
-          const scale = 1 + nd.gold * 0.65;
-          nd.tip.scale.set(scale, scale, scale);
-          nd.tip.position.y = nd.h + nd.gold * 0.04;
+          const nearCursor = Math.hypot(nd.x - localHit.x, nd.z - localHit.z) < 0.36;
+          if (nearCursor && nd.energy < 0.65) nd.energy = 0.65;
+          nd.energy = Math.max(0, nd.energy - dt * 0.68);
+
+          nd.tipMat.color.copy(tmpIdleColor).lerp(tmpActiveColor, nd.energy);
+          nd.stemMat.opacity = PALETTE.stemOpacity + nd.energy * 0.52;
+          const sc = 1 + nd.energy * 0.72;
+          nd.tip.scale.set(sc, sc, sc);
+          nd.tip.position.y = nd.h + nd.energy * 0.045;
         }
 
-        // Autonomous lightning flowing between district nodes
-        updateLightnings(t, dt);
-
-        // Update expanding shockwaves
-        for (let i = waves.length - 1; i >= 0; i--) {
-          const w = waves[i];
-          w.s += dt * 22;
-          w.radius = 0.05 * w.s;
+        // Expanding ripples
+        for (let i = ripples.length - 1; i >= 0; i--) {
+          const w = ripples[i];
+          w.s += dt * 11;
+          w.radius = 0.058 * w.s;
           w.mesh.scale.set(w.s, w.s, 1);
-          w.mat.opacity = Math.max(0, 0.85 - w.s / 36);
-          if (w.mat.opacity <= 0.01) {
+          const fade = Math.max(0, 1 - w.s / w.maxScale);
+          w.mat.opacity = w.startOpacity * fade * fade;
+          if (fade <= 0.01) {
             root.remove(w.mesh);
             w.mesh.geometry.dispose();
             w.mat.dispose();
-            waves.splice(i, 1);
+            ripples.splice(i, 1);
           }
         }
 
         renderer.render(scene, camera);
         updateDistrictLabels();
+        updateBubbles(dt);
       }
       animate();
     })();
 
     // =========================================================================
-    // 4. UI SYNCHRONIZATION
+    // 3. UI SYNCHRONIZATION
     // =========================================================================
     function syncUI() {
       const c = CITY_DATA[state.city] || CITY_DATA["北京"];
+      const geo = (window.CITY_GEO && window.CITY_GEO[state.city]) || {};
+      const distCount = (geo.labels && geo.labels.length) || 12;
       const p = PROVIDER_INFO[state.provider] || PROVIDER_INFO.deepseek;
       const chStr = state.channels.join(",");
 
-      document.querySelectorAll("#hero-city-seg .seg-btn").forEach(b => {
+      document.querySelectorAll("#hero-city-seg .seg-btn").forEach((b) => {
         b.classList.toggle("active", b.dataset.city === state.city);
       });
-      document.querySelectorAll("#st-cities .apple-chip").forEach(b => {
+      document.querySelectorAll("#st-cities .apple-chip").forEach((b) => {
         b.classList.toggle("selected", b.dataset.city === state.city);
       });
-      document.querySelectorAll("#st-providers .apple-chip").forEach(b => {
+      document.querySelectorAll("#st-providers .apple-chip").forEach((b) => {
         b.classList.toggle("selected", b.dataset.provider === state.provider);
       });
-      document.querySelectorAll("#st-channels .apple-chip").forEach(b => {
+      document.querySelectorAll("#st-channels .apple-chip").forEach((b) => {
         b.classList.toggle("selected", state.channels.includes(b.dataset.channel));
       });
 
       document.getElementById("hud-city").textContent = `${state.city} · ${c.en}`;
-      document.getElementById("hud-coords").textContent = `${c.lat.toFixed(4)}° N, ${c.lon.toFixed(4)}° E`;
-      document.getElementById("hud-adcode").textContent = c.adcode;
-      document.getElementById("hud-damai").textContent = c.damai;
-      document.getElementById("hud-nodes").textContent = `${c.nodes} Active Signals`;
+      document.getElementById("hud-coverage").textContent = `已覆盖 ${distCount} 个城区 · 实时监测中`;
+      document.getElementById("hud-nodes").textContent = `本周发现 ${c.nodes} 场活动`;
 
       document.getElementById("hero-cmd-text").innerHTML =
         `$ ./weekend-radar <span class="hl">--city</span> ${state.city} <span class="hl">--provider</span> ${state.provider} <span class="hl">--channel</span> ${chStr} <span class="hl">--run</span>`;
 
-      document.getElementById("st-city-meta").textContent = `${state.city} · ${c.adcode}`;
+      document.getElementById("st-city-meta").textContent = `${state.city} · ${c.en}`;
       document.getElementById("st-prov-meta").textContent = p.model;
       document.getElementById("st-ch-meta").textContent = chStr;
 
-      const envLines = state.channels.map(ch => `  -e ${CHANNEL_ENV[ch].env} \\`).join("\n");
-      const iniLines = state.channels.map(ch => CHANNEL_ENV[ch].ini).join("\n");
+      const envLines = state.channels.map((ch) => `  -e ${CHANNEL_ENV[ch].env} \\`).join("\n");
+      const iniLines = state.channels.map((ch) => CHANNEL_ENV[ch].ini).join("\n");
       const keyLine = p.env ? `  -e ${p.env}=sk-your-key \\\n` : "";
 
       let out = "";
@@ -2090,7 +1847,7 @@ ${exp}./target/release/weekend-radar --city ${state.city} --provider ${state.pro
         out =
 `[radar]
 city = ${state.city}
-window_days = 30
+window_days = 15
 confirm_runs = 2
 
 [llm]
@@ -2098,21 +1855,15 @@ provider = ${state.provider}
 base_url = ${p.url}
 model    = ${p.model}
 
-[extra]
-bili_area  = ${c.adcode}
-cpp_city   = ${c.adcode}
-damai_city = ${c.damai}
-
 [push]
 enabled = true
 channel = ${chStr}
 ${iniLines}`;
       }
       document.getElementById("st-code-output").textContent = out;
-
     }
 
-    document.querySelectorAll("#hero-city-seg .seg-btn, #st-cities .apple-chip").forEach(btn => {
+    document.querySelectorAll("#hero-city-seg .seg-btn, #st-cities .apple-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.city = btn.dataset.city;
         switchThreeCity(state.city);
@@ -2120,30 +1871,30 @@ ${iniLines}`;
       });
     });
 
-    document.querySelectorAll("#st-providers .apple-chip").forEach(btn => {
+    document.querySelectorAll("#st-providers .apple-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.provider = btn.dataset.provider;
-        emitThreeShockwave(0, 0, 0x0a84ff);
+        emitThreeRipple(0, 0, 0x0EA5E9, 24, 0.58);
         syncUI();
       });
     });
 
-    document.querySelectorAll("#st-channels .apple-chip").forEach(btn => {
+    document.querySelectorAll("#st-channels .apple-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
         const ch = btn.dataset.channel;
         if (state.channels.includes(ch)) {
-          if (state.channels.length > 1) state.channels = state.channels.filter(x => x !== ch);
+          if (state.channels.length > 1) state.channels = state.channels.filter((x) => x !== ch);
         } else {
           state.channels.push(ch);
         }
-        emitThreeShockwave(0, 0, 0xffb300);
+        emitThreeRipple(0, 0, 0xFF5A36, 24, 0.58);
         syncUI();
       });
     });
 
-    document.querySelectorAll(".term-tab").forEach(btn => {
+    document.querySelectorAll(".term-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll(".term-tab").forEach(b => b.classList.remove("active"));
+        document.querySelectorAll(".term-tab").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.tab = btn.dataset.tab;
         syncUI();
