@@ -9,16 +9,13 @@ import time
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-import httpx
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import MemorySaver
 
-from ..config import create_chat_model, load_agent_settings
 from ..graph import run_graph_stream
 from ..schemas import AgentChatContext, AgentChatRequest, AgentStructuredAnswer
 from ..tools.cache import ReadOnlyToolCache
-from ..tools.registry import build_radar_tools
-from .run_eval import _OfflineMockModel, _city_sample_rec, _fixture_transport
+from .run_eval import _OfflineMockModel, _city_sample_rec, _eval_runtime
 
 WORKLOAD_CASES: list[dict[str, str]] = [
     {"id": "bench_greet", "category": "greeting", "input": "你好啊", "city": "北京"},
@@ -96,13 +93,10 @@ async def run_benchmark_async(
 ) -> dict[str, Any]:
     tool_cache = ReadOnlyToolCache()
     checkpointer = MemorySaver()
-    settings = load_agent_settings() if mode == "live" else None
-    live_llm = create_chat_model(settings) if settings else None
-
     samples: list[dict[str, Any]] = []
     pass_count = max(1, int(runs))
 
-    async with httpx.AsyncClient(transport=_fixture_transport()) as mock_client:
+    async with _eval_runtime(mode) as runtime:
         for pass_idx in range(pass_count):
             pass_label = "cold" if pass_idx == 0 else f"warm_{pass_idx}"
             for case in WORKLOAD_CASES:
@@ -110,12 +104,8 @@ async def run_benchmark_async(
                     message=case["input"],
                     context=AgentChatContext(city=case["city"], userId="bench_user"),
                 )
-                llm = _mock_for_bench(case) if mode == "offline" else live_llm
-                tools = (
-                    build_radar_tools("http://127.0.0.1:8000", client=mock_client)
-                    if mode == "offline"
-                    else build_radar_tools(settings.radar_api_base)
-                )
+                offline_llm = _mock_for_bench(case) if mode == "offline" else None
+                graph_args = runtime.graph_args(req.context.userId, offline_llm)
 
                 t0 = time.monotonic()
                 ttft_ms: Optional[float] = None
@@ -125,10 +115,10 @@ async def run_benchmark_async(
 
                 async for ev in run_graph_stream(
                     req,
-                    llm=llm,
-                    tools=tools,
                     checkpointer=checkpointer,
                     tool_cache=tool_cache,
+                    **graph_args,
+                    **runtime.limits(),
                 ):
                     ev_type = ev.get("type")
                     if ttft_ms is None and ev_type in ("status", "token", "answer"):

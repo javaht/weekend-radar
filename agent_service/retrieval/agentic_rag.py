@@ -6,7 +6,7 @@ from ..location import CITY_DISTRICTS, resolve_location
 from .graph_rag import EventGraphStore
 from .hybrid import HybridRetriever, rrf_merge_results
 from .hyde import HyDEGenerator, hyde_vector_recall
-from .personalization import UserProfileStore, apply_personalization
+from .personalization import UserProfileStore, apply_event_feedback, apply_personalization
 from .reranker import Reranker
 from .vector_store import RetrievedEvent
 
@@ -196,6 +196,7 @@ class AgenticRAGPipeline:
         district: Optional[str] = None,
         is_free: Optional[bool] = None,
         user_id: Optional[str] = None,
+        event_feedback: Optional[dict[str, str]] = None,
         top_k: int = 6,
         use_personalization: bool = True,
         max_retries: int = 2,
@@ -359,9 +360,14 @@ class AgenticRAGPipeline:
         personalized = False
         if use_personalization and self.profile_store is not None and user_id:
             profile = self.profile_store.get_profile(user_id)
-            if profile.preferred_districts or profile.preferred_genres or profile.disliked_genres or profile.prefer_free > 0.1 or profile.prefer_indoor > 0.1:
+            if profile.has_signal:
                 ranked = apply_personalization(ranked, profile)
                 personalized = True
+
+        wanted = hidden = 0
+        if use_personalization and event_feedback:
+            ranked, wanted, hidden = apply_event_feedback(ranked, event_feedback)
+            personalized = personalized or bool(wanted or hidden)
 
         final_items = ranked[: max(1, int(top_k))]
         response: dict[str, Any] = {
@@ -386,6 +392,8 @@ class AgenticRAGPipeline:
                 "graph_rag_used": graph_rag_used,
                 "graph_added_count": graph_added_count,
                 "personalized": personalized,
+                "feedback_wanted": wanted,
+                "feedback_hidden": hidden,
                 "reranker": self.reranker.reranker_name,
             },
         }

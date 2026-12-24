@@ -45,6 +45,7 @@ from ..runtime.reasoning import (
     extract_chunk_reasoning_delta,
     strip_think_tags,
 )
+from ..runtime.requirements import apply_requirements, extract_requirements, requirement_hint
 from ..runtime.tracing import RunTracer
 from ..schemas import (
     AgentStructuredAnswer,
@@ -101,6 +102,7 @@ async def _execute_tool_call(
     tool_map: dict[str, BaseTool],
     name: str,
     args: dict[str, Any],
+    event_feedback: Optional[dict[str, str]] = None,
 ) -> tuple[str, bool, Optional[str]]:
     tool = tool_map.get(name)
     if tool is None:
@@ -118,7 +120,9 @@ async def _execute_tool_call(
             "INVALID_ARGS",
         )
     try:
-        raw_obs = await tool.ainvoke(args)
+        # Runtime-only context, never exposed as model-controlled tool arguments.
+        config = {"configurable": {"event_feedback": event_feedback}} if event_feedback else None
+        raw_obs = await tool.ainvoke(args, config=config)
         obs_str = (
             raw_obs
             if isinstance(raw_obs, str)
@@ -222,11 +226,7 @@ async def _safe_retain_memories(
         if memory_backend is not None and extracted:
             await memory_backend.retain(user_id, extracted)
         if profile_store is not None:
-            if extracted:
-                profile_store.sync_from_memories(user_id, extracted)
-            profile_store.record_turn_interaction(
-                user_id, city=city, query=user_message, district=district
-            )
+            profile_store.record_turn_interaction(user_id, memories=extracted)
     except Exception:
         # 后台写回不该拖垮回答，但失败必须留痕，否则无法排查「画像为什么没更新」
         logger.warning("记忆/画像写回失败（不影响本次回答）", exc_info=True)
@@ -322,11 +322,10 @@ def make_input_guard_node(
         profile_summary = ""
         if profile_store is not None:
             try:
-                if recalled_objs:
-                    profile = profile_store.sync_from_memories(user_id, recalled_objs)
-                else:
-                    profile = profile_store.get_profile(user_id)
-                profile_summary = profile.to_context_summary()
+                profile_summary, visible = profile_store.context_for_turn(user_id, user_input, recalled_objs)
+                if len(visible) != len(recalled_objs):
+                    recalled_dicts = [m.to_dict() for m in visible]
+                    memories_text = format_memories_for_context(visible)
             except Exception:
                 logger.warning("用户画像读取失败，本次不注入画像摘要", exc_info=True)
                 profile_summary = ""
@@ -365,6 +364,7 @@ def make_input_guard_node(
             "recalled_memories": recalled_dicts,
             "memories_text": memories_text,
             "profile_summary": profile_summary,
+            "event_requirements": extract_requirements(user_input, city),
             "reasoning_plan_text": str(plan_info.get("prompt_hint") or ""),
             "reasoning_mode": reasoning_mode,
             "execution_plan": execution_plan,
@@ -462,7 +462,7 @@ def make_supervisor_node(
                 reasoning_plan_text=str(state.get("reasoning_plan_text") or ""),
                 skills_context_text=skills_ctx,
                 subagent_directive=str(prof.get("directive") or ""),
-                plan_mode_note=plan_note,
+                plan_mode_note="\n".join(filter(None, (plan_note, requirement_hint(state.get("event_requirements") or {})))),
             )
             out["messages"] = init_msgs
 
@@ -497,6 +497,74 @@ def make_supervisor_node(
         return out
 
     return supervisor_node
+
+
+def _plan_progress(
+    state: AgentGraphState,
+    *,
+    running: tuple[str, ...] = (),
+    awaiting: str = "",
+    structuring: bool = False,
+    approved: bool = False,
+    final_status: str = "",
+    stop_reason: str = "",
+) -> list[dict[str, Any]]:
+    """Project the trace onto plan steps, independently of ReAct turn numbers."""
+    steps = state.get("execution_plan") or []
+    if not steps:
+        return []
+    trace = state.get("trace") or []
+    # Automatic steps describe outcomes; /plan commits to specific tool calls.
+    route = {} if state.get("plan_mode") else (state.get("tot_plan") or {})
+    projected = []
+    for index, step in enumerate(steps):
+        tools = step.get("tools") or ([step["tool"]] if step.get("tool") else [])
+        if stop_reason == "plan_cancelled" or state.get("plan_decision") == "cancelled":
+            status = "cancelled"
+        elif not tools:
+            # Constraint extraction already ran in input_guard. A revision only
+            # takes effect when plan_review injects it into the approved request.
+            if index < len(steps) - 1:
+                applied = step.get("status") == "done" or (approved and index == 0 and state.get("plan_feedback"))
+                status = "done" if applied else ("skipped" if final_status else "pending")
+            elif final_status:
+                status = "done" if final_status == "completed" and stop_reason == "completed" else "partial"
+            else:
+                status = "running" if structuring else "pending"
+        elif awaiting in tools:
+            status = "awaiting_approval"
+        elif any(name in tools for name in running):
+            status = "running"
+        else:
+            calls = [item for item in trace if item.get("tool_name") in tools]
+            if any(
+                item.get("ok") and item.get("approval_status") != "rejected"
+                and item.get("policy_action") != "deny" for item in calls
+            ):
+                status = "done"
+            elif calls:
+                last = calls[-1]
+                if last.get("approval_status") == "rejected":
+                    status = "rejected"
+                elif last.get("policy_action") == "deny":
+                    status = "blocked"
+                else:
+                    status = "failed"
+            elif ("get_weekend_weather" in tools and route.get("weather_summary")) or (
+                "search_events" in tools and route.get("best_branch")
+            ):
+                # The composite planner retrieves candidates internally; weather is optional.
+                status = "done"
+            else:
+                status = "skipped" if final_status else "pending"
+        projected.append({**step, "status": status})
+
+    if not final_status and (approved or projected != steps):
+        emit_event({
+            "type": "plan", "mode": state.get("reasoning_mode") or "direct",
+            "reason": "用户已批准执行计划" if approved else "执行进度更新", "steps": projected,
+        })
+    return projected
 
 
 def make_plan_review_node():
@@ -536,16 +604,12 @@ def make_plan_review_node():
         resumed_at = float(resume_data.get("resumed_at") or time.monotonic())
 
         if decision in ("approve_plan", "approve"):
-            confirmed_steps = [s.model_dump() for s in plan_obj.steps]
-            emit_event(
-                {
-                    "type": "plan",
-                    "mode": str(state.get("reasoning_mode") or "cot"),
-                    "reason": "用户已批准执行计划",
-                    "steps": confirmed_steps,
-                }
+            confirmed_steps = _plan_progress(
+                {**state, "execution_plan": [s.model_dump() for s in plan_obj.steps]}, approved=True
             )
             steps_txt = "\n".join(f"{s['id']}. {s['title']}" for s in confirmed_steps)
+            if state.get("plan_feedback"):
+                steps_txt += "\n" + requirement_hint(state.get("event_requirements") or {})
             out_ok: dict[str, Any] = {
                 "plan_approved": True,
                 "plan_decision": "approved",
@@ -573,6 +637,9 @@ def make_plan_review_node():
                 "plan_decision": "revise",
                 "plan_revision": prev_rev + 1,
                 "plan_feedback": new_fb,
+                "event_requirements": extract_requirements(
+                    comment, state.get("city") or "北京", state.get("event_requirements")
+                ),
                 "interrupt_payload": None,
                 "started_at": resumed_at,
             }
@@ -661,6 +728,12 @@ def make_agent_node(
         text_content = extract_text(getattr(ai_msg, "content", ""))
         raw_calls = getattr(ai_msg, "tool_calls", None) or []
         pending = [normalize_tool_call(tc) for tc in raw_calls]
+        requirements = state.get("event_requirements") or {}
+        for call in pending:
+            call["args"] = apply_requirements(call["name"], call["args"], requirements)
+        if pending:
+            # Keep the model-visible tool call, policy decision, cache key and trace in sync.
+            ai_msg = ai_msg.model_copy(update={"tool_calls": pending})
         prev_reasoning = str(state.get("reasoning_text") or "")
         merged_reasoning = (
             f"{prev_reasoning}\n{step_reasoning}".strip()
@@ -861,6 +934,7 @@ def make_policy_gate_node(*, tool_defaults: dict[str, dict[str, Any]]):
                     "pending_tool_calls": pending[idx:],
                     "seen_interactive_tools": seen_interactive,
                     "trace": trace,
+                    "execution_plan": _plan_progress({**state, "trace": trace}, awaiting=name),
                     "interrupt_payload": payload,
                     "approved_args": None,
                     "approval_status": None,
@@ -890,6 +964,7 @@ def make_policy_gate_node(*, tool_defaults: dict[str, dict[str, Any]]):
         }
         if synthetic_messages:
             out["messages"] = synthetic_messages
+            out["execution_plan"] = _plan_progress({**state, "trace": trace})
         return out
 
     return policy_gate_node
@@ -900,7 +975,10 @@ def make_human_approval_node():
         # Keep everything before interrupt() pure and side-effect-free for deterministic resume.
         intr_dict = state.get("interrupt_payload") or {}
         resume_val = interrupt(intr_dict)
-        return handle_human_approval_resume(state, intr_dict, resume_val)
+        out = handle_human_approval_resume(state, intr_dict, resume_val)
+        if "trace" in out:
+            out["execution_plan"] = _plan_progress({**state, "trace": out["trace"]})
+        return out
 
     return human_approval_node
 
@@ -954,9 +1032,10 @@ def make_execute_tool_node(
             name: str, effective_args: dict[str, Any], call_id: str
         ) -> tuple[str, bool, bool, int, Optional[str], bool]:
             t0 = time.monotonic()
+            feedback = state.get("event_feedback") if effective_args.get("city", "北京") == state.get("city") else None
             if not approval_status and name in READ_ONLY_TOOLS:
                 cached = active_cache.get(
-                    name, effective_args, tool_defaults=tool_defaults, user_id=user_id
+                    name, effective_args, tool_defaults=tool_defaults, user_id=user_id, event_feedback=feedback
                 )
                 if cached is not None:
                     elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
@@ -993,7 +1072,7 @@ def make_execute_tool_node(
                     )
                     return busy_json, False, False, elapsed_ms, "CONFLICT_BUSY", False
 
-            obs_str, ok, err_code = await _execute_tool_call(tool_map, name, effective_args)
+            obs_str, ok, err_code = await _execute_tool_call(tool_map, name, effective_args, feedback)
             elapsed_ms = max(1, int((time.monotonic() - t0) * 1000))
 
             if is_guarded_write and idempotency_store is not None and exec_key:
@@ -1006,13 +1085,15 @@ def make_execute_tool_node(
 
             if ok and not approval_status and name in READ_ONLY_TOOLS:
                 active_cache.set(
-                    name, effective_args, obs_str, tool_defaults=tool_defaults, user_id=user_id
+                    name, effective_args, obs_str, tool_defaults=tool_defaults,
+                    user_id=user_id, event_feedback=feedback,
                 )
             elif ok and name in ("trigger_city_crawl", "send_weekend_digest"):
                 active_cache.invalidate_city(str(effective_args.get("city") or ""))
 
             return obs_str, ok, False, elapsed_ms, err_code, False
 
+        running_plan = _plan_progress(state, running=tuple(name for name, _, _ in prepared))
         results = await asyncio.gather(
             *(_run_one(name, args, call_id) for name, args, call_id in prepared)
         )
@@ -1233,6 +1314,9 @@ def make_execute_tool_node(
             "approval_status": None,
             "approval_decision": None,
             "tot_plan": tot_plan_update,
+            "execution_plan": _plan_progress(
+                {**state, "execution_plan": running_plan, "trace": trace, "tot_plan": tot_plan_update}
+            ),
             "active_agent": active_agent,
             "active_agent_label": active_agent_label,
             "handoff_history": handoff_history,
@@ -1302,6 +1386,7 @@ def make_finalize_node(
         else:
             if llm is None:
                 raise RuntimeError("LLM instance is required to run finalize_node.")
+            _plan_progress(state, structuring=True)
             emit_event(
                 {
                     "type": "status",
@@ -1346,7 +1431,7 @@ def make_finalize_node(
                 if guard_meta["cleared_urls"] > 0:
                     reasons.append(f"清理 {guard_meta['cleared_urls']} 条未核实链接")
                 if guard_meta["stripped_recs"] > 0:
-                    reasons.append(f"过滤 {guard_meta['stripped_recs']} 条未在工具结果中出现的活动")
+                    reasons.append(f"过滤 {guard_meta['stripped_recs']} 条无法唯一核实的活动")
                 emit_event(
                     {
                         "type": "guardrail",
@@ -1395,10 +1480,7 @@ def make_finalize_node(
 
         ans_dict = answer.model_dump()
         reasoning_mode = str(state.get("reasoning_mode") or "direct")
-        raw_plan = list(state.get("execution_plan") or [])
-        completed_plan = [
-            {**st, "status": "done"} if isinstance(st, dict) else st for st in raw_plan
-        ]
+        completed_plan = _plan_progress(state, final_status=final_status, stop_reason=stop_reason)
         reasoning_text = str(state.get("reasoning_text") or "")[:2000]
         tot_plan_data = state.get("tot_plan")
         active_agent = str(state.get("active_agent") or "discovery")

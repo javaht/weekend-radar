@@ -54,6 +54,7 @@ from agent_service.schemas import (
     AgentChatRequest,
     AgentResumeRequest,
     AgentStructuredAnswer,
+    AnswerSelection,
     ChatHistoryItem,
     RecommendedEvent,
 )
@@ -239,6 +240,7 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
             summary="北京本周末可关注朝阳冬季免费艺术展，全室内免票。",
             recommendations=[
                 RecommendedEvent(
+                    event_id=7,
                     name="朝阳冬季免费艺术展",
                     date="2026-12-12~2026-12-13",
                     district="朝阳",
@@ -266,7 +268,11 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 AIMessage(content="已找到免费展览，准备总结。"),
             ],
-            structured_result=expected,
+            structured_result=AnswerSelection(
+                summary=expected.summary,
+                recommendations=[{"event_id": 7, "reason": expected.recommendations[0].reason}],
+                follow_up_questions=expected.follow_up_questions,
+            ),
         )
 
         req = AgentChatRequest(
@@ -291,8 +297,7 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("agent_route", ev_types)
         answer_ev = next(e for e in events if e["type"] == "answer")
-        self.assertEqual(answer_ev["data"]["summary"], expected.summary)
-        self.assertEqual(len(answer_ev["data"]["recommendations"]), 1)
+        self.assertEqual(answer_ev["data"], expected.model_dump())
         self.assertEqual(len(answer_ev["trace"]), 1)
         self.assertEqual(answer_ev["trace"][0]["tool_name"], "search_events")
         self.assertTrue(answer_ev["trace"][0]["ok"])
@@ -478,7 +483,38 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[REDACTED]", cleaned.weather_tip or "")
         self.assertEqual(len(cleaned.recommendations), 1)
         self.assertEqual(cleaned.recommendations[0].name, "真实开源市集")
-        self.assertEqual(cleaned.recommendations[0].url, "")
+        self.assertEqual(cleaned.recommendations[0].url, "https://example.com/real")
+
+    def test_card_facts_are_bound_to_one_observation(self) -> None:
+        exhibit = dict(id=7, name="周末油画展", price="120元", date="2026-12-26",
+                       venue="甲馆", district="朝阳区", url="https://example.org/a")
+        market = dict(id=8, name="旧物市集", price="免费", date="2026-12-27",
+                      venue="乙馆", district="海淀区", url="https://example.org/b")
+        observations = [json.dumps({"items": [exhibit, market]})]
+        raw = AgentStructuredAnswer(summary="本周推荐", recommendations=[
+            RecommendedEvent(name=exhibit["name"], reason="乙馆免费入场", price=market["price"],
+                             venue=market["venue"], date=market["date"], district=market["district"],
+                             url=market["url"]),
+            RecommendedEvent(event_id=123, name=market["name"], reason="编号不存在"),
+            RecommendedEvent(event_id=8, name=exhibit["name"], reason="编号与名称冲突"),
+        ])
+        answer, meta = sanitize_structured_answer(raw, observations)
+        self.assertEqual(answer.recommendations, [RecommendedEvent(**exhibit, reason="")])
+        self.assertEqual(meta["stripped_recs"], 2)
+        self.assertEqual(meta["cleared_urls"], 1)
+
+    def test_same_title_requires_id_even_for_partial_results(self) -> None:
+        shows = [{"id": 1, "name": "夜场", "venue": "甲馆"}, {"id": 2, "name": "夜场", "venue": "乙馆"}]
+        observations = [json.dumps({"items": shows})]
+        raw = AgentStructuredAnswer(summary="同名活动", recommendations=[
+            RecommendedEvent(name="夜场", reason="未指定场次"),
+            RecommendedEvent(event_id=2, reason="场次明确"),
+        ])
+        answer, meta = sanitize_structured_answer(raw, observations)
+        self.assertEqual(meta["stripped_recs"], 1)
+        self.assertEqual([(r.event_id, r.venue) for r in answer.recommendations], [(2, "乙馆")])
+        partial = build_partial_result(observations)
+        self.assertEqual([(r.event_id, r.venue) for r in partial.recommendations], [(1, "甲馆"), (2, "乙馆")])
 
     async def test_hitl_pause_persist_and_resume_with_edited_args(self) -> None:
         captured_requests: list[dict[str, Any]] = []
@@ -1189,6 +1225,16 @@ class LangGraphAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("plan_steps", compact)
         self.assertEqual(compact["omitted_plan_steps"], 4)
         self.assertEqual(len(compact["best_branch"]["slots"]), 2)
+
+        slots = big["best_branch"]["slots"]
+        slots[0]["url"] = "https://example.com/" + "x" * 2500
+        big["alternatives"][0].update(slots=slots, events=[s["name"] for s in slots])
+        raw_plan = json.dumps(big, ensure_ascii=False)
+        compact = json.loads(compress_observation("plan_tot_itinerary", raw_plan))
+        self.assertEqual([s["event_id"] for s in compact["best_branch"]["slots"]], [51, 52])
+        partial = build_partial_result([raw_plan])
+        self.assertEqual(len(partial.recommendations), 2)
+        self.assertEqual(partial.recommendations[0].url, slots[0]["url"])
 
     async def test_synthesis_degrade_is_reported_as_partial(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:

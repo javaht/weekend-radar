@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import json
 import unittest
+from datetime import date
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
+import httpx
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, AIMessageChunk, SystemMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -31,6 +35,9 @@ from agent_service.runtime.tot_planner import plan_tot_itinerary_from_events
 from agent_service.schemas import AgentChatContext, AgentChatRequest, AgentStructuredAnswer
 from agent_service.server import app
 from agent_service.tools.registry import build_radar_tools
+
+
+_FRIDAY = date(2026, 12, 18)
 
 
 class _ThinkStreamingRunner:
@@ -149,6 +156,7 @@ class MCPReasoningAndToTTests(unittest.IsolatedAsyncioTestCase):
             # Bad weather -> outdoor camping event (1007) should be pruned/avoided in winning branch
             plan = plan_tot_itinerary_from_events(
                 beijing_events,
+                today=_FRIDAY,
                 city="北京",
                 days=2,
                 prefer_district="朝阳区",
@@ -181,7 +189,11 @@ class MCPReasoningAndToTTests(unittest.IsolatedAsyncioTestCase):
                 hyde_generator=HyDEGenerator(llm=None),
                 graph_store=graph_store,
             )
-            tools = build_radar_tools("http://127.0.0.1:8000", rag_pipeline=rag)
+            client = httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json={"this_weekend": {"summary": "晴"}})
+            ))
+            self.addAsyncCleanup(client.aclose)
+            tools = build_radar_tools(client=client, rag_pipeline=rag, reference_date=_FRIDAY)
             seen_systems: list[str] = []
             llm = _ThinkAndToTModel(seen_systems)
 
@@ -205,6 +217,10 @@ class MCPReasoningAndToTTests(unittest.IsolatedAsyncioTestCase):
             ans_ev = next(e for e in events if e.get("type") == "answer")
             self.assertEqual(ans_ev["reasoning_mode"], "tot")
             self.assertTrue(len(ans_ev["execution_plan"]) == 4)
+            snapshots = [[s["status"] for s in e["steps"]] for e in events if e["type"] == "plan"]
+            self.assertIn(["pending", "pending", "running", "pending"], snapshots)
+            self.assertIn(["done", "done", "done", "running"], snapshots)
+            self.assertEqual([s["status"] for s in ans_ev["execution_plan"]], ["done"] * 4)
             self.assertTrue(bool(ans_ev["reasoning_text"]))
             self.assertIsNotNone(ans_ev["tot_plan"])
             # KV Cache invariant: static system prompt remains byte-identical
@@ -214,7 +230,93 @@ class MCPReasoningAndToTTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
-    async def test_mcp_server_jsonrpc_protocol_and_fastapi_endpoint(self) -> None:
+    async def test_agent_and_combo_recheck_relaxed_results_and_keep_source_fields(self) -> None:
+        sunday = {"id": 10, "name": "周日展", "start_date": "2026-12-20", "end_date": "2026-12-20",
+                  "price_text": "80元", "is_free": False, "district": "海淀区", "venue": "甲馆",
+                  "url": "https://example.com/10"}
+        invalid = [
+            {**sunday, "district": "朝阳区"},
+            {**sunday, "price_text": "免费", "is_free": True},
+            {**sunday, "price_text": "120元"},
+            {**sunday, "start_date": "2026-12-19", "end_date": "2026-12-19"},
+        ]
+        rag = SimpleNamespace(
+            retriever=SimpleNamespace(index_store=SimpleNamespace(count_docs=lambda: 4)),
+            search=AsyncMock(return_value={"items": invalid, "rag_trace": {"used_fallback": True}}),
+        )
+        queries = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/weather":
+                return httpx.Response(200, json={"this_weekend": {"summary": "小雨"}})
+            if request.url.path == "/api/plan/combo":
+                return httpx.Response(200, json={"day": "sun", "items": [invalid[0]], "budget_hint": "旧报价"})
+            self.assertEqual(request.url.path, "/api/events")
+            queries.append(dict(request.url.params))
+            return httpx.Response(200, json={"items": [*invalid, sunday]})
+
+        args = {"day": "sun", "district": "海淀区", "is_free": False, "max_budget": 80}
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            tools = {t.name: t for t in build_radar_tools(client=client, rag_pipeline=rag, reference_date=_FRIDAY)}
+            tot = json.loads(await tools["plan_tot_itinerary"].ainvoke(args))
+            combo = json.loads(await tools["plan_weekend_combo"].ainvoke(args))
+            empty = json.loads(await tools["plan_weekend_combo"].ainvoke({**args, "max_budget": 79}))
+        self.assertTrue(tot["adverse_weather"])
+        self.assertNotIn("旧报价", combo["budget_hint"])
+        self.assertFalse(empty["ok"])
+        self.assertEqual(empty["items"], [])
+        self.assertEqual(len(queries), 3)
+        for query in queries:
+            self.assertEqual((query["district"], query["is_free"]), ("海淀区", "false"))
+        for items in (tot["best_branch"]["slots"], combo["items"]):
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["scheduled_date"], sunday["start_date"])
+            self.assertEqual(items[0]["price"], sunday["price_text"])
+            for key in ("id", "district", "venue", "url", "start_date", "end_date", "is_free"):
+                self.assertEqual(items[0][key], sunday[key])
+
+    async def test_plain_combo_keeps_verified_rust_slots(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/api/plan/combo")
+            self.assertEqual(json.loads(request.content)["day"], "sun")
+            return httpx.Response(200, json={
+                "day": "sun", "weather_tip": "防晒", "date_label": "12/20（日）",
+                "items": [{"id": 3, "slot": "晚间场", "name": "音乐会", "start_date": "2026-12-20",
+                           "price": "¥99", "district": "海淀区"}],
+            })
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            tools = {t.name: t for t in build_radar_tools(client=client, reference_date=_FRIDAY)}
+            args = {"day": "sun", "district": "海淀"}
+            combo = json.loads(await tools["plan_weekend_combo"].ainvoke(args))
+            capped = json.loads(await tools["plan_weekend_combo"].ainvoke({**args, "max_budget": 99}))
+        self.assertEqual(capped["ticket_total_upper_yuan"], 99)
+        self.assertEqual(combo["weather_tip"], "防晒")
+        event = combo["items"][0]
+        self.assertEqual((event["id"], event["slot"], event["scheduled_date"]), (3, "晚间场", "2026-12-20"))
+
+    async def test_mcp_sunday_and_budget_survive_rag_relaxation(self) -> None:
+        self.enterContext(patch("agent_service.runtime.tot_planner.date", wraps=date)).today.return_value = _FRIDAY
+        events = [
+            {"name": "周六场", "date": "2026-12-19", "price": "30元", "district": "海淀区"},
+            {"name": "外区场", "date": "2026-12-20", "price": "30元", "district": "朝阳区"},
+            {"name": "免费场", "date": "2026-12-20", "price": "免费", "district": "海淀区"},
+            {"name": "付费场", "date": "2026-12-20", "price": "30元", "district": "海淀区"},
+        ]
+        rag = SimpleNamespace(search=AsyncMock(return_value={"items": events}))
+        mcp = WeekendRadarMCPServer(event_index=object(), rag_pipeline=rag, radar_api_base="http://mock")
+        self.enterContext(patch.object(mcp, "_fetch_weather_summary", return_value="晴"))
+        args = {"day": "sun", "district": "海淀区", "is_free": False, "max_budget": 30}
+        plan = await mcp._call_tool("plan_tot_itinerary", args)
+        self.assertEqual([s["name"] for s in plan["best_branch"]["slots"]], ["付费场"])
+        none = await mcp._call_tool("plan_tot_itinerary", {**args, "max_budget": 29})
+        self.assertIsNone(none["best_branch"])
+        with self.assertRaises(ValueError):
+            await mcp._call_tool("plan_tot_itinerary", {**args, "day": "invalid"})
+
+    async def test_mcp_server_jsonrpc_protocol(self) -> None:
+        self.enterContext(patch("agent_service.runtime.tot_planner.date", wraps=date)).today.return_value = _FRIDAY
+        self.enterContext(patch.object(WeekendRadarMCPServer, "_fetch_weather_summary", return_value="晴"))
         store = EventIndexStore(
             db_path=":memory:", embedding_provider=LocalHashEmbeddingProvider(128)
         )
@@ -277,6 +379,9 @@ class MCPReasoningAndToTTests(unittest.IsolatedAsyncioTestCase):
             assert call_tot is not None and not call_tot["result"]["isError"]
             parsed_tot = json.loads(call_tot["result"]["content"][0]["text"])
             self.assertEqual(parsed_tot["strategy"], "tot-beam-search")
+            self.assertTrue(parsed_tot["ok"])
+            self.assertEqual({s["scheduled_date"] for s in parsed_tot["best_branch"]["slots"]},
+                             {"2026-12-19", "2026-12-20"})
 
             call_graph = await mcp.handle_jsonrpc(
                 {
@@ -324,7 +429,7 @@ class MCPReasoningAndToTTests(unittest.IsolatedAsyncioTestCase):
         finally:
             store.close()
 
-        # FastAPI live endpoints smoke
+    def test_mcp_fastapi_endpoint(self) -> None:
         with TestClient(app) as client:
             h = client.get("/api/agent/health").json()
             for feat in (

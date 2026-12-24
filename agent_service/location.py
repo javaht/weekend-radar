@@ -32,31 +32,31 @@ CITY_DISTRICTS: dict[str, list[str]] = {
     ],
     "成都": [
         "锦江区", "青羊区", "武侯区", "高新区", "成华区", "金牛区",
-        "天府新区", "双流区", "龙泉驿区", "温江区", "郫都区", "新都区",
+        "天府新区", "双流区", "龙泉驿区", "温江区", "郫都区", "新都区", "青白江区", "新津区",
     ],
     "武汉": [
         "武昌区", "江汉区", "江岸区", "洪山区", "汉阳区", "硚口区",
-        "青山区", "东湖高新区", "东西湖区", "江夏区",
+        "青山区", "东湖高新区", "东西湖区", "江夏区", "汉南区", "蔡甸区", "黄陂区", "新洲区",
     ],
     "南京": [
         "玄武区", "鼓楼区", "秦淮区", "建邺区", "栖霞区", "雨花台区",
-        "江宁区", "浦口区", "六合区", "溧水区",
+        "江宁区", "浦口区", "六合区", "溧水区", "高淳区",
     ],
     "西安": [
         "雁塔区", "碑林区", "莲湖区", "新城区", "未央区", "曲江新区",
-        "高新区", "长安区", "灞桥区", "临潼区",
+        "高新区", "长安区", "灞桥区", "临潼区", "阎良区", "高陵区", "鄠邑区",
     ],
     "重庆": [
         "渝中区", "江北区", "南岸区", "沙坪坝区", "九龙坡区", "渝北区",
-        "两江新区", "巴南区", "大渡口区", "北碚区",
+        "两江新区", "巴南区", "大渡口区", "北碚区", "万州区", "涪陵区",
     ],
     "苏州": [
         "姑苏区", "工业园区", "高新区", "吴中区", "相城区", "吴江区",
-        "昆山市", "常熟市", "张家港市", "太仓市",
+        "昆山市", "常熟市", "张家港市", "太仓市", "虎丘区",
     ],
     "天津": [
         "和平区", "河西区", "南开区", "河东区", "河北区", "红桥区",
-        "滨海新区", "西青区", "东丽区", "津南区",
+        "滨海新区", "西青区", "东丽区", "津南区", "北辰区", "武清区", "宝坻区",
     ],
     "长沙": [
         "岳麓区", "芙蓉区", "天心区", "开福区", "雨花区", "望城区",
@@ -390,6 +390,33 @@ def _strip_district_suffix(name: str) -> str:
         if s.endswith(suf) and len(s) > len(suf) + 1:
             return s[: -len(suf)]
     return s
+
+
+def event_district(city: str, district: str, venue: str = "") -> str:
+    """活动地址不同于用户定位：不默认北京，不跨城匹配，不从标题推测。"""
+    city = CITY_ALIASES.get(city.strip().lower(), city.strip())
+    districts = CITY_DISTRICTS.get(city, ())
+    venue = venue.strip()
+    if not districts or "线上" in venue or venue.lower() == "online":
+        return ""
+    raw = district.strip()
+    for d in districts:
+        if raw in (d, _strip_district_suffix(d), city + d, city + "市" + d):
+            return d
+    if not venue:
+        return ""
+    explicit = [d for d in districts if d in venue or venue == _strip_district_suffix(d)]
+    if explicit:
+        return explicit[0] if len(explicit) == 1 else ""
+    # 本地兜底只接受场馆开头的具体地标，不用用户定位中的任意子串或泛称。
+    place = venue.removeprefix(city + "市").removeprefix(city).lstrip(" ·-|")
+    landmarks = LANDMARK_TO_DISTRICT.get(city, {})
+    hits = {d for key, d in landmarks.items() if len(key) >= 3 and key in venue}
+    if len(hits) == 1 and any(
+        len(key) >= 3 and (venue.startswith(key) or place.startswith(key)) for key in landmarks
+    ):
+        return hits.pop()
+    return ""
 
 
 def get_suggested_districts(city: str, limit: int = 8) -> list[str]:

@@ -690,7 +690,9 @@ import {
 import ComboModal from '../components/ComboModal.vue'
 import {
   RADAR_LOCATE_EVENT,
-  RADAR_TOGGLE_WANT_EVENT,
+  eventStateKey,
+  indexFeedbackEvents,
+  radarUserStateKey,
   RADAR_USER_STATES_CHANGED,
 } from '../api/agent'
 import SubscribeModal from '../components/SubscribeModal.vue'
@@ -752,7 +754,7 @@ const subOpen = ref(false)
 const importOpen = ref(false)
 
 // 个人状态 (localStorage 持久化)
-const USER_STATE_KEY = 'radar_user_states_v1'
+const USER_STATE_KEY = radarUserStateKey()
 type UserMark = 'want' | 'done' | 'hidden'
 const userStates = ref<Record<string, UserMark>>(loadUserStates())
 
@@ -808,18 +810,8 @@ function onAgentLocateEvent(e: Event) {
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
-function onAgentToggleWantEvent(e: Event) {
-  const detail = (e as CustomEvent)?.detail
-  if (!detail || typeof detail !== 'object') return
-  const matched = findLoadedEventByName(String(detail.name || ''))
-  if (matched) {
-    toggleUserState(matched, 'want')
-    detail.handled = true
-  }
-}
-
 function stateKeyOf(ev: EventItem): string {
-  return `${data.value?.city || props.city}|${ev.name_norm || ev.name}|${ev.start_date}`
+  return eventStateKey(data.value?.city || props.city, ev.id, ev.name_norm || ev.name, ev.start_date, userStates.value)
 }
 
 function getUserState(ev: EventItem): UserMark | '' {
@@ -1172,7 +1164,6 @@ onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener(RADAR_USER_STATES_CHANGED, reloadUserStates)
   window.addEventListener(RADAR_LOCATE_EVENT, onAgentLocateEvent)
-  window.addEventListener(RADAR_TOGGLE_WANT_EVENT, onAgentToggleWantEvent)
   loadCatalogOnce()
   if (!dataLoaded) {
     dataLoaded = true
@@ -1186,7 +1177,6 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
   window.removeEventListener(RADAR_USER_STATES_CHANGED, reloadUserStates)
   window.removeEventListener(RADAR_LOCATE_EVENT, onAgentLocateEvent)
-  window.removeEventListener(RADAR_TOGGLE_WANT_EVENT, onAgentToggleWantEvent)
 })
 
 onActivated(() => {
@@ -1197,15 +1187,20 @@ onActivated(() => {
   }
 })
 
-const allEvents = computed(() => {
+const groupedEvents = computed(() => {
   if (!data.value) return []
   const list: EventItem[] = []
   data.value.weekends.forEach(w => list.push(...w.items))
   list.push(...data.value.longrun)
   list.push(...data.value.expo)
   list.push(...data.value.unplaced)
+  return list
+})
+watch(groupedEvents, events => indexFeedbackEvents(data.value?.city || props.city, events))
+
+const allEvents = computed(() => {
   const seen = new Set<string>()
-  return list.filter(e => {
+  return groupedEvents.value.filter(e => {
     const k = `${e.name}-${e.start_date}`
     if (seen.has(k)) return false
     seen.add(k)

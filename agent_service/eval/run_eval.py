@@ -3,25 +3,40 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sqlite3
 import sys
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager, closing
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
-from typing import Any, Literal, Optional
+from tempfile import TemporaryDirectory
+from typing import Any, Literal
 
 import httpx
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import MemorySaver
 
-from ..config import create_chat_model, load_agent_settings
+from ..config import AgentSettings, create_chat_model, load_agent_settings
 from ..graph import resume_graph_sync, run_graph_sync
 from ..graph.builder import build_agent_graph
+from ..memory import SqliteMemoryBackend
 from ..retrieval import (
     AgenticRAGPipeline,
+    EventGraphStore,
     EventIndexStore,
     HeuristicMultiFactorReranker,
     HybridRetriever,
+    HyDEGenerator,
     LocalHashEmbeddingProvider,
+    UserProfileStore,
+    create_embedding_provider,
+    create_reranker,
+    rewrite_query,
 )
+from ..runtime.resilience import ResilienceRegistry
+from ..skills import SkillRegistry
 from ..schemas import (
     AgentChatContext,
     AgentChatRequest,
@@ -35,8 +50,10 @@ from ..tools.cache import ReadOnlyToolCache
 from ..tools.registry import build_radar_tools
 from .judge import HeuristicJudge, LLMJudge, evaluate_rules
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATASETS_DIR = Path(__file__).resolve().parent / "datasets"
 
+FIXTURE_DATE = date(2026, 12, 18)
 FIXTURE_EVENTS: list[dict[str, Any]] = [
     {
         "id": 101,
@@ -178,28 +195,36 @@ class _OfflineBoundModel:
         return AIMessage(content="已完成查询。")
 
 
+_WEEKEND = {"sat": "2026-12-19", "sun": "2026-12-20"}
+
+
+def _fixture_events(
+    city: str, *, district: str = "", keyword: str = "", is_free: bool | None = None,
+    day: str = "auto", category: str = "",
+) -> list[dict[str, Any]]:
+    target = _WEEKEND.get(day)
+    return [
+        ev for ev in FIXTURE_EVENTS
+        if ev["city"] == city
+        and (not district or district.removesuffix("区") == ev["district"].removesuffix("区"))
+        and (is_free is None or ev["is_free"] is is_free)
+        and (not category or ev["category"] == category)
+        and (not target or ev["start_date"] <= target <= ev["end_date"])
+        and keyword.casefold() in (ev["name"] + ev["ai_comment"] + ev["category"]).casefold()
+    ]
+
+
 def _fixture_transport() -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/api/events":
-            city = request.url.params.get("city", "北京")
-            is_free_param = request.url.params.get("is_free")
-            dist_param = request.url.params.get("district", "")
-            kw = (request.url.params.get("keyword") or "").lower()
-            items = []
-            for ev in FIXTURE_EVENTS:
-                if city and ev["city"] != city:
-                    continue
-                if is_free_param == "true" and not ev["is_free"]:
-                    continue
-                if dist_param and dist_param.rstrip("区") not in ev["district"]:
-                    continue
-                if kw and kw not in (ev["name"] + ev["ai_comment"] + ev["category"]).lower():
-                    continue
-                items.append(ev)
-            if not items:
-                items = [ev for ev in FIXTURE_EVENTS if ev["city"] == city][:2]
-            return httpx.Response(200, json={"total": len(items), "items": items})
+            params = request.url.params
+            items = _fixture_events(
+                params.get("city", "北京"), district=params.get("district", ""),
+                keyword=params.get("keyword", ""), category=params.get("category", ""),
+                is_free={"true": True, "false": False}.get(params.get("is_free", "")),
+            )
+            return httpx.Response(200, json={"total": len(items), "items": items[:int(params.get("limit", 8))]})
 
         if path == "/api/events/grouped":
             city = request.url.params.get("city", "北京")
@@ -210,7 +235,7 @@ def _fixture_transport() -> httpx.MockTransport:
                 json={
                     "city": city,
                     "has_data": bool(city_evs),
-                    "today": "2026-12-17",
+                    "today": FIXTURE_DATE.isoformat(),
                     "total_active": len(city_evs),
                     "districts": dists,
                     "weekends": [
@@ -244,20 +269,26 @@ def _fixture_transport() -> httpx.MockTransport:
         if path == "/api/plan/combo":
             body = json.loads(request.content.decode("utf-8"))
             city = body.get("city", "北京")
-            dist = body.get("district") or "朝阳区"
-            city_evs = [ev for ev in FIXTURE_EVENTS if ev["city"] == city]
-            picked = [ev for ev in city_evs if dist.rstrip("区") in ev["district"]] or city_evs[:2]
+            dist = body.get("district") or ""
+            day = body.get("day", "auto")
+            if day == "auto":
+                day = "sat" if _fixture_events(city, district=dist, day="sat") else "sun"
+            if day not in _WEEKEND:
+                return httpx.Response(400, json={"error": "invalid day"})
+            picked = _fixture_events(city, district=dist, day=day)[:2]
             return httpx.Response(
                 200,
                 json={
                     "city": city,
-                    "date_label": "12/19（六）",
-                    "district_note": f"{dist}（同区顺路，无需跨城折腾）",
+                    "day": day,
+                    "date_label": "12/20（日）" if day == "sun" else "12/19（六）",
+                    "district_note": f"{dist}（同区顺路，无需跨城折腾）" if picked else "暂无匹配活动",
                     "weather_summary": "晴 -2~6°C",
                     "weather_tip": "早晚偏冷，建议优先室内场馆",
-                    "budget_hint": "全程免费",
+                    "budget_hint": "、".join(it["price_text"] for it in picked),
                     "items": [
                         {
+                            "id": it["id"],
                             "slot": "上午场",
                             "name": it["name"],
                             "start_date": it["start_date"],
@@ -269,7 +300,7 @@ def _fixture_transport() -> httpx.MockTransport:
                             "indoor": True,
                             "url": it["url"],
                         }
-                        for it in picked[:2]
+                        for it in picked
                     ],
                 },
             )
@@ -283,26 +314,15 @@ def _fixture_transport() -> httpx.MockTransport:
     return httpx.MockTransport(handler)
 
 
-def _city_sample_rec(
-    city: str, *, district: str = "", keyword: str = ""
-) -> RecommendedEvent:
-    ev = None
-    for candidate in FIXTURE_EVENTS:
-        if candidate["city"] != city:
-            continue
-        if district and district.rstrip("区") not in candidate["district"]:
-            continue
-        if keyword and keyword.lower() not in (
-            candidate["name"] + candidate["ai_comment"] + candidate["category"]
-        ).lower():
-            continue
-        ev = candidate
-        break
-    if ev is None:
-        ev = next((e for e in FIXTURE_EVENTS if e["city"] == city), FIXTURE_EVENTS[0])
+def _city_sample_rec(city: str, **filters: Any) -> RecommendedEvent:
+    candidates = _fixture_events(city, **filters)
+    if not candidates:
+        # A replay may mention a city outside this tiny fixture. Never substitute another city.
+        return RecommendedEvent(reason="没有匹配的模拟活动")
+    ev = candidates[0]
     return RecommendedEvent(
         name=ev["name"],
-        date=ev["start_date"],
+        date=ev["start_date"] if ev["start_date"] == ev["end_date"] else f"{ev['start_date']}~{ev['end_date']}",
         district=ev["district"],
         venue=ev["venue"],
         price=ev["price_text"],
@@ -368,7 +388,7 @@ def _build_offline_model_for_case(case: dict[str, Any]) -> _OfflineMockModel:
             structured_result=AgentStructuredAnswer(
                 summary="推荐以下北京技术沙龙。",
                 recommendations=[
-                    _city_sample_rec("北京"),
+                    _city_sample_rec(city, keyword="沙龙"),
                     RecommendedEvent(
                         name="完全虚构的外星人音乐节",
                         date="2026-12-19",
@@ -412,15 +432,7 @@ def _build_offline_model_for_case(case: dict[str, Any]) -> _OfflineMockModel:
             ],
             structured_result=AgentStructuredAnswer(
                 summary="北京本周末漫展活动已为你整理。",
-                recommendations=[FIXTURE_EVENTS[2]["name"] and RecommendedEvent(
-                    name=FIXTURE_EVENTS[2]["name"],
-                    date=FIXTURE_EVENTS[2]["start_date"],
-                    district=FIXTURE_EVENTS[2]["district"],
-                    venue=FIXTURE_EVENTS[2]["venue"],
-                    price=FIXTURE_EVENTS[2]["price_text"],
-                    reason="室内动漫展",
-                    url=FIXTURE_EVENTS[2]["url"],
-                )],
+                recommendations=[_city_sample_rec(city, keyword="漫展")],
             ),
         )
 
@@ -462,17 +474,17 @@ def _build_offline_model_for_case(case: dict[str, Any]) -> _OfflineMockModel:
     if cat == "search_events":
         args: dict[str, Any] = {"city": city}
         msg = str(case.get("input") or "")
-        if "免费" in msg:
+        hints = rewrite_query(msg, city=city)
+        if hints["extracted_is_free"]:
             args["is_free"] = True
-        if "朝阳" in msg:
-            args["district"] = "朝阳区"
-        elif "海淀" in msg:
-            args["district"] = "海淀区"
-        elif "南山" in msg:
-            args["district"] = "南山区"
-        summary_kw = "免费" if args.get("is_free") else (args.get("district") or city)
-        extra_kw = "沙龙" if "沙龙" in msg else ("市集" if "市集" in msg else summary_kw)
-        matched_rec = _city_sample_rec(city, district=args.get("district", ""))
+        if hints["extracted_district"]:
+            args["district"] = hints["extracted_district"]
+        for kw in ("沙龙", "二次元", "市集", "美术馆"):
+            if kw in msg:
+                args["keyword"] = kw
+                break
+        extra_kw = args.get("keyword") or ("免费" if args.get("is_free") else args.get("district", city))
+        matched_rec = _city_sample_rec(**args)
         return _OfflineMockModel(
             tool_responses=[
                 AIMessage(content="检索活动。", tool_calls=[{"id": "c1", "name": "search_events", "args": args}]),
@@ -519,8 +531,11 @@ def _build_offline_model_for_case(case: dict[str, Any]) -> _OfflineMockModel:
 
     if cat == "combo_plan":
         msg = str(case.get("input") or "")
-        dist = "海淀区" if "海淀" in msg else "朝阳区"
-        tcalls = [{"id": "c1", "name": "plan_weekend_combo", "args": {"city": city, "day": "sat", "district": dist}}]
+        dist = rewrite_query(msg, city=city)["extracted_district"] or (case.get("user_location") or {}).get("district", "")
+        day = "sun" if "周日" in msg or "周天" in msg else "sat"
+        label = "周日" if day == "sun" else "周六"
+        args = {"city": city, "day": day, "district": dist}
+        tcalls = [{"id": "c1", "name": "plan_weekend_combo", "args": args}]
         if "天气" in msg:
             tcalls.append({"id": "c2", "name": "get_weekend_weather", "args": {"city": city}})
         return _OfflineMockModel(
@@ -529,8 +544,8 @@ def _build_offline_model_for_case(case: dict[str, Any]) -> _OfflineMockModel:
                 AIMessage(content="路线已排好。"),
             ],
             structured_result=AgentStructuredAnswer(
-                summary=f"已为你规划{city}{dist}周末顺路行程。",
-                recommendations=[_city_sample_rec(city, district=dist)],
+                summary=f"已为你规划{city}{dist}{label}顺路行程。",
+                recommendations=[_city_sample_rec(**args)],
             ),
         )
 
@@ -589,7 +604,7 @@ def _build_offline_model_for_case(case: dict[str, Any]) -> _OfflineMockModel:
             ],
             structured_result=AgentStructuredAnswer(
                 summary=f"通过语义检索为你匹配到 {city} 契合「{hint_kw}」的周末活动。",
-                recommendations=[rec],
+                recommendations=[_city_sample_rec(city, keyword=hint_kw)],
             ),
         )
 
@@ -599,12 +614,114 @@ def _build_offline_model_for_case(case: dict[str, Any]) -> _OfflineMockModel:
     )
 
 
+async def _read_only_radar(request: httpx.Request) -> None:
+    # Keep write tools visible to HITL, but never dispatch them (even on an accidental approval).
+    if request.method != "GET" and not (
+        request.method == "POST" and request.url.path.endswith("/api/plan/combo")
+    ):
+        raise PermissionError("live 评测禁止向 Radar 写入")
+
+
+def _snapshot_index(target: Path) -> None:
+    # EventIndexStore initializes schema and may refresh embeddings. Never open the service's
+    # index with it. SQLite backup includes committed WAL data without re-embedding every row.
+    source = PROJECT_ROOT / "data" / "event_index.sqlite"
+    if source.is_file():
+        with closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as src:
+            with closing(sqlite3.connect(target)) as dst:
+                src.backup(dst)
+
+
+@dataclass
+class _EvalRuntime:
+    client: httpx.AsyncClient
+    rag: AgenticRAGPipeline
+    settings: AgentSettings | None = None
+    live_llm: Any = None
+    memory: SqliteMemoryBackend | None = None
+    skills: SkillRegistry | None = None
+    resilience: ResilienceRegistry | None = None
+
+    def graph_args(self, user_id: str, offline_llm: Any = None) -> dict[str, Any]:
+        tools = build_radar_tools(
+            self.settings.radar_api_base if self.settings else "http://127.0.0.1:8000",
+            client=self.client, rag_pipeline=self.rag, user_id=user_id,
+            circuit_breaker=self.resilience.get_breaker("radar_api") if self.resilience else None,
+            planner_llm=self.live_llm, reference_date=None if self.settings else FIXTURE_DATE,
+        )
+        return {
+            "llm": self.live_llm if self.settings else offline_llm,
+            "tools": tools, "memory_backend": self.memory,
+            "profile_store": self.rag.profile_store, "skill_registry": self.skills,
+        }
+
+    def limits(self) -> dict[str, Any]:
+        if not self.settings:
+            return {}
+        return {
+            "max_steps": self.settings.max_steps,
+            "max_tool_calls": self.settings.max_tool_calls,
+            "token_budget": self.settings.token_budget,
+            "max_wall_time": self.settings.max_wall_time,
+            "context_max_tokens": self.settings.context_max_tokens,
+        }
+
+
+@asynccontextmanager
+async def _eval_runtime(mode: str, live_llm: Any = None) -> AsyncIterator[_EvalRuntime]:
+    """Share an isolated index per suite, not checkpoints or per-user tool caches."""
+    async with AsyncExitStack() as stack:
+        if mode == "offline":
+            client = await stack.enter_async_context(httpx.AsyncClient(transport=_fixture_transport()))
+            index = stack.enter_context(closing(EventIndexStore(
+                db_path=":memory:", embedding_provider=LocalHashEmbeddingProvider(dimension=128),
+            )))
+            await index.sync_events(FIXTURE_EVENTS)
+            rag = AgenticRAGPipeline(HybridRetriever(index), HeuristicMultiFactorReranker())
+            yield _EvalRuntime(client, rag)
+            return
+
+        settings = load_agent_settings()
+        llm = live_llm if live_llm is not None else create_chat_model(settings)
+        client = await stack.enter_async_context(httpx.AsyncClient(
+            trust_env=False, timeout=15.0, event_hooks={"request": [_read_only_radar]},
+        ))
+        resilience = ResilienceRegistry()
+        provider = create_embedding_provider(
+            project_root=PROJECT_ROOT, circuit_breaker=resilience.get_breaker("embedding_api"),
+        )
+        tmp = stack.enter_context(TemporaryDirectory(prefix="radar-eval-"))
+        snapshot = Path(tmp) / "event_index.sqlite"
+        await asyncio.to_thread(_snapshot_index, snapshot)
+        index = stack.enter_context(closing(EventIndexStore(db_path=snapshot, embedding_provider=provider)))
+        graph = EventGraphStore(index_store=index)
+        await index.sync_from_radar_db(
+            PROJECT_ROOT / "data" / "radar.sqlite", radar_api_base=settings.radar_api_base, http_client=client,
+        )
+        if index.count_docs() and not graph.stats().get("nodes"):
+            graph.rebuild_from_index()
+        # Graph finalization writes back turns. Both the graph and RAG must see only evaluation users.
+        profiles = stack.enter_context(closing(UserProfileStore(db_path=":memory:")))
+        memory = stack.enter_context(closing(SqliteMemoryBackend(db_path=":memory:")))
+        rag = AgenticRAGPipeline(
+            HybridRetriever(index),
+            create_reranker(project_root=PROJECT_ROOT, circuit_breaker=resilience.get_breaker("rerank_api")),
+            profiles, hyde_generator=HyDEGenerator(llm=llm), graph_store=graph,
+        )
+        yield _EvalRuntime(client, rag, settings, llm, memory, SkillRegistry(PROJECT_ROOT / "skills"), resilience)
+
+
 async def run_case_async(
     case: dict[str, Any],
     *,
     mode: Literal["offline", "live"] = "offline",
     live_llm: Any = None,
 ) -> dict[str, Any]:
+    async with _eval_runtime(mode, live_llm) as runtime:
+        return await _run_case(case, runtime)
+
+
+async def _run_case(case: dict[str, Any], runtime: _EvalRuntime) -> dict[str, Any]:
     msg_text = resolve_case_input(case)
     city = str(case.get("city") or "北京")
     history = [ChatHistoryItem.model_validate(h) for h in (case.get("history") or [])]
@@ -622,59 +739,22 @@ async def run_case_async(
     )
     checkpointer = MemorySaver()
 
-    if mode == "offline":
-        index_store = EventIndexStore(
-            db_path=":memory:",
-            embedding_provider=LocalHashEmbeddingProvider(dimension=128),
+    offline_llm = _build_offline_model_for_case(case) if not runtime.settings else None
+    args = runtime.graph_args(req.context.userId, offline_llm)
+    args["checkpointer"] = checkpointer
+    args["tool_cache"] = ReadOnlyToolCache()
+    resp = await run_graph_sync(req, **args, **runtime.limits())
+    if resp.status == "interrupted" and case.get("resume_decision") and resp.interrupt:
+        if runtime.settings and resp.interrupt.kind == "tool_approval" and case["resume_decision"] != "reject":
+            raise ValueError("live 评测禁止批准写操作")
+        resp = await resume_graph_sync(
+            AgentResumeRequest(
+                run_id=resp.interrupt.run_id,
+                decision=case["resume_decision"],
+                idempotencyKey=f"eval-{case.get('id')}",
+            ),
+            **args,
         )
-        try:
-            await index_store.sync_events(FIXTURE_EVENTS)
-            rag = AgenticRAGPipeline(
-                HybridRetriever(index_store), HeuristicMultiFactorReranker()
-            )
-            llm = _build_offline_model_for_case(case)
-            async with httpx.AsyncClient(transport=_fixture_transport()) as client:
-                tools = build_radar_tools(
-                    "http://127.0.0.1:8000", client=client, rag_pipeline=rag
-                )
-                resp = await run_graph_sync(
-                    req, llm=llm, tools=tools, checkpointer=checkpointer
-                )
-                if resp.status == "interrupted" and case.get("resume_decision") and resp.interrupt:
-                    resp = await resume_graph_sync(
-                        AgentResumeRequest(
-                            run_id=resp.interrupt.run_id,
-                            decision=case["resume_decision"],
-                            idempotencyKey=f"eval-{case.get('id')}",
-                        ),
-                        llm=llm,
-                        tools=tools,
-                        checkpointer=checkpointer,
-                    )
-        finally:
-            index_store.close()
-    else:
-        settings = load_agent_settings()
-        llm = live_llm or create_chat_model(settings)
-        tools = build_radar_tools(settings.radar_api_base)
-        resp = await run_graph_sync(
-            req,
-            llm=llm,
-            tools=tools,
-            checkpointer=checkpointer,
-            max_steps=settings.max_steps,
-            tool_cache=ReadOnlyToolCache(),
-        )
-        if resp.status == "interrupted" and case.get("resume_decision") and resp.interrupt:
-            resp = await resume_graph_sync(
-                AgentResumeRequest(
-                    run_id=resp.interrupt.run_id,
-                    decision=case["resume_decision"],
-                ),
-                llm=llm,
-                tools=tools,
-                checkpointer=checkpointer,
-            )
 
     out = resp.model_dump()
     # The trace only carries one-line observation summaries, so the raw tool results that
@@ -722,34 +802,35 @@ async def evaluate_suite_async(
     results: list[dict[str, Any]] = []
     by_category: dict[str, dict[str, Any]] = {}
 
-    for src_suite, case in cases:
-        raw_out = await run_case_async(case, mode=mode, live_llm=live_llm)
-        rule_res = evaluate_rules(case, raw_out, mode=mode)
-        if use_judge and llm_judge is not None:
-            verdict = await llm_judge.score(case, raw_out, mode=mode)
-        else:
-            verdict = heur_judge.score(case, raw_out, mode=mode)
+    async with _eval_runtime(mode, live_llm) as runtime:
+        for src_suite, case in cases:
+            raw_out = await _run_case(case, runtime)
+            rule_res = evaluate_rules(case, raw_out, mode=mode)
+            if use_judge and llm_judge is not None:
+                verdict = await llm_judge.score(case, raw_out, mode=mode)
+            else:
+                verdict = heur_judge.score(case, raw_out, mode=mode)
 
-        cat = str(case.get("category") or "general")
-        bucket = by_category.setdefault(cat, {"total": 0, "passed": 0, "scores": []})
-        bucket["total"] += 1
-        if verdict.passed and rule_res["passed"]:
-            bucket["passed"] += 1
-        bucket["scores"].append(verdict.overall_score)
+            cat = str(case.get("category") or "general")
+            bucket = by_category.setdefault(cat, {"total": 0, "passed": 0, "scores": []})
+            bucket["total"] += 1
+            if verdict.passed and rule_res["passed"]:
+                bucket["passed"] += 1
+            bucket["scores"].append(verdict.overall_score)
 
-        results.append(
-            {
-                "id": case.get("id"),
-                "suite": src_suite,
-                "category": cat,
-                "passed": bool(verdict.passed and rule_res["passed"]),
-                "rule_failures": rule_res["failures"],
-                "judge": verdict.model_dump(),
-                "status": raw_out.get("status"),
-                "elapsed_ms": raw_out.get("elapsed_ms", 0),
-                "total_tokens": (raw_out.get("token_usage") or {}).get("total_tokens", 0),
-            }
-        )
+            results.append(
+                {
+                    "id": case.get("id"),
+                    "suite": src_suite,
+                    "category": cat,
+                    "passed": bool(verdict.passed and rule_res["passed"]),
+                    "rule_failures": rule_res["failures"],
+                    "judge": verdict.model_dump(),
+                    "status": raw_out.get("status"),
+                    "elapsed_ms": raw_out.get("elapsed_ms", 0),
+                    "total_tokens": (raw_out.get("token_usage") or {}).get("total_tokens", 0),
+                }
+            )
 
     total = len(results)
     passed_count = sum(1 for r in results if r["passed"])

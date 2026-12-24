@@ -103,11 +103,7 @@ fn budget_hint(events: &[Event]) -> String {
 
 fn serialize_item(ev: &Event, city: &str, slot: &str) -> ComboPlanItem {
     let genre = genre_of_rich(&ev.name, &ev.venue, &ev.note, &ev.category);
-    let dist = if !ev.district.is_empty() {
-        ev.district.clone()
-    } else {
-        extract_district(city, &ev.venue, &ev.note, &ev.name, "")
-    };
+    let dist = extract_district(city, &ev.venue, &ev.note, &ev.name, &ev.district);
     let indoor = is_indoor_event(&ev.name, &ev.venue, genre, &ev.category);
     let price = if ev.is_free == Some(true) {
         "免费".to_string()
@@ -271,15 +267,17 @@ pub fn build_combo_with_day(
         }
     }
 
-    let (district_note, cross_district) = if uniq_dists.len() == 1 {
-        (format!("{}（同区顺路，无需跨城折腾）", uniq_dists[0]), false)
-    } else if uniq_dists.len() > 1 {
-        (
-            format!("跨区组合（{}），注意预留交通时间", uniq_dists.join(" → ")),
-            true,
-        )
+    let missing = items.iter().any(|it| it.district.is_empty());
+    let cross_district = uniq_dists.len() > 1;
+    let district_note = if missing {
+        let prefix = if cross_district { "跨区组合，" } else { "" };
+        format!("{prefix}有活动城区待确认，请核实地点与交通时间")
+    } else if cross_district {
+        format!("跨区组合（{}），注意预留交通时间", uniq_dists.join(" → "))
+    } else if total > 1 {
+        format!("{}（同区，具体距离与交通时间待确认）", uniq_dists[0])
     } else {
-        (String::new(), false)
+        uniq_dists.first().cloned().unwrap_or_default()
     };
 
     let weather_summary = weather_info.map(|w| w.summary.clone()).unwrap_or_default();
@@ -311,7 +309,7 @@ pub fn build_combo_with_day(
         city: city.to_string(),
         day: day.to_string(),
         date_label: eff_date_label,
-        district: if uniq_dists.len() == 1 {
+        district: if !missing && uniq_dists.len() == 1 {
             uniq_dists[0].clone()
         } else {
             String::new()
@@ -442,11 +440,7 @@ pub fn suggest_weekend_combo_for_day(
     let rainy = weather_info.map(|w| w.rainy).unwrap_or(false);
     let mut buckets: HashMap<String, Vec<Event>> = HashMap::new();
     for ev in candidates {
-        let dist = if !ev.district.is_empty() {
-            ev.district.clone()
-        } else {
-            extract_district(city, &ev.venue, &ev.note, &ev.name, "")
-        };
+        let dist = extract_district(city, &ev.venue, &ev.note, &ev.name, &ev.district);
         let key = if dist.is_empty() {
             "全城通用".to_string()
         } else {
@@ -559,4 +553,22 @@ pub fn suggest_weekend_combo_for_day(
         pool[offset % pool.len()].clone()
     };
     build_combo_with_day(&chosen, city, &chosen_day_code, &date_label, weather_info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_district_does_not_imply_same_district_or_route() {
+        let a = Event { district: "海淀区".into(), ..Default::default() };
+        let b = Event { district: "未知城区".into(), ..Default::default() };
+        let plan = build_combo_from_events(&[a.clone(), b], "北京", "", None);
+        assert!(plan.district.is_empty());
+        assert!(plan.district_note.contains("待确认"));
+        assert!(!plan.share_text.contains("同区"));
+        let plan = build_combo_from_events(&[a.clone(), a], "北京", "", None);
+        assert_eq!(plan.district, "海淀区");
+        assert!(!plan.district_note.contains("顺路"));
+    }
 }

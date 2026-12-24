@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import unittest
+from datetime import date
+from functools import partial
 from typing import Any
 
 from agent_service.runtime.tot_planner import (
@@ -13,6 +15,9 @@ from agent_service.runtime.tot_planner import (
     plan_tot_itinerary_from_events,
     propose_branches_with_llm,
 )
+
+
+_plan = partial(plan_tot_itinerary_from_events, today=date(2026, 12, 18))
 
 
 def _events() -> list[dict[str, Any]]:
@@ -60,7 +65,7 @@ def _events() -> list[dict[str, Any]]:
                 "ai_comment": "户外草坪市集",
             }
         )
-    return out
+    return [{**ev, "start_date": "2026-12-19"} for ev in out]
 
 
 def _by_id(plan: dict[str, Any], branch_id: str) -> dict[str, Any]:
@@ -222,9 +227,78 @@ class ProposeBranchesWithLlmTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("免费/室内", user_msg)
 
 
+class ItineraryFeasibilityTests(unittest.TestCase):
+    def test_single_sunday_and_elapsed_saturday(self):
+        events = [
+            {"id": 1, "name": "同名展", "date": "2026-12-19"},
+            {"id": 2, "name": "同名展", "date": "2026-12-20", "venue": "甲馆", "price": "80元",
+             "url": "https://example.com/2"},
+            {"name": "跨日展", "date": "2026-12-18~2026-12-20"},
+        ]
+        for plan in (_plan(events, day="sun"), _plan(events, today=date(2026, 12, 20))):
+            slots = plan["best_branch"]["slots"]
+            self.assertEqual([s["slot"] for s in slots], ["周日上午", "周日下午"])
+            self.assertEqual({s["scheduled_date"] for s in slots}, {"2026-12-20"})
+            by_name = {s["name"]: s for s in slots}
+            self.assertEqual({k: by_name["同名展"][k] for k in events[1]}, events[1])
+            self.assertNotIn("event_id", by_name["跨日展"])
+            self.assertEqual(by_name["跨日展"]["start_date"], "2026-12-18")
+        self.assertIsNone(_plan(events, day="sat", today=date(2026, 12, 20))["best_branch"])
+        self.assertEqual(_plan(events[1:2])["best_branch"]["slots"][0]["slot"], "周日上午")
+        both = _plan(events[:2], days=2)["best_branch"]["slots"]
+        self.assertEqual([(s["id"], s["scheduled_date"]) for s in both], [(1, "2026-12-19"), (2, "2026-12-20")])
+
+    def test_fixed_and_flexible_events_fill_only_valid_dates_across_year_boundary(self):
+        events = [
+            {"id": 1, "name": "跨年展", "start_date": "2026-12-30", "end_date": "2027-01-03"},
+            {"id": 2, "name": "周六展一", "date": "2027-01-02"},
+            {"id": 3, "name": "周六展二", "date": "2027-01-02"},
+            {"id": 4, "name": "周日展", "date": "2027-01-03"},
+            {"id": 5, "name": "周五展", "date": "2027-01-01"},
+        ]
+        plan = _plan(events, days=3, today=date(2026, 12, 31), extra_branches=[{"label": "跨年"}])
+        for branch in [plan["best_branch"], *plan["alternatives"]]:
+            slots = branch["slots"]
+            self.assertEqual([s["slot"] for s in slots], ["周五晚间", "周六上午", "周六下午", "周日上午", "周日下午"])
+            self.assertEqual({s["id"] for s in slots}, {1, 2, 3, 4, 5})
+            self.assertEqual([s["scheduled_date"] for s in slots], ["2027-01-01"] + ["2027-01-02"] * 2 + ["2027-01-03"] * 2)
+            for slot in slots:
+                self.assertLessEqual(slot["start_date"], slot["scheduled_date"])
+                self.assertLessEqual(slot["scheduled_date"], slot["end_date"])
+
+    def test_invalid_or_non_weekend_dates_do_not_make_empty_winners(self):
+        for event in ({}, {"date": "2026-12-12"}, {"date": "2026-12-26"}, {"date": "待定"},
+                      {"start_date": "2026-12-19", "end_date": "2026-12-18"}, {"date": "2026-12-20"}):
+            with self.subTest(event=event):
+                plan = _plan([{"name": "展览", **event}], day="sat")
+                self.assertFalse(plan["ok"])
+                self.assertIsNone(plan["best_branch"])
+                self.assertEqual(plan["alternatives"], [])
+                self.assertEqual(plan["tree_stats"]["surviving_branches"], 0)
+                self.assertEqual(plan["error_code"], "NO_FEASIBLE_ITINERARY")
+
+    def test_budget_is_per_trip_and_unknown_or_open_prices_are_not_zero(self):
+        prices = ["¥90", "50.10元", "¥10~49.90", "待核实", "10元起", "20-120元", "0元", "免费"]
+        events = [
+            {"name": f"展{i}", "id": i, "date": "2026-12-19~2026-12-20", "price": p, "district": "朝阳区"}
+            for i, p in enumerate(prices, 1)
+        ]
+        events.append({**events[6], "id": 9, "name": "外区免费", "district": "朝阳开发区"})
+        plan = _plan(events, days=2, is_free=False, max_budget=100, district="朝阳", extra_branches=[{"label": "贵宾"}])
+        for branch in [plan["best_branch"], *plan["alternatives"]]:
+            self.assertEqual(branch["ticket_total_upper_yuan"], 100)
+            self.assertEqual({s["id"] for s in branch["slots"]}, {2, 3})
+            self.assertEqual({s["scheduled_date"] for s in branch["slots"]}, {"2026-12-19", "2026-12-20"})
+        free = _plan(events, district="朝阳区", is_free=True, max_budget=0)
+        self.assertEqual({s["id"] for s in free["best_branch"]["slots"]}, {7, 8})
+        self.assertIsNone(_plan(events[:6], max_budget=20)["best_branch"])
+        self.assertIsNone(_plan(events[3:4], is_free=False)["best_branch"])
+        self.assertIsNone(_plan(events[:6], is_free=True)["best_branch"])
+
+
 class PlannerWithExtraBranchesTests(unittest.TestCase):
     def test_without_proposals_behaviour_and_output_are_unchanged(self):
-        plan = plan_tot_itinerary_from_events(_events(), city="北京", days=1)
+        plan = _plan(_events(), city="北京", days=1)
         self.assertEqual(plan["tree_stats"]["llm_proposed_branches"], 0)
         self.assertFalse(plan["tree_stats"]["llm_branch_won"])
         self.assertEqual([s["id"] for s in plan["plan_steps"]][:2], [1, 2])
@@ -233,7 +307,7 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
         self.assertEqual(plan["best_branch"]["source"], "builtin")
 
     def test_built_in_strategies_are_always_explored(self):
-        plan = plan_tot_itinerary_from_events(
+        plan = _plan(
             _events(),
             city="北京",
             days=1,
@@ -246,7 +320,7 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
         self.assertIn("模型提出 1 条组队思路", plan["plan_steps"][2]["title"])
 
     def test_model_strategy_selects_events_by_its_declared_preferences(self):
-        plan = plan_tot_itinerary_from_events(
+        plan = _plan(
             _events(),
             city="北京",
             days=1,
@@ -260,11 +334,11 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
     def test_strategies_are_scored_against_user_constraints_not_their_own(self):
         """A strategy cannot win by declaring a preference the user did not ask for."""
         events = _events()
-        with_claim = plan_tot_itinerary_from_events(
+        with_claim = _plan(
             events, city="北京", days=1, prefer_free=False,
             extra_branches=[{"label": "甲", "prefer_free": True}],
         )
-        without_claim = plan_tot_itinerary_from_events(
+        without_claim = _plan(
             events, city="北京", days=1, prefer_free=False,
             extra_branches=[{"label": "甲"}],
         )
@@ -276,7 +350,7 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
         self.assertEqual(claimed["total_score"], plain["total_score"])
         self.assertEqual(claimed["breakdown"], plain["breakdown"])
         # and when the user does ask for free events, the constraint score is what rewards it
-        user_wants_free = plan_tot_itinerary_from_events(
+        user_wants_free = _plan(
             events, city="北京", days=1, prefer_free=True,
             extra_branches=[{"label": "甲"}],
         )
@@ -286,7 +360,7 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
         )
 
     def test_unknown_district_in_a_proposal_is_ignored(self):
-        plan = plan_tot_itinerary_from_events(
+        plan = _plan(
             _events(),
             city="北京",
             days=1,
@@ -296,7 +370,7 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
         self.assertTrue(all("室内" in n for n in branch["events"]))
 
     def test_output_marks_where_each_branch_came_from(self):
-        plan = plan_tot_itinerary_from_events(
+        plan = _plan(
             _events(),
             city="北京",
             days=1,
@@ -309,7 +383,7 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
         self.assertEqual(llm_alt["rationale"], "天气晴好适合户外")
 
     def test_every_strategy_carries_a_full_score_breakdown_from_the_same_evaluator(self):
-        plan = plan_tot_itinerary_from_events(
+        plan = _plan(
             _events(), city="北京", days=1, extra_branches=[{"label": "甲"}, {"label": "乙"}]
         )
         branches = [plan["best_branch"], *plan["alternatives"]]
@@ -325,7 +399,7 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
         self.assertEqual(scores, sorted(scores, reverse=True))
 
     def test_invalid_proposals_are_discarded_before_planning(self):
-        plan = plan_tot_itinerary_from_events(
+        plan = _plan(
             _events(),
             city="北京",
             days=1,
@@ -337,7 +411,7 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
         self.assertNotIn("llm_2", ids)
 
     def test_a_valid_proposal_survives_malformed_ones_before_it(self):
-        plan = plan_tot_itinerary_from_events(
+        plan = _plan(
             _events(),
             city="北京",
             days=1,
@@ -381,7 +455,8 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
                 "price_text": "免费",
             },
         ]
-        plain = plan_tot_itinerary_from_events(
+        events = [{**ev, "date": "2026-12-19"} for ev in events]
+        plain = _plan(
             events, city="北京", days=1, prefer_district="朝阳区", theme=""
         )
         self.assertEqual(
@@ -389,7 +464,7 @@ class PlannerWithExtraBranchesTests(unittest.TestCase):
             {"geo", "weather", "constraint", "diversity"},
         )
 
-        themed = plan_tot_itinerary_from_events(
+        themed = _plan(
             events,
             city="北京",
             days=1,

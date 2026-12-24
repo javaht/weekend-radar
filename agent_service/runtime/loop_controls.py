@@ -197,19 +197,26 @@ def compress_observation(
                 return candidate
         compact = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
 
-    # ToT 行程没有 items：超限时先丢固定文案 plan_steps 和备选路线，而不是把 JSON 截断成坏片段
+    # 卡片从原始观察回填，模型只需活动编号、排期和选择依据；备选路线保留名称与评分。
     if isinstance(cleaned.get("best_branch"), dict):
-        for drop_key, counter in (
-            ("plan_steps", "omitted_plan_steps"),
-            ("alternatives", "omitted_alternatives"),
-        ):
-            dropped = cleaned.get(drop_key)
-            if isinstance(dropped, list) and dropped:
-                cleaned[counter] = len(dropped)
-                del cleaned[drop_key]
-                compact = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
-                if len(compact) <= max_chars:
-                    return compact
+        if cleaned.get("plan_steps"):
+            cleaned["omitted_plan_steps"] = len(cleaned.pop("plan_steps"))
+        best = cleaned["best_branch"]
+        for slot in best.get("slots") or []:
+            if isinstance(slot, dict):
+                for key in ("url", "start_date", "end_date"):
+                    slot.pop(key, None)
+                if slot.get("event_id") is not None:
+                    slot.pop("id", None)
+        for branch in cleaned.get("alternatives") or []:
+            if isinstance(branch, dict) and branch.get("events"):
+                branch.pop("slots", None)
+        compact = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
+        if len(compact) <= max_chars:
+            return compact
+        if cleaned.get("alternatives"):
+            cleaned["omitted_alternatives"] = len(cleaned.pop("alternatives"))
+            compact = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
 
     return _truncate_head_tail(compact, max_chars)
 
@@ -413,6 +420,14 @@ def _event_fingerprint(item: dict[str, Any]) -> str:
     return ""
 
 
+def observation_event_id(item: dict[str, Any]) -> int | None:
+    # Search tools use id; itinerary slots use event_id.
+    value = item.get("event_id", item.get("id"))
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 19:
+        value = int(value)
+    return value if type(value) is int and value > 0 else None
+
+
 def iter_observation_events(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
     """Yield every event dict inside one tool observation, across all shapes tools return them in.
 
@@ -435,14 +450,14 @@ def iter_observation_events(data: dict[str, Any]) -> Iterator[dict[str, Any]]:
                     if isinstance(item, dict):
                         yield item
 
-    # ToT itinerary: the best route carries full event dicts, alternatives only carry event names
+    # New plans carry slot records on every branch; older alternatives have only titles.
     alternatives = data.get("alternatives")
     for branch in [data.get("best_branch"), *(alternatives if isinstance(alternatives, list) else [])]:
         if not isinstance(branch, dict):
             continue
-        for slot in branch.get("slots") or []:
-            if isinstance(slot, dict):
-                yield slot
+        if branch.get("slots"):
+            yield from (slot for slot in branch["slots"] if isinstance(slot, dict))
+            continue
         for name in branch.get("events") or []:
             if isinstance(name, str) and name.strip():
                 yield {"name": name}
@@ -628,7 +643,7 @@ def build_partial_result(
     from .guardrails import redact_secrets, sanitize_structured_answer
 
     recs: list[RecommendedEvent] = []
-    seen_names: set[str] = set()
+    seen_events: set[int | str] = set()
     weather_tip: str | None = None
     action_notes: list[str] = []
 
@@ -638,26 +653,17 @@ def build_partial_result(
         name = str(item.get("name") or "").strip()
         if not name:
             return
-        norm = name.lower()
-        if norm in seen_names:
+        event_id = observation_event_id(item)
+        key = event_id or name.casefold()
+        if key in seen_events:
             return
-        seen_names.add(norm)
+        seen_events.add(key)
         reason_text = (
             str(item.get("ai_comment") or "").strip()
             or str(item.get("slot") or "").strip()
             or "已检索到的相关周末活动"
         )
-        recs.append(
-            RecommendedEvent(
-                name=name,
-                date=str(item.get("date") or "").strip(),
-                district=str(item.get("district") or "").strip(),
-                venue=str(item.get("venue") or "").strip(),
-                price=str(item.get("price") or "").strip(),
-                reason=reason_text,
-                url=str(item.get("url") or "").strip(),
-            )
-        )
+        recs.append(RecommendedEvent(event_id=event_id, name=name, reason=reason_text))
 
     for raw in observations:
         try:

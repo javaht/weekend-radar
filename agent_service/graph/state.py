@@ -12,6 +12,7 @@ class AgentGraphState(TypedDict, total=False):
     run_id: str
     trace_id: str
     user_id: str
+    event_feedback: dict[str, str]
     user_role: str
     city: str
     active_tab: str
@@ -19,6 +20,7 @@ class AgentGraphState(TypedDict, total=False):
     filters: Optional[dict[str, Any]]
     user_location: Optional[dict[str, Any]]
     user_input: str
+    event_requirements: dict[str, Any]
     history: list[dict[str, str]]
     recalled_memories: list[dict[str, Any]]
     step: int

@@ -1,4 +1,4 @@
-import { getWriteToken } from './client'
+import { getWriteToken, type EventItem } from './client'
 
 export type AgentRole = 'user' | 'assistant'
 
@@ -34,8 +34,9 @@ export interface AgentPlanStep {
   id: number
   title: string
   tool?: string | null
+  tools?: string[]
   read_only?: boolean
-  status: 'pending' | 'done' | string
+  status: 'pending' | 'awaiting_approval' | 'running' | 'done' | 'failed' | 'blocked' | 'rejected' | 'skipped' | 'cancelled' | 'partial'
 }
 
 export interface AgentPlanApprovalPayload {
@@ -71,7 +72,8 @@ export interface AgentHandoffRecord {
 
 export interface AgentToTSlot {
   slot: string
-  event_id: number
+  scheduled_date?: string
+  event_id?: number
   name: string
   district: string
   venue: string
@@ -89,6 +91,7 @@ export interface AgentToTBestBranch {
   breakdown: Record<string, number>
   highlights: string[]
   slots: AgentToTSlot[]
+  ticket_total_upper_yuan?: number | null
 }
 
 export interface AgentToTAlternativeBranch {
@@ -98,12 +101,16 @@ export interface AgentToTAlternativeBranch {
   status: 'alternative' | 'pruned' | string
   reason: string
   events: string[]
+  slots?: AgentToTSlot[]
+  ticket_total_upper_yuan?: number | null
 }
 
 export interface AgentToTPlan {
   ok: boolean
   city: string
   days: number
+  day?: 'auto' | 'sat' | 'sun'
+  max_budget?: number | null
   weather_summary?: string
   strategy: string
   best_branch?: AgentToTBestBranch | null
@@ -136,6 +143,7 @@ export interface AgentAnswerMeta {
 }
 
 export interface AgentRecommendedEvent {
+  event_id?: number | null
   name: string
   date: string
   district: string
@@ -364,10 +372,14 @@ export interface AgentMessage {
   handoffHistory?: AgentHandoffRecord[]
 }
 
-export interface AgentChatContext {
+export interface AgentFeedbackContext {
   city: string
-  activeTab?: string
   userId?: string
+  eventFeedback?: Record<string, 'want' | 'hidden'>
+}
+
+export interface AgentChatContext extends AgentFeedbackContext {
+  activeTab?: string
   sessionId?: string
   userLocation?: AgentUserLocation | null
   planMode?: boolean
@@ -384,6 +396,7 @@ export interface AgentChatRequest {
 
 export interface AgentResumeRequest {
   run_id: string
+  context?: AgentFeedbackContext
   decision:
     | 'approve'
     | 'edit'
@@ -450,9 +463,67 @@ const AGENT_UID_KEY = 'weekend_radar_agent_uid'
 const AGENT_LOCATION_KEY = 'weekend_radar_agent_location'
 export const AGENT_LOCATION_EVENT = 'radar:location-updated'
 export const RADAR_LOCATE_EVENT = 'radar:locate-event'
-export const RADAR_TOGGLE_WANT_EVENT = 'radar:toggle-want-event'
 export const RADAR_USER_STATES_CHANGED = 'radar:user-states-changed'
-export const RADAR_USER_STATE_KEY = 'radar_user_states_v1'
+export function radarUserStateKey(userId = getOrCreateAgentUserId()): string {
+  // The original browser profile keeps its existing marks. A new UID on the same device starts clean.
+  const base = 'radar_user_states_v1'
+  try {
+    const ownerKey = `${base}:owner`
+    const owner = window.localStorage.getItem(ownerKey)
+    if (!owner) window.localStorage.setItem(ownerKey, userId)
+    if (!owner || owner === userId) return base
+  } catch {
+    // The component's normal localStorage fallback handles unavailable storage.
+  }
+  return `${base}:user:${userId}`
+}
+
+// Resolve the existing local marks against the loaded city, before display deduplication.
+// A repeated weekend may contain the same ID; different IDs for one key are ambiguous.
+const feedbackIds = new Map<string, number>()
+const legacyKeys = new Map<number, string[]>()
+export function indexFeedbackEvents(city: string, events: EventItem[]) {
+  feedbackIds.clear()
+  legacyKeys.clear()
+  for (const ev of events) {
+    const id = ev.id && Number.isSafeInteger(ev.id) && ev.id > 0 ? ev.id : 0
+    for (const name of new Set([ev.name_norm, ev.name])) {
+      if (!name || !ev.start_date) continue
+      const key = `${city}|${name}|${ev.start_date}`
+      feedbackIds.set(key, (feedbackIds.get(key) ?? id) === id ? id : 0)
+    }
+  }
+  for (const [key, id] of feedbackIds) {
+    if (id) legacyKeys.set(id, [...(legacyKeys.get(id) || []), key])
+  }
+}
+
+export function eventStateKey(city: string, id: number | null | undefined, name: string, date: string, states: Record<string, string>) {
+  const oldKey = `${city}|${name}|${date}`
+  const eventId = id ?? feedbackIds.get(oldKey)
+  if (!eventId || !Number.isSafeInteger(eventId) || eventId < 1) return oldKey
+  const exact = `${city}|#${eventId}`
+  if (states[exact]) return exact
+  // Keep existing marks editable under their original key; new ones also work without IntelView loaded.
+  return legacyKeys.get(eventId)?.find(k => k.startsWith(`${city}|`) && states[k]) || exact
+}
+
+export function currentEventFeedback(city: string, states: Record<string, string>) {
+  const result: Record<string, 'want' | 'hidden'> = {}
+  const keys = Object.keys(states).reverse()
+  let size = 0
+  for (const mark of ['hidden', 'want'] as const) {
+    for (const key of keys) {
+      if (states[key] !== mark || !key.startsWith(`${city}|`)) continue
+      const exact = /^#([1-9]\d{0,15})$/.exec(key.slice(city.length + 1))
+      const id = exact ? Number(exact[1]) : feedbackIds.get(key)
+      if (!id || !Number.isSafeInteger(id) || result[id]) continue
+      result[id] = mark
+      if (++size === 128) return result
+    }
+  }
+  return result
+}
 
 export function buildAmapSearchUrl(city: string, keyword: string): string {
   const cleanKw = String(keyword || '').trim()
@@ -636,6 +707,8 @@ export async function getAgentRunState(runId: string): Promise<{
   user_input?: string
   interrupt?: AgentInterruptPayload | null
   trace?: AgentToolTrace[]
+  reasoning_mode?: string
+  execution_plan?: AgentPlanStep[]
 } | null> {
   if (!runId) return null
   try {

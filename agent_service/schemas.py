@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 PolicyAction = Literal["allow", "deny", "require_approval"]
 RiskLevel = Literal["low", "medium", "high"]
@@ -62,12 +62,19 @@ class ChatHistoryItem(BaseModel):
     content: str
 
 
-class AgentChatContext(BaseModel):
+class AgentFeedbackContext(BaseModel):
     city: str = "北京"
+    userId: Optional[str] = None
+    # JSON object keys are canonical Radar IDs; one current mark per event, never a click log.
+    eventFeedback: dict[Annotated[str, Field(pattern=r"^[1-9]\d{0,15}$")], Literal["want", "hidden"]] = Field(
+        default_factory=dict, max_length=128
+    )
+
+
+class AgentChatContext(AgentFeedbackContext):
     activeTab: Optional[str] = None
     pageSummary: Optional[str] = None
     filters: Optional[dict[str, Any]] = None
-    userId: Optional[str] = None
     userRole: Optional[Literal["viewer", "operator", "admin"]] = None
     sessionId: Optional[str] = None
     userLocation: Optional[UserLocation] = None
@@ -83,22 +90,25 @@ class AgentChatRequest(BaseModel):
     plan_mode: Optional[bool] = None
 
 
-class RecommendedEvent(BaseModel):
-    name: str = Field(description="活动名称，必须严格来自工具返回的真实数据")
+class EventSelection(BaseModel):
+    event_id: Optional[int] = Field(
+        default=None, validation_alias=AliasChoices("event_id", "id"),
+        description="工具返回的活动 id 或 event_id；没有编号时留空",
+    )
+    name: str = Field(default="", description="仅在活动没有编号时填写原始全名")
+    reason: str = Field(description="结合用户需求的一句话推荐理由")
+
+
+class RecommendedEvent(EventSelection):
     date: str = Field(default="", description="活动日期或时间范围")
     district: str = Field(default="", description="所在城区")
     venue: str = Field(default="", description="场馆或地点")
     price: str = Field(default="", description="票价文本")
-    reason: str = Field(description="结合用户需求的一句话推荐理由")
     url: str = Field(default="", description="活动详情链接，无则留空")
 
 
-class AgentStructuredAnswer(BaseModel):
+class _AnswerFields(BaseModel):
     summary: str = Field(description="直接回答用户问题的简洁中文总结")
-    recommendations: list[RecommendedEvent] = Field(
-        default_factory=list,
-        description="从工具结果中筛选的推荐活动（最多 4 项，无则空列表）",
-    )
     weather_tip: Optional[str] = Field(
         default=None,
         description="结合周末天气给出的出行或室内外建议（未查天气时为 null）",
@@ -107,6 +117,16 @@ class AgentStructuredAnswer(BaseModel):
         default_factory=list,
         description="2-3 个用户接下来可能想追问的简短问题",
     )
+
+
+class AnswerSelection(_AnswerFields):
+    recommendations: list[EventSelection] = Field(
+        default_factory=list, description="从工具结果中选择最多 4 项活动，无则空列表",
+    )
+
+
+class AgentStructuredAnswer(_AnswerFields):
+    recommendations: list[RecommendedEvent] = Field(default_factory=list)
 
 
 class ReActStep(BaseModel):
@@ -183,6 +203,7 @@ class InterruptPayload(BaseModel):
 
 class AgentResumeRequest(BaseModel):
     run_id: str = Field(..., min_length=1)
+    context: Optional[AgentFeedbackContext] = None
     decision: Literal[
         "approve",
         "edit",

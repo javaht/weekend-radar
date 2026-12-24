@@ -43,16 +43,16 @@ def classify_reasoning_mode(
     if has_plan_verb and has_multi_slot:
         target_city = (city or "北京").strip() or "北京"
         steps = [
-            {"id": 1, "title": "确认城市、天气与出行约束", "status": "pending"},
-            {"id": 2, "title": "检索候选活动池（含同区顺路关系）", "status": "pending"},
-            {"id": 3, "title": "ToT 束搜索展开多条路线并评估剪枝", "status": "pending"},
-            {"id": 4, "title": "输出最优行程与备选方案对比", "status": "pending"},
+            {"id": 1, "title": "核实周末天气与出行条件", "tool": "get_weekend_weather", "status": "pending"},
+            {"id": 2, "title": "检索候选活动池（含同区顺路关系）", "tools": ["semantic_search_events", "search_events"], "status": "pending"},
+            {"id": 3, "title": "ToT 束搜索展开多条路线并评估剪枝", "tool": "plan_tot_itinerary", "status": "pending"},
+            {"id": 4, "title": "汇总行程规划结果与取舍", "status": "pending"},
         ]
         hint = (
             "【本轮执行计划（Plan-and-Execute + ToT）】\n"
             f"1. 用户需要 {target_city} 多时段/顺路组合行程，请优先调用 `plan_tot_itinerary`（按需并行调用 `get_weekend_weather`）。\n"
-            "2. 如需指定天数（周五晚+周六+周日传 `days=3`，两日传 `days=2`，半日/单日传 `days=1`）、区域、免费或室内偏好，请准确传参。\n"
-            "3. 最终回答中先给出最优路线分时段安排，再简明对比备选方案及被剪枝原因。"
+            "2. 周五晚+周六+周日传 `days=3`，两日传 `days=2`；半日/单日传 `days=1`，指定周六或周日另传 `day=sat` 或 `day=sun`。城区、免费要求与人均全程门票上限分别传 `district`、`is_free`、`max_budget`。\n"
+            "3. 仅根据可行路线给出分时段安排和备选对比；没有可行方案时说明原因，不擅自放宽限制。"
         )
         return {
             "mode": "tot",
@@ -74,8 +74,8 @@ def classify_reasoning_mode(
 
     if len(matched_constraints) >= 2:
         steps = [
-            {"id": 1, "title": f"拆解 {len(matched_constraints)} 项约束条件", "status": "pending"},
-            {"id": 2, "title": "检索并核对符合约束的真实活动", "status": "pending"},
+            {"id": 1, "title": f"拆解 {len(matched_constraints)} 项约束条件", "status": "done"},
+            {"id": 2, "title": "检索并核对符合约束的真实活动", "tools": ["semantic_search_events", "search_events"], "status": "pending"},
             {"id": 3, "title": "按匹配度权衡并整理结论", "status": "pending"},
         ]
         hint = (

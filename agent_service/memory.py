@@ -5,7 +5,7 @@ import re
 import sqlite3
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional, Protocol
 
@@ -28,25 +28,94 @@ _DISTRICTS = (
     "南山", "福田", "罗湖", "宝安", "龙岗",
     "西湖", "滨江", "余杭", "武侯", "锦江", "天河", "越秀",
 )
-_POSITIVE_GENRE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"(?:喜欢|偏好|爱看|想看|常去|优先).{0,8}(免费|0元|免票)"), "偏好免费/免票活动"),
-    (re.compile(r"(?:喜欢|偏好|爱看|想看|优先).{0,8}(室内|避雨|美术馆|博物馆)"), "偏好室内场馆或美术馆展览"),
-    (re.compile(r"(?:喜欢|偏好|爱看|想看|常去).{0,8}(漫展|二次元|同人|动漫|cos)", re.I), "喜欢漫展/二次元活动"),
-    (re.compile(r"(?:喜欢|偏好|爱看|想看|常去).{0,8}(市集|文创)"), "喜欢市集/文创活动"),
-    (re.compile(r"(?:喜欢|偏好|爱看|想看|常去).{0,8}(展览|艺术展|摄影展|画展)"), "喜欢艺术/主题展览"),
-    (re.compile(r"(?:喜欢|偏好|爱看|想看|常去).{0,8}(技术|沙龙|开源|AI|开发者)", re.I), "关注技术沙龙与开源活动"),
-    (re.compile(r"(?:喜欢|偏好|爱看|想看|常去).{0,8}(演出|livehouse|音乐会|脱口秀|话剧)", re.I), "关注线下演出活动"),
-]
-_NEGATIVE_GENRE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"(?:不喜欢|不想看|别推|不看|排除).{0,6}(话剧|音乐剧)"), "不喜欢话剧/音乐剧"),
-    (re.compile(r"(?:不喜欢|不想看|别推|不看|排除).{0,6}(脱口秀|相声)"), "不喜欢脱口秀/相声"),
-    (re.compile(r"(?:不喜欢|不想看|别推|不看|排除).{0,6}(户外|室外)"), "不喜欢户外活动"),
-    (re.compile(r"(?:不喜欢|不想看|别推|不看|排除).{0,6}(漫展|二次元)"), "不喜欢漫展类活动"),
-]
-_RESIDENCE_RE = re.compile(
-    r"(?:我在|常住|住在|坐标|base在?)\s*(北京|上海|广州|深圳|杭州|成都|武汉|南京|西安|重庆|苏州|天津|长沙)"
+# 提取和打分共用品类词；记忆展示保留用户实际提到的词，不把「相声」改写成「脱口秀」。
+GENRE_RULES = {
+    "exhibition": ("展览", "美术馆", "艺术展", "画展", "摄影展", "博物馆", "当代艺术"),
+    "tech": ("技术", "沙龙", "开源", "ai", "大模型", "开发者", "meetup", "编程", "算法"),
+    "anime": ("漫展", "二次元", "动漫", "cos", "同人", "acg"),
+    "market": ("市集", "文创", "手作", "集市", "快闪"),
+    "theater": ("话剧", "音乐剧", "戏剧", "舞剧", "舞台剧"),
+    "comedy": ("脱口秀", "相声", "喜剧", "漫才"),
+    "concert": ("音乐会", "livehouse", "演唱会", "乐队", "音乐节"),
+    "outdoor": ("户外", "室外", "露营", "徒步", "公园", "草坪", "登山", "骑行"),
+    "indoor": ("室内", "美术馆", "博物馆", "展厅", "剧场", "书店", "沙龙", "避雨"),
+}
+_RESIDENCE_RE = re.compile(r"(?:常住|住在|base在?)\s*(" + "|".join(_CITIES) + r")", re.I)
+_BUDGET_RE = re.compile(
+    r"(?:预算|票价|门票)(?:偏好|上限)?\s*[:：]?\s*(?:从\s*\d+\s*元?)?\s*(?:可以)?"
+    r"(?:改为|改成|调整|上调|提高|增加|放宽|降|提|调|改|不超过|最多|是|为|在)?[至到]?\s*"
+    r"(\d{1,4})(?!\d)\s*(?:元|块)?(?:以内|以下)?"
 )
-_BUDGET_RE = re.compile(r"(?:预算|门票|票价).{0,6}?(\d{2,4})\s*(?:元|块)?(?:以内|以下)")
+_TEMPORARY_RE = re.compile(r"这次|这回|这趟|本次|临时|暂时|今天|今晚|明天|后天|周[六日末]|这周|本周|下周|这两天|最近|这几天")
+_HABIT_RE = re.compile(r"平时|通常|一般|长期|一直|以后|今后|默认|记住")
+# 否定词必须与动词一起消费。每次态度切换都结束上一段，不能跨越到下一品类。
+_ATTITUDE_RE = re.compile(
+    r"(?P<negative>不(?:再|太|怎么|是很|是)?(?:喜欢|偏好|偏爱|爱看|爱去|爱|常去)|讨厌|反感)"
+    r"|(?P<positive>喜欢|偏好|偏爱|爱看|常去)"
+    r"|(?P<avoid>(?:别|不要|不再)(?:再|给我)?推(?:荐)?|不想看|不想去|不要|不看|排除|避开)"
+    r"|(?P<request>想看|想去|优先|推荐|找个|帮我找)"
+)
+
+
+@dataclass
+class PreferenceSignals:
+    matches: dict[str, tuple[str, bool]] = field(default_factory=dict)
+    budget: Optional[int] = None
+    district: str = ""
+    home_city: str = ""
+
+    @property
+    def genres(self) -> dict[str, bool]:
+        return {genre: liked for genre, (_, liked) in self.matches.items()}
+
+
+def preference_signals(text: str, *, stored: bool = False, current: bool = False) -> PreferenceSignals:
+    """只学习明确偏好；手工记忆可省略动词，本轮临时要求只用于屏蔽冲突。"""
+    signals = PreferenceSignals()
+    temporary = False
+    requested = False
+    for clause in re.split(r"[，,。；;！？!?\n]", text.lower()):
+        habit = _HABIT_RE.search(clause)
+        if habit:
+            temporary = requested = False
+        elif _TEMPORARY_RE.search(clause):
+            temporary = True
+        if temporary and not current:
+            continue
+        markers = list(_ATTITUDE_RE.finditer(clause))
+        if not habit and any(m.lastgroup in ("request", "avoid") for m in markers):
+            requested = True
+        home = _RESIDENCE_RE.search(clause)
+        if home:
+            signals.home_city = home.group(1)
+        budget = _BUDGET_RE.search(clause)
+        if budget and (stored or current or habit or ("预算" in clause and not requested)):
+            signals.budget = int(budget.group(1))
+
+        for i, marker in enumerate(markers or [None]):
+            if marker is None and not (stored or "住在" in clause or "常住" in clause):
+                continue
+            if marker and marker.lastgroup in ("request", "avoid") and not (stored or current or habit):
+                continue
+            start = marker.end() if marker else 0
+            end = markers[i + 1].start() if i + 1 < len(markers) else len(clause)
+            part = clause[start:end]
+            positive = not marker or marker.lastgroup not in ("negative", "avoid")
+            if positive:
+                for district in _DISTRICTS:
+                    if district in part:
+                        signals.district = district + "区"
+                        break
+            if not marker and not stored:
+                continue
+            for genre, words in GENRE_RULES.items():
+                for word in words:
+                    if word in part:
+                        signals.matches[genre] = (word, positive)
+                        break
+            if re.search(r"免费|免票|(?<!\d)0元", part):
+                signals.matches["free"] = ("免费/免票活动", positive)
+    return signals
 
 
 @dataclass
@@ -73,6 +142,27 @@ class MemoryItem:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+
+
+def active_memories(
+    items: list[MemoryItem], overrides: dict[str, bool], budget: Optional[int]
+) -> list[MemoryItem]:
+    """只过滤上下文，不动历史记录。当前要求优先，其次看更新时间而非召回分数。"""
+    genres = overrides.copy()
+    parsed = [(item, preference_signals(item.content, stored=True)) for item in items if item.kind != "experience"]
+    # 旧提取器曾在同一时刻同时产出正反两条，此时保留明确的否定。
+    parsed.sort(key=lambda pair: (pair[0].updated_at, False in pair[1].genres.values()), reverse=True)
+    stale = set()
+    for item, signals in parsed:
+        for key, liked in signals.genres.items():
+            if genres.setdefault(key, liked) != liked:
+                stale.add(item.id)
+        if signals.budget is not None:
+            if budget is None:
+                budget = signals.budget
+            elif budget != signals.budget:
+                stale.add(item.id)
+    return [item for item in items if item.id not in stale]
 
 
 class MemoryBackend(Protocol):
@@ -229,7 +319,9 @@ class SqliteMemoryBackend:
         now = time.time()
 
         scored: list[tuple[float, MemoryItem]] = []
-        for item in all_items:
+        # 先消解冲突再截断，避免高置信度的旧偏好挤掉新纠正。
+        current = preference_signals(query, current=True)
+        for item in active_memories(all_items, current.genres, current.budget):
             score = float(item.confidence) * 1.5
             if target_city and (not item.city or item.city == target_city):
                 score += 1.2 if item.city == target_city else 0.4
@@ -489,27 +581,16 @@ def extract_memories_from_turn(
             )
         )
 
-    res_match = _RESIDENCE_RE.search(text)
-    if res_match:
-        home_city = res_match.group(1)
-        _add("fact", f"常住或常关注城市：{home_city}", item_city=home_city, conf=0.92)
-
-    for d in _DISTRICTS:
-        if d in text and any(w in text for w in ("喜欢", "偏好", "住在", "我在", "常去", "在")):
-            _add("preference", f"常去或偏好城区：{d}区", item_city=target_city, conf=0.82)
-            break
-
-    for pat, label in _POSITIVE_GENRE_PATTERNS:
-        if pat.search(text):
-            _add("preference", label, item_city=target_city, conf=0.86)
-
-    for pat, label in _NEGATIVE_GENRE_PATTERNS:
-        if pat.search(text):
-            _add("preference", label, item_city=target_city, conf=0.88)
-
-    budget_m = _BUDGET_RE.search(text)
-    if budget_m:
-        _add("preference", f"单场活动预算偏好：{budget_m.group(1)} 元以内", item_city=target_city, conf=0.84)
+    signals = preference_signals(text)
+    if signals.home_city:
+        _add("fact", f"常住或常关注城市：{signals.home_city}", item_city=signals.home_city, conf=0.92)
+    if signals.district:
+        _add("preference", f"常去或偏好城区：{signals.district}", item_city=target_city, conf=0.82)
+    for label, positive in dict.fromkeys(signals.matches.values()):
+        attitude = "喜欢" if positive else "不喜欢"
+        _add("preference", attitude + label, item_city=target_city, conf=0.86 if positive else 0.88)
+    if signals.budget is not None:
+        _add("preference", f"单场活动预算偏好：{signals.budget} 元以内", item_city=target_city, conf=0.84)
 
     for step in trace or []:
         if not isinstance(step, dict):

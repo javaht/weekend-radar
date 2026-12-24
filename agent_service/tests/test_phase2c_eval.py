@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import json
 import unittest
+from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 
-from langchain_core.messages import AIMessage
+import httpx
+
+from agent_service.config import AgentSettings
+from agent_service.eval import run_eval
+from agent_service.retrieval import EventIndexStore, HeuristicMultiFactorReranker, LocalHashEmbeddingProvider, UserProfile
 
 from agent_service.eval.benchmark import (
     compare_with_baseline,
@@ -75,6 +83,72 @@ class Phase2CEvalTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(report["avg_judge_score"], 5.0)
         self.assertGreaterEqual(report["avg_judge_score"], 3.5)
         self.assertIn("规则", render_eval_markdown(report))
+
+    async def test_business_constraints_check_call_and_every_card_independently(self) -> None:
+        cases = {row["id"]: row for row in load_jsonl(DATASETS_DIR / "agent_eval.jsonl")}
+        for key, field, wrong_arg, card_field, wrong_value in (
+            ("ev_combo_02", "day", "sat", "date", "2026-12-19"),
+            ("ev_search_05", "district", "朝阳区", "district", "朝阳区"),
+            ("ev_search_05", "is_free", False, "price", "¥88"),
+        ):
+            case = cases[key]
+            result = await run_eval.run_case_async(case)
+            self.assertTrue(evaluate_rules(case, result)["passed"], result)
+            if key == "ev_combo_02":
+                self.assertEqual(result["trace"][0]["tool_args"]["day"], "sun")
+                self.assertEqual(result["answer"]["recommendations"][0]["date"], "2026-12-20")
+                self.assertEqual(json.loads(result["observations"][0])["items"][0]["scheduled_date"], "2026-12-20")
+            for mode in ("offline", "live"):
+                with self.subTest(mode=mode, field=field):
+                    wrong_call = deepcopy(result)
+                    wrong_call["trace"][0]["tool_args"][field] = wrong_arg
+                    self.assertFalse(evaluate_rules(case, wrong_call, mode=mode)["passed"])
+                    # The summary and first card still contain every expected keyword.
+                    wrong_answer = deepcopy(result)
+                    cards = wrong_answer["answer"]["recommendations"]
+                    cards.append({**cards[0], card_field: wrong_value})
+                    self.assertFalse(evaluate_rules(case, wrong_answer, mode=mode)["passed"])
+
+    async def test_live_semantic_eval_uses_isolated_profile_and_vector_results(self) -> None:
+        case = next(row for row in load_jsonl(DATASETS_DIR / "agent_eval.jsonl") if row["id"] == "ev_rag_02")
+        settings = AgentSettings(
+            provider="ollama", model="test", base_url="", api_key="", temperature=0,
+            timeout=1, max_tokens=1024, radar_api_base="https://radar.invalid", max_steps=5,
+        )
+        provider = LocalHashEmbeddingProvider(dimension=128)
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(run_eval, "PROJECT_ROOT", Path(tmp)),
+            patch.object(run_eval, "load_agent_settings", return_value=settings),
+            patch.object(run_eval, "create_embedding_provider", return_value=provider),
+            patch.object(run_eval, "create_reranker", return_value=HeuristicMultiFactorReranker()),
+            patch.object(httpx.AsyncHTTPTransport, "handle_async_request", side_effect=AssertionError) as network,
+        ):
+            path = Path(tmp) / "data" / "event_index.sqlite"
+            index = EventIndexStore(path, embedding_provider=provider)
+            try:
+                await index.sync_events(run_eval.FIXTURE_EVENTS)
+            finally:
+                index.close()
+            original = path.read_bytes()
+            async with run_eval._eval_runtime("live", run_eval._build_offline_model_for_case(case)) as rt:
+                rt.rag.profile_store.save_profile(UserProfile(user_id="eval_ev_rag_02", prefer_free=0.9))
+                result = await run_eval._run_case(case, rt)
+                self.assertTrue(evaluate_rules(case, result, mode="live")["passed"], result)
+                observation = json.loads(result["observations"][0])
+                self.assertTrue(observation["rag_trace"]["personalized"])
+                with self.assertRaises(PermissionError):
+                    await rt.client.post(settings.radar_api_base + "/api/radar/digest")
+            network.assert_not_called()
+            self.assertEqual(path.read_bytes(), original)
+
+        for item in observation["items"]:
+            item["matched_channels"] = ["bm25"]
+        result["observations"] = [json.dumps(observation)]
+        self.assertFalse(evaluate_rules(case, result, mode="live")["passed"])
+        observation["rag_trace"] = {"used_fallback": True, "fallback_reason": "index_empty"}
+        result["observations"] = [json.dumps(observation)]
+        self.assertFalse(evaluate_rules(case, result, mode="live")["passed"])
 
     async def test_llm_judge_structured_and_heuristic_fallback(self) -> None:
         case = {

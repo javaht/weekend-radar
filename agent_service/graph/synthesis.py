@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from ..prompts import build_structured_synthesis_instruction
 from ..runtime.loop_controls import TokenBudget
 from ..runtime.reasoning import strip_think_tags
-from ..schemas import AgentStructuredAnswer
+from ..schemas import AgentStructuredAnswer, AnswerSelection
 from .state import emit_event, extract_text
 
 logger = logging.getLogger(__name__)
@@ -76,7 +76,7 @@ async def synthesize_structured_answer(
     if hasattr(llm, "with_structured_output"):
         try:
             structured_llm = llm.with_structured_output(
-                AgentStructuredAnswer, method="function_calling"
+                AnswerSelection, method="function_calling"
             )
             raw_structured = None
             if hasattr(structured_llm, "astream"):

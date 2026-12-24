@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::core::config::city_presets_list;
 use crate::core::fetch::LogFn;
-use crate::core::genre::genre_of_rich;
+use crate::core::genre::{genre_label, genre_of_rich};
 use crate::core::geo::extract_district;
 use crate::core::models::{
     price_anchor, price_tier, tri_from_db, tri_to_db, venue_same_for_city, Event,
@@ -625,8 +625,10 @@ impl Store {
         )?;
         let district_val = if !ev.district.trim().is_empty() {
             ev.district.trim()
-        } else {
+        } else if !ev.note.contains("场馆信息冲突") && old.venue.trim() == ev.venue.trim() {
             old.district.as_str()
+        } else {
+            "" // 已确认换场地，不能把原场地的城区带到新地址。
         };
         let cover_val = if !ev.cover_url.trim().is_empty() {
             ev.cover_url.trim()
@@ -1170,7 +1172,7 @@ impl Store {
                         };
                         let eff_dist = extract_district(eff_city, &r.venue, &r.note, &r.name, &r.district);
                         if let Some(df) = district_filter.filter(|s| !s.is_empty()) {
-                            let norm_df = extract_district(eff_city, "", "", "", df);
+                            let norm_df = extract_district(eff_city, df, "", "", df);
                             let target = if norm_df.is_empty() { df } else { norm_df.as_str() };
                             if eff_dist != target {
                                 continue;
@@ -1179,7 +1181,9 @@ impl Store {
                         let mut val = r.to_json_value();
                         val["price_tier"] = Value::String(tier.to_string());
                         val["district"] = Value::String(eff_dist);
-                        val["genre"] = Value::String(genre_of_rich(&r.name, &r.venue, &r.note, &r.category).to_string());
+                        let genre = genre_of_rich(&r.name, &r.venue, &r.note, &r.category);
+                        val["genre"] = Value::String(genre.to_string());
+                        val["genre_label"] = Value::String(genre_label(genre).to_string());
                         items.push(val);
                     }
                 }
@@ -1221,7 +1225,9 @@ impl Store {
                     let mut val = r.to_json_value();
                     val["price_tier"] = Value::String(tier.to_string());
                     val["district"] = Value::String(eff_dist);
-                    val["genre"] = Value::String(genre_of_rich(&r.name, &r.venue, &r.note, &r.category).to_string());
+                    let genre = genre_of_rich(&r.name, &r.venue, &r.note, &r.category);
+                    val["genre"] = Value::String(genre.to_string());
+                    val["genre_label"] = Value::String(genre_label(genre).to_string());
                     items.push(val);
                 }
             }
