@@ -10,36 +10,29 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <style>
     :root {
-      /* 方案 A：日光白纸 / Apple 地图质感 */
-      --bg-page: #F7F8FA;
-      --surface: #FFFFFF;
-      --surface-glass: rgba(255, 255, 255, 0.84);
-      --surface-subtle: #F1F5F9;
-      --border: #E5E7EB;
-      --border-strong: #CBD5E1;
+      --bg-page: #F2F5F9;
+      --ink: #0F172A;
+      --ink-2: #475569;
+      --ink-3: #64748B;
 
-      --text-primary: #111827;
-      --text-secondary: #4B5563;
-      --text-tertiary: #6B7280;
+      --coral: #FF5A36;
+      --coral-soft: rgba(255, 90, 54, 0.12);
+      --green: #0F9D76;
+      --green-soft: rgba(15, 157, 118, 0.12);
+      --blue: #0EA5E9;
 
-      --accent-orange: #FF5A36;
-      --accent-orange-soft: rgba(255, 90, 54, 0.11);
-      --accent-blue: #0EA5E9;
-      --accent-green: #10B981;
-      --accent-green-soft: rgba(16, 185, 129, 0.12);
-      --accent-amber: #F59E0B;
-
-      --shadow-nav: 0 12px 32px -12px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.92);
-      --shadow-stage: 0 24px 60px -20px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-      --shadow-card: 0 16px 40px -22px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-      --shadow-pill: 0 8px 24px -10px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.88);
-      --shadow-bubble: 0 12px 28px -10px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+      --glass-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0.44) 55%, rgba(255, 255, 255, 0.62) 100%);
+      --glass-border: rgba(255, 255, 255, 0.86);
+      --glass-shadow:
+        inset 0 1.5px 0 rgba(255, 255, 255, 0.96),
+        inset 0 -1px 0 rgba(15, 23, 42, 0.04),
+        0 18px 42px -18px rgba(15, 23, 42, 0.18);
+      --glass-sheen: rgba(255, 255, 255, 0.62);
 
       --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
       --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
       --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
-      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
     }
 
     * {
@@ -51,7 +44,7 @@
     html {
       scroll-behavior: smooth;
       background-color: var(--bg-page);
-      color: var(--text-primary);
+      color: var(--ink);
       font-family: var(--font-sans);
       -webkit-font-smoothing: antialiased;
       -moz-osx-font-smoothing: grayscale;
@@ -60,18 +53,45 @@
     body {
       min-height: 100vh;
       overflow-x: hidden;
-      background-color: var(--bg-page);
-      background-image:
-        radial-gradient(ellipse 68% 45% at 12% 0%, rgba(255, 120, 70, 0.09), transparent 65%),
-        radial-gradient(ellipse 60% 42% at 92% 4%, rgba(14, 165, 233, 0.08), transparent 60%);
+      background:
+        radial-gradient(ellipse 68% 42% at 14% 0%, rgba(255, 198, 168, 0.28), transparent 62%),
+        radial-gradient(ellipse 62% 40% at 88% 0%, rgba(147, 197, 253, 0.30), transparent 60%),
+        var(--bg-page);
     }
 
     ::selection {
-      background: rgba(17, 24, 39, 0.9);
+      background: rgba(15, 23, 42, 0.90);
       color: #FFFFFF;
     }
 
-    /* Floating Frosted-White Header */
+    /* Reusable Apple Liquid Glass surface with cursor-reactive sheen */
+    .liquid-glass {
+      --gx: 50%;
+      --gy: 20%;
+      position: relative;
+      background: var(--glass-bg);
+      backdrop-filter: blur(28px) saturate(210%);
+      -webkit-backdrop-filter: blur(28px) saturate(210%);
+      border: 1px solid var(--glass-border);
+      box-shadow: var(--glass-shadow);
+    }
+
+    .liquid-glass::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      background: radial-gradient(180px circle at var(--gx) var(--gy), var(--glass-sheen), transparent 62%);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.26s ease;
+    }
+
+    .liquid-glass:hover::after {
+      opacity: 1;
+    }
+
+    /* Floating Liquid Glass Header */
     .nav-wrapper {
       position: fixed;
       top: 18px;
@@ -89,11 +109,6 @@
       height: 48px;
       padding: 0 8px 0 18px;
       border-radius: 999px;
-      background: var(--surface-glass);
-      backdrop-filter: saturate(180%) blur(22px);
-      -webkit-backdrop-filter: saturate(180%) blur(22px);
-      border: 1px solid rgba(15, 23, 42, 0.08);
-      box-shadow: var(--shadow-nav);
       display: flex;
       align-items: center;
       gap: 28px;
@@ -104,7 +119,7 @@
       align-items: center;
       gap: 10px;
       text-decoration: none;
-      color: var(--text-primary);
+      color: var(--ink);
       font-weight: 600;
       font-size: 13.5px;
       letter-spacing: -0.01em;
@@ -114,8 +129,8 @@
       width: 7px;
       height: 7px;
       border-radius: 50%;
-      background: var(--accent-orange);
-      box-shadow: 0 0 0 3px var(--accent-orange-soft);
+      background: var(--coral);
+      box-shadow: 0 0 0 3px var(--coral-soft);
     }
 
     .nav-links {
@@ -125,7 +140,7 @@
     }
 
     .nav-links a {
-      color: var(--text-secondary);
+      color: var(--ink-2);
       text-decoration: none;
       font-size: 13px;
       font-weight: 500;
@@ -133,7 +148,7 @@
     }
 
     .nav-links a:hover {
-      color: var(--text-primary);
+      color: var(--ink);
     }
 
     .nav-cta {
@@ -143,30 +158,30 @@
       height: 32px;
       padding: 0 14px;
       border-radius: 999px;
-      background: #111827;
+      background: linear-gradient(180deg, #1E293B 0%, #0F172A 100%);
       color: #FFFFFF;
       font-size: 12.5px;
       font-weight: 600;
       text-decoration: none;
-      transition: transform 0.2s var(--ease-spring), background 0.2s ease;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 6px 16px -6px rgba(15, 23, 42, 0.42);
+      transition: transform 0.2s var(--ease-spring);
     }
 
     .nav-cta:hover {
-      background: #1F2937;
       transform: scale(1.03);
     }
 
     /* Container */
     main {
-      max-width: 1220px;
+      max-width: 1180px;
       margin: 0 auto;
-      padding: 0 28px;
+      padding: 0 24px;
     }
 
     /* Hero Section */
     .hero {
       padding-top: 108px;
-      padding-bottom: 68px;
+      padding-bottom: 64px;
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -174,27 +189,27 @@
     }
 
     .hero h1 {
-      font-size: clamp(32px, 5vw, 60px);
+      font-size: clamp(32px, 4.8vw, 58px);
       font-weight: 700;
       line-height: 1.08;
       letter-spacing: -0.036em;
       max-width: 900px;
-      margin-bottom: 16px;
+      margin-bottom: 14px;
       background: linear-gradient(180deg, #0F172A 0%, #334155 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
 
     .hero-sub {
-      font-size: clamp(15px, 1.5vw, 18px);
+      font-size: clamp(15px, 1.45vw, 17.5px);
       line-height: 1.65;
-      color: var(--text-secondary);
+      color: var(--ink-2);
       max-width: 640px;
       font-weight: 400;
-      margin-bottom: 28px;
+      margin-bottom: 26px;
     }
 
-    /* Segmented City Switcher */
+    /* 13-City Liquid Glass Segmented Switcher */
     .segmented-wrap {
       display: inline-flex;
       flex-wrap: wrap;
@@ -202,9 +217,7 @@
       gap: 4px;
       padding: 5px;
       border-radius: 999px;
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      margin-bottom: 28px;
+      margin-bottom: 24px;
       max-width: 100%;
     }
 
@@ -212,264 +225,305 @@
       cursor: pointer;
       border: none;
       background: transparent;
-      color: var(--text-secondary);
-      padding: 7px 15px;
+      color: var(--ink-2);
+      padding: 7px 14px;
       border-radius: 999px;
       font-size: 13px;
       font-weight: 500;
       font-family: var(--font-sans);
-      transition: all 0.24s var(--ease-spring);
-      display: inline-flex;
-      align-items: center;
+      transition: all 0.22s var(--ease-spring);
+      position: relative;
+      z-index: 1;
     }
 
     .seg-btn:hover {
-      color: var(--text-primary);
+      color: var(--ink);
     }
 
     .seg-btn.active {
-      background: var(--surface);
-      color: var(--text-primary);
+      background: linear-gradient(180deg, #FFFFFF 0%, rgba(255, 255, 255, 0.85) 100%);
+      color: var(--ink);
       font-weight: 600;
-      box-shadow: 0 2px 10px -2px rgba(15, 23, 42, 0.14);
+      box-shadow: inset 0 1px 0 #FFFFFF, 0 3px 10px -3px rgba(15, 23, 42, 0.16);
     }
 
-    /* Interactive Three.js Daylight Map Stage */
+    /* =========================================================================
+       3D THIN PORCELAIN RELIEF STAGE (Airbnb + Apple Liquid Glass)
+       ========================================================================= */
     .stage-container {
       width: 100%;
-      height: 520px;
+      height: 540px;
       border-radius: 28px;
       position: relative;
       overflow: hidden;
-      background: radial-gradient(circle at 50% 42%, #FFFFFF 0%, #EEF2F7 100%);
-      border: 1px solid var(--border);
-      box-shadow: var(--shadow-stage);
-      margin-bottom: 26px;
+      background:
+        radial-gradient(ellipse 60% 50% at 15% 15%, rgba(255, 214, 192, 0.36), transparent 65%),
+        radial-gradient(ellipse 62% 55% at 88% 82%, rgba(186, 230, 253, 0.42), transparent 65%),
+        linear-gradient(155deg, #F8FAFC 0%, #EAF0F7 100%);
+      border: 1px solid rgba(255, 255, 255, 0.86);
+      box-shadow:
+        0 30px 72px -26px rgba(15, 23, 42, 0.20),
+        inset 0 1.5px 0 rgba(255, 255, 255, 0.94);
+      margin-bottom: 24px;
     }
 
-    #radar-canvas {
+    #airbnb-canvas {
       width: 100%;
       height: 100%;
       display: block;
       cursor: grab;
     }
+    #airbnb-canvas:active { cursor: grabbing; }
+    #airbnb-canvas.is-hover { cursor: pointer; }
 
-    #radar-canvas:active {
-      cursor: grabbing;
-    }
-
-    /* 3D Projected District Labels */
-    .label-layer {
+    .ab-labels-layer {
       position: absolute;
       inset: 0;
-      overflow: hidden;
-      pointer-events: none;
       z-index: 3;
+      pointer-events: none;
+      overflow: hidden;
       contain: layout size style;
     }
 
-    .district-label {
+    .ab-stems-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 3;
+      pointer-events: none;
+    }
+
+    .ab-dist-label {
       position: absolute;
       top: 0;
       left: 0;
       transform: translate(-50%, -50%);
-      font-size: 11px;
-      font-weight: 500;
-      letter-spacing: 0.02em;
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      color: #475569;
       white-space: nowrap;
-      color: #1E293B;
-      opacity: 0;
-      text-shadow:
-        0 1px 4px rgba(255, 255, 255, 0.96),
-        0 0 8px rgba(255, 255, 255, 0.95);
+      text-shadow: 0 1px 3px rgba(255, 255, 255, 0.96), 0 0 6px rgba(255, 255, 255, 0.92);
       will-change: transform, opacity;
+      transition: color 0.18s ease;
     }
 
-    /* Floating Frosted Event Capsules */
-    .bubble-layer {
+    .ab-dist-label.is-small {
+      font-size: 9.5px;
+      color: #64748B;
+    }
+
+    .ab-dist-label.is-active {
+      color: #C2410C;
+      font-weight: 700;
+    }
+
+    .airbnb-pills-layer {
       position: absolute;
       inset: 0;
-      overflow: hidden;
-      pointer-events: none;
       z-index: 4;
-      contain: layout size style;
+      pointer-events: none;
+      overflow: hidden;
     }
 
-    .event-bubble {
+    .ab-pill {
       position: absolute;
       top: 0;
       left: 0;
-      max-width: 232px;
-      padding: 9px 13px;
-      border-radius: 16px;
-      background: rgba(255, 255, 255, 0.90);
-      backdrop-filter: saturate(170%) blur(14px);
-      -webkit-backdrop-filter: saturate(170%) blur(14px);
-      border: 1px solid rgba(15, 23, 42, 0.09);
-      box-shadow: var(--shadow-bubble);
-      text-align: left;
       transform: translate(-50%, -100%);
-      opacity: 0;
-      will-change: transform, opacity;
-      pointer-events: none;
-    }
-
-    .bubble-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 3px;
-      font-size: 11px;
-    }
-
-    .bubble-dist {
-      font-weight: 600;
-      color: var(--text-primary);
+      pointer-events: auto;
+      cursor: pointer;
       display: inline-flex;
       align-items: center;
-      gap: 5px;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.80);
+      backdrop-filter: blur(22px) saturate(210%);
+      -webkit-backdrop-filter: blur(22px) saturate(210%);
+      border: 1px solid rgba(255, 255, 255, 0.94);
+      box-shadow:
+        0 8px 22px -8px rgba(15, 23, 42, 0.22),
+        0 1px 3px rgba(15, 23, 42, 0.08),
+        inset 0 1px 0 #FFFFFF;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      color: #0F172A;
       white-space: nowrap;
+      transition: background 0.2s ease, color 0.2s ease, box-shadow 0.2s ease, scale 0.22s var(--ease-spring);
+      will-change: transform;
     }
 
-    .bubble-dot {
+    .ab-pill .dot {
       width: 6px;
       height: 6px;
       border-radius: 50%;
-      background: var(--accent-orange);
+      background: var(--coral);
       flex-shrink: 0;
     }
 
-    .bubble-dot.free {
-      background: var(--accent-green);
-    }
-
-    .bubble-badge {
+    .ab-pill .pr {
       font-family: var(--font-mono);
-      font-size: 10px;
-      font-weight: 600;
-      color: var(--accent-orange);
-      background: var(--accent-orange-soft);
-      padding: 1px 6px;
-      border-radius: 999px;
-      white-space: nowrap;
+      font-size: 11px;
+      font-weight: 700;
+      color: #475569;
     }
 
-    .bubble-badge.free {
-      color: var(--accent-green);
-      background: var(--accent-green-soft);
+    .ab-pill:hover,
+    .ab-pill.active {
+      background: #111827;
+      border-color: #111827;
+      color: #FFFFFF;
+      z-index: 10;
+      scale: 1.07;
+      box-shadow: 0 14px 28px -10px rgba(15, 23, 42, 0.42);
     }
 
-    .bubble-title {
-      font-size: 11.5px;
-      line-height: 1.35;
-      color: var(--text-secondary);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
+    .ab-pill:hover .pr,
+    .ab-pill.active .pr {
+      color: #FDBA74;
     }
 
-    /* Minimalist De-militarized HUD Pills */
-    .stage-hud-top {
+    .ab-hud-tl {
       position: absolute;
       top: 20px;
       left: 22px;
-      right: 22px;
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      pointer-events: none;
-      z-index: 5;
-      flex-wrap: wrap;
-      gap: 12px;
-    }
-
-    .glass-pill {
       padding: 10px 15px;
-      border-radius: 16px;
-      background: var(--surface-glass);
-      backdrop-filter: saturate(180%) blur(18px);
-      -webkit-backdrop-filter: saturate(180%) blur(18px);
-      border: 1px solid rgba(15, 23, 42, 0.08);
-      box-shadow: var(--shadow-pill);
+      border-radius: 18px;
       text-align: left;
-      font-size: 11.5px;
-      line-height: 1.6;
-      color: var(--text-secondary);
+      z-index: 5;
+      pointer-events: none;
     }
 
-    .glass-pill .k {
+    .ab-hud-tl .k {
       font-family: var(--font-mono);
-      color: var(--text-tertiary);
       font-size: 9.5px;
-      text-transform: uppercase;
       letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-3);
     }
 
-    .glass-pill .v {
-      color: var(--text-primary);
-      font-weight: 600;
+    .ab-hud-tl .v {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-top: 1px;
     }
 
-    .dot-orange,
-    .dot-blue,
-    .dot-green {
-      display: inline-block;
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      margin-right: 6px;
-      vertical-align: middle;
+    .ab-hud-tl .s {
+      font-size: 11.5px;
+      color: var(--ink-2);
     }
 
-    .dot-orange { background: var(--accent-orange); }
-    .dot-blue { background: var(--accent-blue); }
-    .dot-green { background: var(--accent-green); }
-
-    .stage-hud-bottom {
+    .ab-bottom-left {
       position: absolute;
-      bottom: 18px;
       left: 22px;
+      bottom: 22px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      z-index: 5;
+    }
+
+    .ab-hint {
+      font-size: 11.5px;
+      color: var(--ink-3);
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.60);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.82);
+      pointer-events: none;
+    }
+
+    .ab-reset-btn {
+      cursor: pointer;
+      border: 1px solid rgba(255, 255, 255, 0.88);
+      background: rgba(255, 255, 255, 0.74);
+      backdrop-filter: blur(16px) saturate(190%);
+      -webkit-backdrop-filter: blur(16px) saturate(190%);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 999px;
+      box-shadow: 0 6px 16px -8px rgba(15, 23, 42, 0.2), inset 0 1px 0 #FFFFFF;
+      transition: all 0.2s var(--ease-spring);
+    }
+
+    .ab-reset-btn:hover {
+      background: #111827;
+      border-color: #111827;
+      color: #FFFFFF;
+      transform: translateY(-1px);
+    }
+
+    .ab-detail-card {
+      position: absolute;
       right: 22px;
+      bottom: 22px;
+      width: 280px;
+      padding: 15px 17px;
+      border-radius: 22px;
+      text-align: left;
+      z-index: 5;
+    }
+
+    .ab-dc-top {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      pointer-events: none;
-      z-index: 5;
-      flex-wrap: wrap;
-      gap: 10px;
+      margin-bottom: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-2);
     }
 
-    .legend-bar {
-      display: inline-flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 16px;
-      padding: 8px 15px;
-      border-radius: 999px;
-      background: var(--surface-glass);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
-      border: 1px solid rgba(15, 23, 42, 0.08);
-      box-shadow: var(--shadow-pill);
-      font-size: 11.5px;
-      color: var(--text-secondary);
-    }
-
-    .legend-bar span {
-      display: inline-flex;
-      align-items: center;
-    }
-
-    .stage-hint {
+    .ab-dc-price {
       font-family: var(--font-mono);
-      font-size: 10.5px;
-      color: var(--text-tertiary);
-      padding: 7px 13px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--coral);
+      background: var(--coral-soft);
+      padding: 2px 8px;
       border-radius: 999px;
-      background: var(--surface-glass);
-      border: 1px solid rgba(15, 23, 42, 0.08);
-      backdrop-filter: blur(14px);
+    }
+
+    .ab-dc-price.free {
+      color: var(--green);
+      background: var(--green-soft);
+    }
+
+    .ab-dc-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--ink);
+      margin-bottom: 4px;
+    }
+
+    .ab-dc-meta {
+      font-size: 12px;
+      color: var(--ink-2);
+      margin-bottom: 8px;
+    }
+
+    .ab-dc-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .ab-dc-tags span {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.78);
+      border: 1px solid rgba(15, 23, 42, 0.06);
+      color: var(--ink-2);
     }
 
     /* Quick Command Bar under Stage */
@@ -479,37 +533,38 @@
       gap: 14px;
       padding: 9px 10px 9px 18px;
       border-radius: 999px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      box-shadow: var(--shadow-pill);
       font-family: var(--font-mono);
       font-size: 12.5px;
-      color: var(--text-secondary);
+      color: var(--ink-2);
       max-width: 100%;
     }
 
     .quick-cmd-bar code {
-      color: var(--text-primary);
+      color: var(--ink);
       white-space: nowrap;
       overflow-x: auto;
+      position: relative;
+      z-index: 1;
     }
 
     .quick-cmd-bar .hl {
-      color: var(--accent-orange);
-      font-weight: 500;
+      color: var(--coral);
+      font-weight: 600;
     }
 
     .btn-pill-copy {
       cursor: pointer;
-      border: 1px solid var(--border);
-      background: var(--surface-subtle);
-      color: var(--text-primary);
+      border: 1px solid rgba(255, 255, 255, 0.9);
+      background: rgba(255, 255, 255, 0.80);
+      color: var(--ink);
       padding: 6px 14px;
       border-radius: 999px;
       font-family: var(--font-mono);
       font-size: 11.5px;
-      font-weight: 500;
+      font-weight: 600;
       white-space: nowrap;
+      position: relative;
+      z-index: 1;
       transition: all 0.2s var(--ease-spring);
     }
 
@@ -519,14 +574,16 @@
       color: #FFFFFF;
     }
 
-    /* Section Layout */
+    /* =========================================================================
+       SECTION 01: INTERACTIVE CONFIG STUDIO (Liquid Glass)
+       ========================================================================= */
     section {
-      padding: 80px 0;
-      border-top: 1px solid var(--border);
+      padding: 76px 0;
+      border-top: 1px solid rgba(15, 23, 42, 0.08);
     }
 
     .sec-header {
-      margin-bottom: 42px;
+      margin-bottom: 40px;
       display: flex;
       justify-content: space-between;
       align-items: flex-end;
@@ -539,11 +596,19 @@
       font-size: 11.5px;
       text-transform: uppercase;
       letter-spacing: 0.1em;
-      color: var(--text-tertiary);
+      color: var(--ink-3);
       margin-bottom: 10px;
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 7px;
+    }
+
+    .dot-blue {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--blue);
     }
 
     .sec-title {
@@ -557,13 +622,12 @@
     }
 
     .sec-desc {
-      color: var(--text-secondary);
+      color: var(--ink-2);
       font-size: 14.5px;
       line-height: 1.7;
       max-width: 460px;
     }
 
-    /* Interactive Config Studio */
     .studio-grid {
       display: grid;
       grid-template-columns: 1fr 1.15fr;
@@ -572,11 +636,8 @@
     }
 
     .studio-controls {
-      padding: 30px;
-      border-radius: 24px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      box-shadow: var(--shadow-card);
+      padding: 28px;
+      border-radius: 26px;
       display: flex;
       flex-direction: column;
       gap: 24px;
@@ -586,26 +647,30 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      font-size: 12px;
+      font-size: 11.5px;
       font-family: var(--font-mono);
-      color: var(--text-secondary);
+      color: var(--ink-2);
       margin-bottom: 11px;
       gap: 10px;
+      position: relative;
+      z-index: 1;
     }
 
     .ctrl-chips {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
+      position: relative;
+      z-index: 1;
     }
 
     .apple-chip {
       cursor: pointer;
       padding: 7px 14px;
       border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--surface-subtle);
-      color: var(--text-secondary);
+      border: 1px solid rgba(255, 255, 255, 0.85);
+      background: rgba(255, 255, 255, 0.54);
+      color: var(--ink-2);
       font-size: 12.5px;
       font-weight: 500;
       font-family: var(--font-sans);
@@ -613,23 +678,25 @@
     }
 
     .apple-chip:hover {
-      border-color: var(--border-strong);
-      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.90);
+      color: var(--ink);
       transform: translateY(-1px);
     }
 
     .apple-chip.selected {
-      background: #111827;
+      background: linear-gradient(180deg, #1E293B 0%, #0F172A 100%);
       color: #FFFFFF;
-      border-color: #111827;
-      box-shadow: 0 4px 14px -4px rgba(15, 23, 42, 0.28);
+      border-color: transparent;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 6px 14px -6px rgba(15, 23, 42, 0.36);
     }
 
     .studio-terminal {
-      border-radius: 24px;
-      background: #F8FAFC;
-      border: 1px solid var(--border);
-      box-shadow: var(--shadow-card);
+      border-radius: 26px;
+      background: rgba(248, 250, 252, 0.86);
+      backdrop-filter: blur(26px) saturate(190%);
+      -webkit-backdrop-filter: blur(26px) saturate(190%);
+      border: 1px solid rgba(255, 255, 255, 0.90);
+      box-shadow: var(--glass-shadow);
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -637,8 +704,8 @@
 
     .term-bar {
       padding: 13px 18px;
-      border-bottom: 1px solid var(--border);
-      background: #F1F5F9;
+      border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+      background: rgba(241, 245, 249, 0.72);
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -656,7 +723,6 @@
       width: 10px;
       height: 10px;
       border-radius: 50%;
-      background: #CBD5E1;
     }
 
     .traffic-lights span:nth-child(1) { background: #FDA4AF; }
@@ -669,14 +735,14 @@
       padding: 3px;
       border-radius: 999px;
       background: rgba(15, 23, 42, 0.05);
-      border: 1px solid var(--border);
+      border: 1px solid rgba(255, 255, 255, 0.65);
     }
 
     .term-tab {
       cursor: pointer;
       border: none;
       background: transparent;
-      color: var(--text-tertiary);
+      color: var(--ink-3);
       padding: 4px 12px;
       border-radius: 999px;
       font-family: var(--font-mono);
@@ -687,8 +753,8 @@
 
     .term-tab.active {
       background: #FFFFFF;
-      color: var(--text-primary);
-      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+      color: var(--ink);
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
     }
 
     .term-body {
@@ -702,42 +768,44 @@
       flex: 1;
     }
 
-    /* Footer */
     footer {
-      padding: 40px 0 56px;
-      border-top: 1px solid var(--border);
+      padding: 36px 0 56px;
+      border-top: 1px solid rgba(15, 23, 42, 0.08);
       display: flex;
       justify-content: space-between;
       align-items: center;
       flex-wrap: wrap;
       gap: 16px;
       font-size: 12.5px;
-      color: var(--text-tertiary);
+      color: var(--ink-3);
     }
 
     footer a {
-      color: var(--text-secondary);
+      color: var(--ink-2);
       text-decoration: none;
       transition: color 0.2s;
     }
 
     footer a:hover {
-      color: var(--text-primary);
+      color: var(--ink);
     }
 
     @media (max-width: 960px) {
       .studio-grid { grid-template-columns: 1fr; }
-      .stage-container { height: 420px; }
+      .stage-container { height: 460px; }
+      .ab-detail-card { width: calc(100% - 44px); }
+      .ab-bottom-left { bottom: auto; top: 82px; left: 22px; }
+      .ab-hint { display: none; }
       .nav-links { display: none; }
-      main { padding: 0 18px; }
+      main { padding: 0 16px; }
     }
   </style>
 </head>
 <body>
 
-  <!-- Floating Frosted-White Header -->
+  <!-- Floating Apple Liquid Glass Header -->
   <div class="nav-wrapper">
-    <header class="nav">
+    <header class="nav liquid-glass">
       <a href="#" class="brand">
         <span class="brand-pulse"></span>
         <span>Weekend Radar</span>
@@ -760,8 +828,8 @@
         周末去哪玩？自动追踪全城漫展、特展、市集与演出，在好去处刚上线时轻声提醒你。
       </p>
 
-      <!-- 13-City Segmented Switcher -->
-      <div class="segmented-wrap" id="hero-city-seg">
+      <!-- 13-City Switcher -->
+      <div class="segmented-wrap liquid-glass" id="hero-city-seg">
         <button class="seg-btn active" data-city="北京">北京</button>
         <button class="seg-btn" data-city="上海">上海</button>
         <button class="seg-btn" data-city="广州">广州</button>
@@ -777,44 +845,43 @@
         <button class="seg-btn" data-city="长沙">长沙</button>
       </div>
 
-      <!-- THREE.JS DAYLIGHT MAP STAGE -->
+      <!-- 3D THIN PORCELAIN RELIEF STAGE (Airbnb + Apple Liquid Glass) -->
       <div class="stage-container" id="radar-stage">
-        <canvas id="radar-canvas"></canvas>
-        <div class="label-layer" id="district-label-layer"></div>
-        <div class="bubble-layer" id="event-bubble-layer"></div>
+        <canvas id="airbnb-canvas"></canvas>
+        <div class="ab-labels-layer" id="airbnb-labels"></div>
+        <svg class="ab-stems-svg" id="airbnb-stems" aria-hidden="true"></svg>
+        <div class="airbnb-pills-layer" id="airbnb-pills"></div>
 
-        <div class="stage-hud-top">
-          <div class="glass-pill">
-            <div class="k">当前城市 · Weekend Radar</div>
-            <div><span class="dot-orange"></span><span class="v" id="hud-city">北京 · BEIJING</span></div>
-            <div id="hud-coverage">已覆盖 16 个城区 · 实时监测中</div>
-          </div>
-
-          <div class="glass-pill" style="text-align:right">
-            <div class="k">实时雷达 · Live Coverage</div>
-            <div><span class="dot-green"></span><span class="v" id="hud-nodes">本周发现 28 场活动</span></div>
-            <div>双源核验 · 漫展 / 特展 / 市集 / 演出</div>
-          </div>
+        <div class="ab-hud-tl liquid-glass">
+          <div class="k">Weekend Radar</div>
+          <div class="v" id="ab-city">北京 · BEIJING</div>
+          <div class="s" id="ab-coverage">本周精选 5 场 · 已覆盖 16 个城区</div>
         </div>
 
-        <div class="stage-hud-bottom">
-          <div class="legend-bar">
-            <span><i class="dot-orange"></i>暖色光点 = 热门活动区</span>
-            <span><i class="dot-blue"></i>扫描波纹 = 雷达巡检中</span>
-            <span><i class="dot-green"></i>悬浮胶囊 = 实时活动速览</span>
+        <div class="ab-bottom-left">
+          <div class="ab-hint">拖拽旋转视角 · 点选药丸高亮对应城区</div>
+          <button class="ab-reset-btn" id="ab-reset-btn">重置视角</button>
+        </div>
+
+        <div class="ab-detail-card liquid-glass" id="ab-detail-card">
+          <div class="ab-dc-top">
+            <span id="ab-dc-dist">朝阳区</span>
+            <span class="ab-dc-price" id="ab-dc-price">¥58</span>
           </div>
-          <div class="stage-hint">拖拽旋转视角 · 悬停抬升点阵 · 点击泛起涟漪</div>
+          <div class="ab-dc-title" id="ab-dc-title">798 青年插画与文创市集</div>
+          <div class="ab-dc-meta" id="ab-dc-meta">周六 10:00 · 798 艺术区 D区</div>
+          <div class="ab-dc-tags" id="ab-dc-tags"></div>
         </div>
       </div>
 
       <!-- Quick Copy CLI Pill -->
-      <div class="quick-cmd-bar">
+      <div class="quick-cmd-bar liquid-glass">
         <code id="hero-cmd-text">$ ./weekend-radar <span class="hl">--city</span> 北京 <span class="hl">--provider</span> deepseek <span class="hl">--channel</span> feishu <span class="hl">--run</span></code>
         <button class="btn-pill-copy" id="hero-copy-btn">复制命令</button>
       </div>
     </div>
 
-    <!-- SECTION 01: INTERACTIVE STUDIO -->
+    <!-- SECTION 01: INTERACTIVE CONFIG STUDIO -->
     <section id="studio">
       <div class="sec-header">
         <div>
@@ -827,11 +894,11 @@
       </div>
 
       <div class="studio-grid">
-        <div class="studio-controls">
+        <div class="studio-controls liquid-glass">
           <div>
             <div class="ctrl-head">
               <span>TARGET CITY / 目标城市</span>
-              <span id="st-city-meta" style="color:var(--text-primary);font-weight:600">北京 · BEIJING</span>
+              <span id="st-city-meta" style="color:var(--ink);font-weight:600">北京 · BEIJING</span>
             </div>
             <div class="ctrl-chips" id="st-cities">
               <button class="apple-chip selected" data-city="北京">北京</button>
@@ -853,7 +920,7 @@
           <div>
             <div class="ctrl-head">
               <span>AI PROVIDER / 模型服务商</span>
-              <span id="st-prov-meta" style="color:var(--accent-blue);font-weight:600">deepseek-chat</span>
+              <span id="st-prov-meta" style="color:var(--blue);font-weight:600">deepseek-chat</span>
             </div>
             <div class="ctrl-chips" id="st-providers">
               <button class="apple-chip selected" data-provider="deepseek">DeepSeek</button>
@@ -871,7 +938,7 @@
           <div>
             <div class="ctrl-head">
               <span>WEBHOOK CHANNELS / 推送渠道（可多选）</span>
-              <span id="st-ch-meta" style="color:var(--accent-orange);font-weight:600">feishu</span>
+              <span id="st-ch-meta" style="color:var(--coral);font-weight:600">feishu</span>
             </div>
             <div class="ctrl-chips" id="st-channels">
               <button class="apple-chip selected" data-channel="feishu">飞书</button>
@@ -914,111 +981,137 @@
   <script src="./cities-geo.js"></script>
   <script>
     // =========================================================================
-    // 1. DATA & PRESETS
+    // 1. DATA & PRESETS (13 Cities × 5 Featured Weekend Events)
     // =========================================================================
     const CITY_DATA = {
       "北京": {
-        en: "BEIJING", nodes: 28,
+        en: "BEIJING",
         events: [
-          { short: "赤马动漫展", district: "石景山区", price: "¥168" },
-          { short: "国博古代科技展", district: "东城区", price: "免费预约" },
-          { short: "开源开发者沙龙", district: "海淀区", price: "免费" }
+          { id: "bj1", title: "798 青年插画与文创市集", short: "798 插画市集", district: "朝阳区", venue: "798 艺术区 D区", day: "周六", time: "10:00", price: "¥58", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "bj2", title: "国家博物馆 · 古代科技文物特展", short: "国博科技特展", district: "东城区", venue: "中国国家博物馆", day: "周六", time: "13:30", price: "免费预约", tags: ["◆ i人友好", "官方特展"] },
+          { id: "bj3", title: "OpenAtom 开源开发者沙龙", short: "开源沙龙", district: "海淀区", venue: "中关村创业大街", day: "周日", time: "14:00", price: "免费", tags: ["茶歇交流", "技术分享"] },
+          { id: "bj4", title: "第三届赤马 EDC 动漫展", short: "赤马动漫展", district: "石景山区", venue: "首钢国际会展中心", day: "周六", time: "09:30", price: "¥168", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "bj5", title: "大运河畔落日轻音乐会", short: "运河音乐会", district: "通州区", venue: "运河文化广场", day: "周日", time: "17:00", price: "¥88", tags: ["户外草坪", "氛围治愈"] }
         ]
       },
       "上海": {
-        en: "SHANGHAI", nodes: 34,
+        en: "SHANGHAI",
         events: [
-          { short: "CP 同人交流展", district: "青浦区", price: "¥98起" },
-          { short: "江南造物特展", district: "浦东新区", price: "免费" },
-          { short: "独游周末试玩会", district: "徐汇区", price: "¥68起" }
+          { id: "sh1", title: "COMICUP 同人创作交流展", short: "CP 同人展", district: "青浦区", venue: "国家会展中心", day: "周六", time: "09:00", price: "¥98起", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "sh2", title: "上海博物馆东馆 · 江南造物展", short: "江南造物展", district: "浦东新区", venue: "上博东馆", day: "周六", time: "11:00", price: "免费", tags: ["◆ i人友好", "持续展出"] },
+          { id: "sh3", title: "Indienova 独立游戏试玩会", short: "独游试玩会", district: "徐汇区", venue: "西岸艺术空间", day: "周日", time: "13:30", price: "¥68起", tags: ["★ 试玩集章", "◆ i人友好"] },
+          { id: "sh4", title: "静安寺黑胶客厅爵士夜", short: "爵士黑胶夜", district: "静安区", venue: "静安爵士屋", day: "周日", time: "19:30", price: "¥120", tags: ["晚间场", "限额席位"] },
+          { id: "sh5", title: "大学路咖啡面包周末节", short: "咖啡面包节", district: "杨浦区", venue: "大学路街区", day: "周六", time: "10:30", price: "免费", tags: ["试吃试饮", "顺路好逛"] }
         ]
       },
       "广州": {
-        en: "GUANGZHOU", nodes: 22,
+        en: "GUANGZHOU",
         events: [
-          { short: "萤火虫动漫展", district: "海珠区", price: "¥75起" },
-          { short: "潮州木雕特展", district: "天河区", price: "免费预约" },
-          { short: "独立咖啡市集", district: "越秀区", price: "免费" }
+          { id: "gz1", title: "萤火虫动漫游戏嘉年华", short: "萤火虫动漫展", district: "海珠区", venue: "保利世贸博览馆", day: "周六", time: "09:30", price: "¥75起", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "gz2", title: "广东省博物馆 · 潮州木雕展", short: "潮州木雕展", district: "天河区", venue: "广东省博物馆", day: "周六", time: "14:00", price: "免费预约", tags: ["◆ i人友好", "官方特展"] },
+          { id: "gz3", title: "东山口独立咖啡烘焙市集", short: "东山口咖啡节", district: "越秀区", venue: "东山口创意街区", day: "周日", time: "11:00", price: "免费", tags: ["户外漫步", "周边试饮"] },
+          { id: "gz4", title: "华南开源硬件创客沙龙", short: "硬件创客沙龙", district: "黄埔区", venue: "科学城会议厅", day: "周日", time: "14:30", price: "免费", tags: ["技术分享", "现场 Demo"] },
+          { id: "gz5", title: "大学城周末独立 Live 专场", short: "独立 Live", district: "番禺区", venue: "贝岗青年空间", day: "周六", time: "19:00", price: "¥69", tags: ["晚间场", "乐队现场"] }
         ]
       },
       "深圳": {
-        en: "SHENZHEN", nodes: 25,
+        en: "SHENZHEN",
         events: [
-          { short: "潮玩艺术市集", district: "宝安区", price: "¥80起" },
-          { short: "Rust 技术沙龙", district: "南山区", price: "免费" },
-          { short: "复古黑胶淘货日", district: "福田区", price: "免费" }
+          { id: "sz1", title: "国际电玩节 & 潮玩艺术市集", short: "潮玩电玩节", district: "宝安区", venue: "深圳国际会展中心", day: "周六", time: "09:30", price: "¥80起", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "sz2", title: "AI Agent & Rust 深圳沙龙", short: "Rust 沙龙", district: "南山区", venue: "南山科技园讯美", day: "周六", time: "14:00", price: "免费", tags: ["茶歇交流", "实操分享"] },
+          { id: "sz3", title: "关山月美术馆当代设计展", short: "当代设计展", district: "福田区", venue: "关山月美术馆", day: "周日", time: "10:30", price: "免费预约", tags: ["◆ i人友好", "官方特展"] },
+          { id: "sz4", title: "复古黑胶与胶片淘货日", short: "黑胶淘货日", district: "罗湖区", venue: "笋岗艺术广场", day: "周日", time: "13:00", price: "免费", tags: ["顺路好逛", "淘货打卡"] },
+          { id: "sz5", title: "大运中心草坪落日音乐会", short: "草坪音乐会", district: "龙岗区", venue: "大运中心南广场", day: "周日", time: "17:30", price: "¥99", tags: ["户外场", "日落演出"] }
         ]
       },
       "杭州": {
-        en: "HANGZHOU", nodes: 19,
+        en: "HANGZHOU",
         events: [
-          { short: "秋冬同人市集", district: "滨江区", price: "¥68起" },
-          { short: "山水意境特展", district: "西湖区", price: "免费预约" },
-          { short: "独立插画书展", district: "余杭区", price: "免费" }
+          { id: "hz1", title: "白马湖秋冬同人创作市集", short: "白马湖同人展", district: "滨江区", venue: "白马湖会展中心", day: "周六", time: "09:30", price: "¥68起", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "hz2", title: "浙博之江馆 · 山水意境特展", short: "山水意境展", district: "西湖区", venue: "之江文化中心", day: "周六", time: "13:00", price: "免费预约", tags: ["◆ i人友好", "官方特展"] },
+          { id: "hz3", title: "良渚独立插画与手作书展", short: "良渚插画书展", district: "余杭区", venue: "良渚文化艺术中心", day: "周日", time: "10:30", price: "免费", tags: ["签名周边", "慢节奏"] },
+          { id: "hz4", title: "大运河畔 AI 产品夜话", short: "AI 产品夜话", district: "拱墅区", venue: "桥西创客空间", day: "周六", time: "19:00", price: "免费", tags: ["小圈交流", "茶歇"] },
+          { id: "hz5", title: "湖滨街区秋日爵士四重奏", short: "爵士四重奏", district: "上城区", venue: "南宋御街小剧场", day: "周日", time: "18:30", price: "¥78", tags: ["室内治愈", "限额席位"] }
         ]
       },
       "成都": {
-        en: "CHENGDU", nodes: 21,
+        en: "CHENGDU",
         events: [
-          { short: "CD 同人祭", district: "武侯区", price: "¥70起" },
-          { short: "古蜀光影特展", district: "青羊区", price: "免费预约" },
-          { short: "独立黑胶派对", district: "锦江区", price: "¥58" }
+          { id: "cd1", title: "Comiday 成都冬季同人祭", short: "CD 同人祭", district: "武侯区", venue: "世纪城新国际会展", day: "周六", time: "09:30", price: "¥70起", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "cd2", title: "成博 · 古蜀文明光影特展", short: "古蜀光影展", district: "青羊区", venue: "成都博物馆", day: "周六", time: "11:00", price: "免费预约", tags: ["◆ i人友好", "沉浸展陈"] },
+          { id: "cd3", title: "东郊记忆 · 独立黑胶派对", short: "黑胶派对", district: "成华区", venue: "东郊记忆演艺中心", day: "周日", time: "16:00", price: "¥58", tags: ["限量黑胶", "晚间场"] },
+          { id: "cd4", title: "玉林路独立咖啡与书店漫步", short: "玉林咖啡市集", district: "锦江区", venue: "太古里东侧街区", day: "周日", time: "13:30", price: "免费", tags: ["顺路好逛", "户外慢行"] },
+          { id: "cd5", title: "空港花田周末草坪民谣夜", short: "草坪民谣夜", district: "双流区", venue: "空港花田中心", day: "周六", time: "17:30", price: "免费", tags: ["落日绝佳", "适合约伴"] }
         ]
       },
       "武汉": {
-        en: "WUHAN", nodes: 16,
+        en: "WUHAN",
         events: [
-          { short: "艾妮动漫展", district: "汉阳区", price: "¥75起" },
-          { short: "楚地青铜特展", district: "武昌区", price: "免费预约" },
-          { short: "城市摄影漫步", district: "江岸区", price: "免费" }
+          { id: "wh1", title: "艾妮动漫游戏展 · 秋季场", short: "艾妮动漫展", district: "汉阳区", venue: "武汉国际博览中心", day: "周六", time: "09:30", price: "¥75起", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "wh2", title: "湖北省博物馆 · 楚地青铜展", short: "楚地青铜展", district: "武昌区", venue: "湖北省博物馆", day: "周六", time: "13:00", price: "免费预约", tags: ["◆ i人友好", "镇馆之宝"] },
+          { id: "wh3", title: "黎黄陂路城市摄影漫步", short: "摄影漫步", district: "江岸区", venue: "黎黄陂路街头", day: "周日", time: "10:00", price: "免费", tags: ["胶片互换", "拍照出片"] },
+          { id: "wh4", title: "光谷开发者周末开源夜话", short: "光谷开发者夜", district: "洪山区", venue: "光谷软件园", day: "周六", time: "18:30", price: "免费", tags: ["技术交流", "茶歇"] },
+          { id: "wh5", title: "江汉关古典室内乐之夜", short: "室内乐之夜", district: "江汉区", venue: "汉口音乐厅", day: "周日", time: "19:30", price: "¥89", tags: ["室内场", "周末治愈"] }
         ]
       },
       "南京": {
-        en: "NANJING", nodes: 17,
+        en: "NANJING",
         events: [
-          { short: "GJ 动漫展", district: "建邺区", price: "¥68起" },
-          { short: "金陵非遗特展", district: "玄武区", price: "免费预约" },
-          { short: "独立出版沙龙", district: "鼓楼区", price: "免费" }
+          { id: "nj1", title: "GJ 国际动漫游戏展南京站", short: "GJ 动漫展", district: "建邺区", venue: "南京国际博览中心", day: "周六", time: "09:30", price: "¥68起", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "nj2", title: "南博 · 金陵百工非遗特展", short: "金陵非遗展", district: "玄武区", venue: "南京博物院", day: "周六", time: "13:30", price: "免费预约", tags: ["◆ i人友好", "热门展馆"] },
+          { id: "nj3", title: "先锋书店独立出版沙龙", short: "独立出版沙龙", district: "鼓楼区", venue: "五台山总店", day: "周日", time: "14:00", price: "免费", tags: ["◆ i人友好", "盖章打卡"] },
+          { id: "nj4", title: "老门东灯影手作市集", short: "老门东市集", district: "秦淮区", venue: "老门东街区", day: "周日", time: "17:00", price: "免费", tags: ["夜景好拍", "文创好逛"] },
+          { id: "nj5", title: "百家湖落日草坪音乐节", short: "百家湖音乐节", district: "江宁区", venue: "百家湖 1912", day: "周六", time: "17:30", price: "¥79", tags: ["户外演出", "氛围放松"] }
         ]
       },
       "西安": {
-        en: "XI'AN", nodes: 15,
+        en: "XI'AN",
         events: [
-          { short: "长安国风游园", district: "曲江新区", price: "¥65起" },
-          { short: "丝路遗珍特展", district: "雁塔区", price: "免费预约" },
-          { short: "设计陶器市集", district: "新城区", price: "免费" }
+          { id: "xa1", title: "陕历博 · 丝路遗珍特展", short: "丝路遗珍展", district: "雁塔区", venue: "陕西历史博物馆", day: "周六", time: "10:00", price: "免费预约", tags: ["◆ i人友好", "官方特展"] },
+          { id: "xa2", title: "老钢厂设计文创陶器市集", short: "老钢厂市集", district: "新城区", venue: "老钢厂创意园", day: "周六", time: "13:30", price: "免费", tags: ["手作体验", "顺路约伴"] },
+          { id: "xa3", title: "长安国风汉服游园会", short: "国风游园会", district: "碑林区", venue: "城墙南门广场", day: "周日", time: "11:00", price: "¥65起", tags: ["集章打卡", "汉服友好"] },
+          { id: "xa4", title: "西北开源极客技术沙龙", short: "极客技术沙龙", district: "未央区", venue: "经开区创客中心", day: "周日", time: "14:30", price: "免费", tags: ["技术交流", "免费茶歇"] },
+          { id: "xa5", title: "秦岭脚下周末民谣之夜", short: "秦岭民谣夜", district: "长安区", venue: "长安大学城", day: "周六", time: "19:00", price: "¥68", tags: ["现场乐队", "学生友好"] }
         ]
       },
       "重庆": {
-        en: "CHONGQING", nodes: 18,
+        en: "CHONGQING",
         events: [
-          { short: "西漫 WJ 展", district: "九龙坡区", price: "¥70起" },
-          { short: "青年雕塑特展", district: "沙坪坝区", price: "免费" },
-          { short: "落日独立市集", district: "渝中区", price: "免费" }
+          { id: "cq1", title: "西漫 WJ 冬季动漫游戏展", short: "西漫 WJ 展", district: "九龙坡区", venue: "九龙坡会展馆", day: "周六", time: "09:30", price: "¥70起", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "cq2", title: "川美青年雕塑与空间艺术展", short: "青年雕塑展", district: "沙坪坝区", venue: "罗中立美术馆", day: "周六", time: "13:00", price: "免费", tags: ["◆ i人友好", "出片圣地"] },
+          { id: "cq3", title: "北滨路山城落日独立市集", short: "北滨路市集", district: "江北区", venue: "江北嘴大剧院旁", day: "周日", time: "16:30", price: "免费", tags: ["夜景绝佳", "户外漫步"] },
+          { id: "cq4", title: "山城 AI 与工程化沙龙", short: "山城 AI 沙龙", district: "渝北区", venue: "照母山科技园", day: "周日", time: "14:00", price: "免费", tags: ["技术分享", "茶歇交流"] },
+          { id: "cq5", title: "南滨江晚风爵士 Live 夜", short: "南滨爵士夜", district: "南岸区", venue: "长嘉汇弹子石", day: "周六", time: "19:30", price: "¥88", tags: ["江景现场", "浪漫放松"] }
         ]
       },
       "苏州": {
-        en: "SUZHOU", nodes: 14,
+        en: "SUZHOU",
         events: [
-          { short: "吴门雅集特展", district: "姑苏区", price: "免费预约" },
-          { short: "青年插画潮玩展", district: "吴中区", price: "¥58起" },
-          { short: "江南纸艺体验", district: "工业园区", price: "免费旁听" }
+          { id: "su1", title: "苏博 · 吴门雅集当代书画展", short: "吴门雅集展", district: "姑苏区", venue: "苏州博物馆本馆", day: "周六", time: "10:00", price: "免费预约", tags: ["◆ i人友好", "经典建筑"] },
+          { id: "su2", title: "金鸡湖青年插画与潮玩展", short: "插画潮玩展", district: "吴中区", venue: "苏州国际博览中心", day: "周六", time: "13:00", price: "¥58起", tags: ["★ 限量周边", "◆ i人友好"] },
+          { id: "su3", title: "狮山文化广场设计市集", short: "狮山设计市集", district: "虎丘区", venue: "狮山广场", day: "周日", time: "11:00", price: "免费", tags: ["手作小物", "户外好逛"] },
+          { id: "su4", title: "高铁新城智能硬件沙龙", short: "智能硬件沙龙", district: "相城区", venue: "相城智创园", day: "周日", time: "14:30", price: "免费", tags: ["Demo 体验", "交流"] },
+          { id: "su5", title: "苏州湾太湖音乐之夜", short: "太湖音乐夜", district: "吴江区", venue: "苏州湾大剧院", day: "周六", time: "19:30", price: "¥98", tags: ["湖畔剧场", "室内场"] }
         ]
       },
       "天津": {
-        en: "TIANJIN", nodes: 13,
+        en: "TIANJIN",
         events: [
-          { short: "洋楼建筑特展", district: "河西区", price: "免费预约" },
-          { short: "五大道咖啡市集", district: "和平区", price: "免费" },
-          { short: "电影原声音乐会", district: "河东区", price: "¥99起" }
+          { id: "tj1", title: "天博 · 近代洋楼光影建筑展", short: "洋楼建筑展", district: "河西区", venue: "天津博物馆", day: "周六", time: "10:00", price: "免费预约", tags: ["◆ i人友好", "历史人文"] },
+          { id: "tj2", title: "津湾大剧院电影原声音乐会", short: "原声音乐会", district: "河东区", venue: "津湾大剧院", day: "周六", time: "19:30", price: "¥99起", tags: ["◆ i人友好", "晚间治愈"] },
+          { id: "tj3", title: "南开鼓楼手作咖啡复古市集", short: "鼓楼复古市集", district: "南开区", venue: "鼓楼广场", day: "周日", time: "11:00", price: "免费", tags: ["周末限定", "漫步首选"] },
+          { id: "tj4", title: "意风区开源技术周末茶话", short: "意风开源沙龙", district: "河北区", venue: "意式风情区", day: "周日", time: "14:00", price: "免费", tags: ["小圈交流", "免费饮品"] },
+          { id: "tj5", title: "滨海文化中心动漫嘉年华", short: "海风动漫展", district: "滨海新区", venue: "滨海文化中心", day: "周六", time: "10:30", price: "¥68", tags: ["★ 有实物", "出片圣地"] }
         ]
       },
       "长沙": {
-        en: "CHANGSHA", nodes: 15,
+        en: "CHANGSHA",
         events: [
-          { short: "ACC 动漫展", district: "开福区", price: "¥65起" },
-          { short: "马王堆美学特展", district: "芙蓉区", price: "免费预约" },
-          { short: "光影文创市集", district: "岳麓区", price: "¥49起" }
+          { id: "cs1", title: "ACC 动漫展 · 星城秋季站", short: "ACC 动漫展", district: "开福区", venue: "芒果馆会展中心", day: "周六", time: "09:30", price: "¥65起", tags: ["★ 有实物", "◆ i人友好"] },
+          { id: "cs2", title: "湖南博物院 · 马王堆美学展", short: "马王堆美学展", district: "芙蓉区", venue: "湖南博物院", day: "周六", time: "13:00", price: "免费预约", tags: ["◆ i人友好", "必看特展"] },
+          { id: "cs3", title: "谢子龙影像馆光影文创市集", short: "影像文创市集", district: "岳麓区", venue: "谢子龙影像艺术馆", day: "周日", time: "11:00", price: "¥49起", tags: ["拍照出片", "顺路约伴"] },
+          { id: "cs4", title: "太平老街独立民谣之夜", short: "老街民谣夜", district: "天心区", venue: "太平街 livehouse", day: "周六", time: "19:30", price: "¥78", tags: ["晚间场", "现场乐队"] },
+          { id: "cs5", title: "高铁创客湾开发者茶话会", short: "开发者茶话会", district: "雨花区", venue: "雨花创客湾", day: "周日", time: "14:30", price: "免费", tags: ["技术分享", "交流"] }
         ]
       }
     };
@@ -1052,534 +1145,224 @@
       tab: "docker"
     };
 
-    // =========================================================================
-    // 2. THREE.JS DAYLIGHT MAP + RADAR SWEEP + FLOATING EVENT CAPSULES
-    // =========================================================================
-    let emitThreeRipple = () => {};
-    let switchThreeCity = () => {};
+    function ringCentroid(ring) {
+      let sx = 0, sz = 0;
+      for (let i = 0; i < ring.length; i++) { sx += ring[i][0]; sz += ring[i][1]; }
+      return [sx / ring.length, sz / ring.length];
+    }
 
-    (function initThreeStage() {
-      const canvas = document.getElementById("radar-canvas");
-      const stage = document.getElementById("radar-stage");
-      const labelLayer = document.getElementById("district-label-layer");
-      const bubbleLayer = document.getElementById("event-bubble-layer");
-      if (!canvas || typeof THREE === "undefined") return;
+    function cleanRing(ring) {
+      const out = [];
+      for (let i = 0; i < ring.length; i++) {
+        const p = ring[i];
+        const prev = out[out.length - 1];
+        if (!prev || Math.hypot(p[0] - prev[0], p[1] - prev[1]) > 0.001) out.push([p[0], p[1]]);
+      }
+      if (out.length > 2 && Math.hypot(out[0][0] - out[out.length - 1][0], out[0][1] - out[out.length - 1][1]) < 0.001) out.pop();
+      return out;
+    }
 
-      const PALETTE = {
-        fogColor: 0xEEF2F7,
-        fogDensity: 0.042,
-        axisColor: 0x94A3B8,
-        axisOpacity: 0.28,
-        rangeRingColor: 0x0EA5E9,
-        rangeRingOpacity: 0.14,
-        distLineColor: 0x64748B,
-        distLineOpacity: 0.28,
-        outerTopColor: 0x334155,
-        outerTopOpacity: 0.72,
-        outerBotColor: 0x94A3B8,
-        outerBotOpacity: 0.34,
-        strutColor: 0x94A3B8,
-        strutOpacity: 0.22,
-        dotBaseRGB: [0.58, 0.65, 0.75],
-        dotScanRGB: [0.055, 0.647, 0.914],
-        dotGlowRGB: [1.0, 0.353, 0.212],
-        dotOpacity: 0.78,
-        dotSize: 0.032,
-        nodeIdleHex: 0x94A3B8,
-        nodeActiveHex: 0xFF5A36,
-        stemColor: 0x64748B,
-        stemOpacity: 0.38,
-        radarSweepHex: 0x0EA5E9,
-        rippleHex: 0x0EA5E9,
-        rippleWarmHex: 0xFF5A36
-      };
+    // =========================================================================
+    // 2. THREE.JS THIN PORCELAIN RELIEF + LIQUID GLASS PILLS + DISTRICT LABELS
+    // =========================================================================
+    const reliefApp = (function initRelief() {
+      const panel = document.getElementById("radar-stage");
+      const canvas = document.getElementById("airbnb-canvas");
+      const labelsLayer = document.getElementById("airbnb-labels");
+      const stemsSvg = document.getElementById("airbnb-stems");
+      const pillsLayer = document.getElementById("airbnb-pills");
+      if (!canvas || typeof THREE === "undefined") return { rebuild: () => {} };
 
       const scene = new THREE.Scene();
-      scene.fog = new THREE.FogExp2(PALETTE.fogColor, PALETTE.fogDensity);
-
-      const camera = new THREE.PerspectiveCamera(38, stage.clientWidth / stage.clientHeight, 0.1, 100);
-      camera.position.set(0, 4.35, 4.95);
-      camera.lookAt(0, -0.08, 0);
+      // Tabletop oblique perspective (~37° elevation, North straight up)
+      const camera = new THREE.PerspectiveCamera(34, panel.clientWidth / panel.clientHeight, 0.1, 100);
+      camera.position.set(0, 3.55, 4.65);
+      camera.lookAt(0, -0.02, 0.05);
 
       const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-      renderer.setSize(stage.clientWidth, stage.clientHeight);
+      renderer.setSize(panel.clientWidth, panel.clientHeight);
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.08;
+
+      scene.add(new THREE.HemisphereLight(0xFFFFFF, 0xDCE6F2, 1.28));
+      const key = new THREE.DirectionalLight(0xFFFBF5, 1.22);
+      key.position.set(3.4, 6.8, 3.8);
+      key.castShadow = true;
+      key.shadow.mapSize.set(2048, 2048);
+      key.shadow.camera.left = -3.2;
+      key.shadow.camera.right = 3.2;
+      key.shadow.camera.top = 3.2;
+      key.shadow.camera.bottom = -3.2;
+      key.shadow.radius = 3.5;
+      scene.add(key);
 
       const root = new THREE.Group();
       scene.add(root);
 
-      // Subtle base coordinate crosshairs
-      const axisPts = [
-        new THREE.Vector3(-2.75, -0.18, 0), new THREE.Vector3(2.75, -0.18, 0),
-        new THREE.Vector3(0, -0.18, -2.75), new THREE.Vector3(0, -0.18, 2.75)
-      ];
-      root.add(new THREE.LineSegments(
-        new THREE.BufferGeometry().setFromPoints(axisPts),
-        new THREE.LineBasicMaterial({ color: PALETTE.axisColor, transparent: true, opacity: PALETTE.axisOpacity })
-      ));
-
-      // Concentric radar range rings
-      const rangeRingMat = new THREE.MeshBasicMaterial({
-        color: PALETTE.rangeRingColor,
-        transparent: true,
-        opacity: PALETTE.rangeRingOpacity,
-        side: THREE.DoubleSide,
-        depthWrite: false
-      });
-      [0.85, 1.65, 2.45].forEach((r) => {
-        const rg = new THREE.RingGeometry(r - 0.012, r + 0.012, 96);
-        rg.rotateX(-Math.PI / 2);
-        const rm = new THREE.Mesh(rg, rangeRingMat);
-        rm.position.y = -0.175;
-        root.add(rm);
-      });
-
-      // Soft rotating radar sweep sector (NormalBlending for light backdrop)
-      function makeSweepTexture() {
-        const size = 512;
-        const c = document.createElement("canvas");
-        c.width = c.height = size;
-        const ctx = c.getContext("2d");
-        const cx = size / 2;
-        const cy = size / 2;
-        const R = size / 2 - 4;
-        const arcSpan = Math.PI * 0.28;
-        const steps = 42;
-        for (let i = 0; i < steps; i++) {
-          const t0 = i / steps;
-          const t1 = (i + 1.2) / steps;
-          const a0 = t0 * arcSpan;
-          const a1 = Math.min(arcSpan, t1 * arcSpan);
-          const alpha = Math.pow(1 - t0, 1.8) * 0.92;
-          const grad = ctx.createRadialGradient(cx, cy, R * 0.04, cx, cy, R);
-          grad.addColorStop(0, `rgba(255,255,255,${(alpha * 0.30).toFixed(3)})`);
-          grad.addColorStop(0.65, `rgba(255,255,255,${(alpha * 0.65).toFixed(3)})`);
-          grad.addColorStop(1, `rgba(255,255,255,${(alpha * 0.95).toFixed(3)})`);
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.moveTo(cx, cy);
-          ctx.arc(cx, cy, R, a0, a1);
-          ctx.closePath();
-          ctx.fill();
-        }
-        const tex = new THREE.CanvasTexture(c);
-        tex.needsUpdate = true;
-        return tex;
-      }
-
-      const radarGroup = new THREE.Group();
-      const sweepGeo = new THREE.PlaneGeometry(5.2, 5.2);
-      sweepGeo.rotateX(-Math.PI / 2);
-      const sweepSector = new THREE.Mesh(
-        sweepGeo,
-        new THREE.MeshBasicMaterial({
-          map: makeSweepTexture(),
-          color: PALETTE.radarSweepHex,
-          transparent: true,
-          opacity: 0.34,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-          blending: THREE.NormalBlending
-        })
+      const floor = new THREE.Mesh(
+        new THREE.PlaneGeometry(16, 16),
+        new THREE.ShadowMaterial({ opacity: 0.15 })
       );
-      sweepSector.position.y = 0.016;
-      radarGroup.add(sweepSector);
+      floor.rotation.x = -Math.PI / 2;
+      floor.position.y = -0.002;
+      floor.receiveShadow = true;
+      root.add(floor);
 
-      const sweepLine = new THREE.Line(
-        new THREE.BufferGeometry().setFromPoints([
-          new THREE.Vector3(0, 0.02, 0),
-          new THREE.Vector3(2.58, 0.02, 0)
-        ]),
-        new THREE.LineBasicMaterial({
-          color: PALETTE.radarSweepHex,
-          transparent: true,
-          opacity: 0.58,
-          depthWrite: false,
-          blending: THREE.NormalBlending
-        })
-      );
-      radarGroup.add(sweepLine);
-      root.add(radarGroup);
+      const blocksGroup = new THREE.Group();
+      root.add(blocksGroup);
 
-      const mapWireGroup = new THREE.Group();
-      const beaconGroup = new THREE.Group();
-      root.add(mapWireGroup);
-      root.add(beaconGroup);
+      let blocks = [];
+      let labelItems = [];
+      let pillItems = [];
+      let activeEventId = null;
+      let hoveredBlock = null;
 
-      let cloudPoints = null;
-      let cloudGeo = null;
-      let cloudMat = null;
-      let basePos = [];
-      let beacons = [];
-      let districtLabels = [];
-      const ripples = [];
-      const bubbles = [];
+      const restTop = new THREE.Color(0xFFFFFF);
+      const restSide = new THREE.Color(0xCBD7E6);
+      const hoverTop = new THREE.Color(0xF1F6FC);
+      const activeTop = new THREE.Color(0xFFF0EA);
+      const activeSide = new THREE.Color(0xFF6B4A);
+      const tmpVec = new THREE.Vector3();
 
-      let sweepAngle = 0.4;
-      let lastBubbleSpawn = -10;
-      let bubbleCursor = 0;
-
-      const tmpIdleColor = new THREE.Color(PALETTE.nodeIdleHex);
-      const tmpActiveColor = new THREE.Color(PALETTE.nodeActiveHex);
-      const tmpProjVec = new THREE.Vector3();
-
-      function normalizeAngle(a) {
-        let r = a % (Math.PI * 2);
-        if (r < 0) r += Math.PI * 2;
-        return r;
+      function updateDetailCard(ev) {
+        if (!ev) return;
+        document.getElementById("ab-dc-dist").textContent = ev.district;
+        const pEl = document.getElementById("ab-dc-price");
+        pEl.textContent = ev.price;
+        pEl.classList.toggle("free", ev.price.includes("免费"));
+        document.getElementById("ab-dc-title").textContent = ev.title;
+        document.getElementById("ab-dc-meta").textContent = `${ev.day} ${ev.time} · ${ev.venue}`;
+        document.getElementById("ab-dc-tags").innerHTML = ev.tags.map((t) => `<span>${t}</span>`).join("");
       }
 
-      function disposeGroup(grp) {
-        while (grp.children.length) {
-          const obj = grp.children[0];
-          grp.remove(obj);
-          if (obj.geometry) obj.geometry.dispose();
-          if (obj.material) {
-            if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-            else obj.material.dispose();
-          }
-        }
+      function setActive(ev) {
+        activeEventId = ev.id;
+        pillItems.forEach((pi) => pi.el.classList.toggle("active", pi.ev.id === ev.id));
+        updateDetailCard(ev);
       }
 
-      function clearEffects() {
-        while (ripples.length) {
-          const w = ripples.pop();
-          root.remove(w.mesh);
-          w.mesh.geometry.dispose();
-          w.mat.dispose();
-        }
-        while (bubbles.length) {
-          const b = bubbles.pop();
-          if (b.el.parentNode) b.el.parentNode.removeChild(b.el);
-        }
-      }
-
-      function pointInRing(x, z, ring) {
-        let inside = false;
-        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-          const xi = ring[i][0], zi = ring[i][1];
-          const xj = ring[j][0], zj = ring[j][1];
-          const intersect = ((zi > z) !== (zj > z)) &&
-            (x < (xj - xi) * (z - zi) / ((zj - zi) || 1e-9) + xi);
-          if (intersect) inside = !inside;
-        }
-        return inside;
-      }
-
-      function pointInCity(x, z, outerRings) {
-        for (let i = 0; i < outerRings.length; i++) {
-          if (pointInRing(x, z, outerRings[i])) return true;
-        }
-        return false;
-      }
-
-      function rebuildDistrictLabels(cityName) {
-        labelLayer.innerHTML = "";
-        districtLabels = [];
-        const geoData = (window.CITY_GEO && window.CITY_GEO[cityName]) || (window.CITY_GEO && window.CITY_GEO["北京"]);
-        if (!geoData) return;
-        (geoData.labels || []).forEach((item) => {
-          const el = document.createElement("span");
-          el.className = "district-label";
-          el.textContent = item.n;
-          labelLayer.appendChild(el);
-          districtLabels.push({
-            el,
-            vec: new THREE.Vector3(item.p[0], 0.045, item.p[1]),
-            area: item.a || 0.05
-          });
-        });
-      }
-
-      function updateDistrictLabels() {
-        if (!districtLabels.length) return;
-        const w = stage.clientWidth;
-        const h = stage.clientHeight;
-        root.updateMatrixWorld(true);
-        for (let i = 0; i < districtLabels.length; i++) {
-          const item = districtLabels[i];
-          tmpProjVec.copy(item.vec);
-          root.localToWorld(tmpProjVec);
-          tmpProjVec.project(camera);
-          const px = (tmpProjVec.x * 0.5 + 0.5) * w;
-          const py = (-tmpProjVec.y * 0.5 + 0.5) * h;
-
-          const baseAlpha = Math.min(1, item.area * 3.4);
-          let alpha = tmpProjVec.z > 1 ? 0 : baseAlpha * 0.88;
-
-          if (alpha > 0.03) {
-            for (let j = 0; j < i; j++) {
-              const other = districtLabels[j];
-              if (other._alpha < 0.05) continue;
-              if (Math.abs(px - other._x) < 62 && Math.abs(py - other._y) < 16) {
-                alpha = 0;
-                break;
-              }
-            }
-          }
-
-          item._x = px;
-          item._y = py;
-          item._alpha = alpha;
-          item.el.style.opacity = alpha.toFixed(2);
-          if (alpha > 0.01) {
-            item.el.style.transform = `translate(-50%,-50%) translate(${px.toFixed(1)}px,${py.toFixed(1)}px)`;
-          }
-        }
-      }
-
-      emitThreeRipple = function (wx, wz, hexOverride, maxScale = 22, startOpacity = 0.6) {
-        const rGeo = new THREE.RingGeometry(0.045, 0.072, 64);
-        rGeo.rotateX(-Math.PI / 2);
-        const color = hexOverride !== undefined ? hexOverride : PALETTE.rippleHex;
-        const rMat = new THREE.MeshBasicMaterial({
-          color,
-          transparent: true,
-          opacity: startOpacity,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-          blending: THREE.NormalBlending
-        });
-        const mesh = new THREE.Mesh(rGeo, rMat);
-        mesh.position.set(wx, 0.022, wz);
-        root.add(mesh);
-        ripples.push({
-          mesh,
-          mat: rMat,
-          s: 1,
-          maxScale,
-          startOpacity,
-          x: wx,
-          z: wz,
-          radius: 0.058,
-          isWarm: color === PALETTE.rippleWarmHex
-        });
-      };
-
-      function spawnEventBubble(beacon, eventObj) {
-        if (bubbles.length >= 2) {
-          const oldest = bubbles.shift();
-          if (oldest.el.parentNode) oldest.el.parentNode.removeChild(oldest.el);
-        }
-        const el = document.createElement("div");
-        el.className = "event-bubble";
-        const isFree = eventObj.price.includes("免费");
-        el.innerHTML = `
-          <div class="bubble-head">
-            <span class="bubble-dist"><i class="bubble-dot ${isFree ? "free" : ""}"></i>${beacon.name}</span>
-            <span class="bubble-badge ${isFree ? "free" : ""}">${eventObj.price}</span>
-          </div>
-          <div class="bubble-title">${eventObj.short}</div>
-        `;
-        bubbleLayer.appendChild(el);
-        bubbles.push({ el, beacon, life: 0, maxLife: 3.6 });
-      }
-
-      function findBeaconForEvent(ev) {
-        if (!beacons.length) return null;
-        if (ev.district) {
-          const exact = beacons.find((b) => b.name === ev.district);
-          if (exact) return exact;
-        }
-        return beacons[Math.floor(Math.random() * beacons.length)];
-      }
-
-      const clock = new THREE.Clock();
-
-      function buildCityMap(cityName) {
-        disposeGroup(mapWireGroup);
-        disposeGroup(beaconGroup);
-        clearEffects();
-        beacons = [];
-        basePos = [];
-
-        if (cloudPoints) {
-          root.remove(cloudPoints);
-          cloudGeo.dispose();
-          cloudMat.dispose();
-          cloudPoints = null;
-        }
-
-        const geoData = (window.CITY_GEO && window.CITY_GEO[cityName]) || (window.CITY_GEO && window.CITY_GEO["北京"]);
-        if (!geoData) return;
-
-        const outerRings = geoData.outer || [];
-        const distRings = geoData.districts || [];
-        const slabDepth = -0.18;
-
-        const distMat = new THREE.LineBasicMaterial({
-          color: PALETTE.distLineColor,
-          transparent: true,
-          opacity: PALETTE.distLineOpacity
-        });
-        distRings.forEach((ring) => {
-          const pts = ring.map((p) => new THREE.Vector3(p[0], 0.004, p[1]));
-          pts.push(new THREE.Vector3(ring[0][0], 0.004, ring[0][1]));
-          mapWireGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), distMat));
-        });
-
-        const topRimMat = new THREE.LineBasicMaterial({
-          color: PALETTE.outerTopColor,
-          transparent: true,
-          opacity: PALETTE.outerTopOpacity
-        });
-        const botRimMat = new THREE.LineBasicMaterial({
-          color: PALETTE.outerBotColor,
-          transparent: true,
-          opacity: PALETTE.outerBotOpacity
-        });
-        const strutPts = [];
-
-        outerRings.forEach((ring) => {
-          const topPts = [];
-          const botPts = [];
-          ring.forEach((p, idx) => {
-            topPts.push(new THREE.Vector3(p[0], 0.01, p[1]));
-            botPts.push(new THREE.Vector3(p[0], slabDepth, p[1]));
-            if (idx % 3 === 0) {
-              strutPts.push(
-                new THREE.Vector3(p[0], 0.01, p[1]),
-                new THREE.Vector3(p[0], slabDepth, p[1])
-              );
+      function rebuild(cityName) {
+        while (blocksGroup.children.length) {
+          const obj = blocksGroup.children[0];
+          blocksGroup.remove(obj);
+          obj.traverse((ch) => {
+            if (ch.geometry) ch.geometry.dispose();
+            if (ch.material) {
+              if (Array.isArray(ch.material)) ch.material.forEach((m) => m.dispose());
+              else ch.material.dispose();
             }
           });
-          topPts.push(new THREE.Vector3(ring[0][0], 0.01, ring[0][1]));
-          botPts.push(new THREE.Vector3(ring[0][0], slabDepth, ring[0][1]));
-
-          mapWireGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(topPts), topRimMat));
-          mapWireGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(botPts), botRimMat));
-        });
-
-        if (strutPts.length) {
-          mapWireGroup.add(new THREE.LineSegments(
-            new THREE.BufferGeometry().setFromPoints(strutPts),
-            new THREE.LineBasicMaterial({ color: PALETTE.strutColor, transparent: true, opacity: PALETTE.strutOpacity })
-          ));
         }
+        labelsLayer.innerHTML = "";
+        stemsSvg.innerHTML = "";
+        pillsLayer.innerHTML = "";
+        blocks = [];
+        labelItems = [];
+        pillItems = [];
+        hoveredBlock = null;
 
-        // Clipped particle lattice inside the city silhouette
-        const posArr = [];
-        const colArr = [];
-        const step = 0.072;
-        for (let x = -2.45; x <= 2.45; x += step) {
-          for (let z = -2.45; z <= 2.45; z += step) {
-            if (pointInCity(x, z, outerRings)) {
-              posArr.push(x, 0, z);
-              colArr.push(PALETTE.dotBaseRGB[0], PALETTE.dotBaseRGB[1], PALETTE.dotBaseRGB[2]);
-              basePos.push({ x, z, angle: normalizeAngle(Math.atan2(z, x)) });
-            }
-          }
-        }
-
-        cloudGeo = new THREE.BufferGeometry();
-        cloudGeo.setAttribute("position", new THREE.Float32BufferAttribute(posArr, 3));
-        cloudGeo.setAttribute("color", new THREE.Float32BufferAttribute(colArr, 3));
-        cloudMat = new THREE.PointsMaterial({
-          size: PALETTE.dotSize,
-          vertexColors: true,
-          transparent: true,
-          opacity: PALETTE.dotOpacity
-        });
-        cloudPoints = new THREE.Points(cloudGeo, cloudMat);
-        root.add(cloudPoints);
-
-        // District nodes
-        (geoData.labels || []).forEach((item, idx) => {
-          const x = item.p[0];
-          const z = item.p[1];
-          const h = 0.12 + (idx % 4) * 0.048;
-
-          const stemMat = new THREE.LineBasicMaterial({
-            color: PALETTE.stemColor,
-            transparent: true,
-            opacity: PALETTE.stemOpacity
-          });
-          const stem = new THREE.Line(
-            new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(x, 0, z), new THREE.Vector3(x, h, z)]),
-            stemMat
-          );
-          beaconGroup.add(stem);
-
-          const tipGeo = new THREE.SphereGeometry(0.036, 16, 16);
-          const tipMat = new THREE.MeshBasicMaterial({ color: PALETTE.nodeIdleHex });
-          const tip = new THREE.Mesh(tipGeo, tipMat);
-          tip.position.set(x, h, z);
-          beaconGroup.add(tip);
-
-          beacons.push({
-            name: item.n,
-            x,
-            z,
-            h,
-            angle: normalizeAngle(Math.atan2(z, x)),
-            tip,
-            tipMat,
-            stemMat,
-            energy: 0
-          });
-        });
-
-        rebuildDistrictLabels(cityName);
-
+        const geo = (window.CITY_GEO && window.CITY_GEO[cityName]) || (window.CITY_GEO && window.CITY_GEO["北京"]);
         const cInfo = CITY_DATA[cityName] || CITY_DATA["北京"];
-        bubbleCursor = 0;
-        if (cInfo.events && cInfo.events.length) {
-          const ev = cInfo.events[0];
-          const b = findBeaconForEvent(ev);
-          if (b) {
-            b.energy = 1;
-            emitThreeRipple(b.x, b.z, PALETTE.rippleWarmHex, 12, 0.55);
-            spawnEventBubble(b, ev);
-            bubbleCursor = 1;
+        const labels = (geo && geo.labels) || [];
+        const assignedLabels = new Set();
+
+        document.getElementById("ab-city").textContent = `${cityName} · ${cInfo.en}`;
+        document.getElementById("ab-coverage").textContent = `本周精选 ${cInfo.events.length} 场 · 已覆盖 ${labels.length} 个城区`;
+
+        ((geo && geo.districts) || []).forEach((rawRing, idx) => {
+          const ring = cleanRing(rawRing);
+          if (ring.length < 3) return;
+          const [cx, cz] = ringCentroid(ring);
+          const inset = 0.988;
+          const pts2D = ring.map((p) => new THREE.Vector2(
+            cx + (p[0] - cx) * inset,
+            -(cz + (p[1] - cz) * inset)
+          ));
+          if (Math.abs(THREE.ShapeUtils.area(pts2D)) < 0.0018) return;
+          const shape = new THREE.Shape(pts2D);
+          shape.closePath();
+
+          let bestLbl = null, bestD = Infinity;
+          labels.forEach((l) => {
+            const d = Math.hypot(l.p[0] - cx, l.p[1] - cz);
+            if (d < bestD) { bestD = d; bestLbl = l; }
+          });
+          const name = bestLbl ? bestLbl.n : `城区 ${idx + 1}`;
+          const area = bestLbl ? (bestLbl.a || 0.05) : 0.05;
+          const lx = bestLbl ? bestLbl.p[0] : cx;
+          const lz = bestLbl ? bestLbl.p[1] : cz;
+          const ev = cInfo.events.find((e) => e.district === name) || null;
+
+          let extrudeGeo;
+          try {
+            extrudeGeo = new THREE.ExtrudeGeometry(shape, {
+              depth: 0.055,
+              bevelEnabled: true,
+              bevelThickness: 0.010,
+              bevelSize: 0.008,
+              bevelSegments: 3
+            });
+            extrudeGeo.rotateX(-Math.PI / 2);
+          } catch (_) { return; }
+
+          const topMat = new THREE.MeshStandardMaterial({ color: restTop.clone(), roughness: 0.68, metalness: 0.01 });
+          const sideMat = new THREE.MeshStandardMaterial({ color: restSide.clone(), roughness: 0.64, metalness: 0.03 });
+          const mesh = new THREE.Mesh(extrudeGeo, [topMat, sideMat]);
+          mesh.castShadow = true;
+          mesh.receiveShadow = true;
+          blocksGroup.add(mesh);
+
+          const blk = { mesh, topMat, sideMat, name, ev, cx: lx, cz: lz, area, lift: 0, liftVel: 0 };
+          blocks.push(blk);
+
+          if (!assignedLabels.has(name)) {
+            assignedLabels.add(name);
+            const el = document.createElement("span");
+            el.className = "ab-dist-label" + (area < 0.08 ? " is-small" : "");
+            el.textContent = name;
+            labelsLayer.appendChild(el);
+            labelItems.push({ el, blk, name, x: lx, z: lz, area, px: 0, py: 0 });
           }
-        }
-        lastBubbleSpawn = clock.getElapsedTime();
+        });
+
+        cInfo.events.forEach((ev) => {
+          const lbl = labels.find((l) => l.n === ev.district) || { p: [0, 0] };
+          const el = document.createElement("button");
+          el.className = "ab-pill";
+          el.innerHTML = `<span class="dot"></span><span>${ev.short}</span><span class="pr">${ev.price}</span>`;
+          el.addEventListener("mouseenter", () => setActive(ev));
+          el.addEventListener("click", () => setActive(ev));
+          pillsLayer.appendChild(el);
+
+          const ns = "http://www.w3.org/2000/svg";
+          const line = document.createElementNS(ns, "line");
+          line.setAttribute("stroke-linecap", "round");
+          stemsSvg.appendChild(line);
+          const dot = document.createElementNS(ns, "circle");
+          dot.setAttribute("r", "3.2");
+          dot.setAttribute("stroke", "#FFFFFF");
+          dot.setAttribute("stroke-width", "1.4");
+          stemsSvg.appendChild(dot);
+
+          pillItems.push({ el, line, dot, ev, x: lbl.p[0], z: lbl.p[1] });
+        });
+
+        setActive(cInfo.events[0]);
       }
 
-      let targetRotY = 0;
-      let targetRotX = 0.06;
-      let transitionScale = 1;
-
-      switchThreeCity = function (cityName) {
-        buildCityMap(cityName);
-        transitionScale = 0.88;
-        emitThreeRipple(0, 0, PALETTE.rippleHex, 26, 0.55);
-      };
-
-      buildCityMap(state.city);
-
-      // Interactive drag / hover / click
       const raycaster = new THREE.Raycaster();
-      const pointerNDC = new THREE.Vector2(99, 99);
-      const hitPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-      const hitPoint = new THREE.Vector3(99, 0, 99);
-      const localHit = new THREE.Vector3(99, 0, 99);
+      const pointer = new THREE.Vector2(99, 99);
+      let rotY = 0, rotX = 0, dragging = false, dragMoved = false, lastX = 0, lastY = 0;
 
-      let dragging = false;
-      let dragMoved = false;
-      let lastX = 0, lastY = 0;
-
-      stage.addEventListener("pointermove", (e) => {
-        const rect = stage.getBoundingClientRect();
-        pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-        pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-
-        if (dragging) {
-          const dx = e.clientX - lastX;
-          const dy = e.clientY - lastY;
-          if (Math.hypot(dx, dy) > 3) dragMoved = true;
-          targetRotY += dx * 0.007;
-          targetRotX = Math.max(-0.38, Math.min(0.48, targetRotX + dy * 0.005));
-          lastX = e.clientX;
-          lastY = e.clientY;
-        }
+      document.getElementById("ab-reset-btn").addEventListener("click", () => {
+        rotY = 0;
+        rotX = 0;
       });
 
-      stage.addEventListener("pointerleave", () => {
-        pointerNDC.set(99, 99);
-      });
-
-      stage.addEventListener("pointerdown", (e) => {
+      canvas.addEventListener("pointerdown", (e) => {
         dragging = true;
         dragMoved = false;
         lastX = e.clientX;
@@ -1587,204 +1370,188 @@
       });
 
       window.addEventListener("pointerup", () => {
-        if (dragging && !dragMoved) {
-          if (localHit.length() <= 3.0) {
-            emitThreeRipple(localHit.x, localHit.z, PALETTE.rippleWarmHex, 20, 0.65);
-          } else {
-            emitThreeRipple(0, 0, PALETTE.rippleHex, 24, 0.55);
-          }
+        if (dragging && !dragMoved && hoveredBlock && hoveredBlock.ev) {
+          setActive(hoveredBlock.ev);
         }
         dragging = false;
       });
 
-      window.addEventListener("resize", () => {
-        camera.aspect = stage.clientWidth / stage.clientHeight;
-        camera.updateProjectionMatrix();
-        renderer.setSize(stage.clientWidth, stage.clientHeight);
+      canvas.addEventListener("pointerleave", () => {
+        pointer.set(99, 99);
+        hoveredBlock = null;
       });
 
-      function updateBubbles(dt) {
-        if (!bubbles.length) return;
-        const w = stage.clientWidth;
-        const h = stage.clientHeight;
-        root.updateMatrixWorld(true);
-
-        for (let i = bubbles.length - 1; i >= 0; i--) {
-          const b = bubbles[i];
-          b.life += dt;
-          if (b.life >= b.maxLife) {
-            if (b.el.parentNode) b.el.parentNode.removeChild(b.el);
-            bubbles.splice(i, 1);
-            continue;
-          }
-
-          tmpProjVec.set(b.beacon.x, b.beacon.h + 0.14, b.beacon.z);
-          root.localToWorld(tmpProjVec);
-          tmpProjVec.project(camera);
-
-          const px = Math.max(122, Math.min(w - 122, (tmpProjVec.x * 0.5 + 0.5) * w));
-          const py = Math.max(116, Math.min(h - 76, (-tmpProjVec.y * 0.5 + 0.5) * h));
-
-          const fadeIn = Math.min(1, b.life / 0.35);
-          const fadeOut = Math.min(1, (b.maxLife - b.life) / 0.55);
-          const alpha = Math.min(fadeIn, fadeOut);
-          const floatY = (1 - fadeIn) * 8 - (b.life / b.maxLife) * 6;
-
-          b.el.style.opacity = alpha.toFixed(3);
-          b.el.style.transform = `translate(-50%, -100%) translate(${px.toFixed(1)}px, ${(py + floatY).toFixed(1)}px)`;
+      canvas.addEventListener("pointermove", (e) => {
+        const rect = canvas.getBoundingClientRect();
+        pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        if (dragging) {
+          const dx = e.clientX - lastX, dy = e.clientY - lastY;
+          if (Math.hypot(dx, dy) > 3) dragMoved = true;
+          rotY += dx * 0.006;
+          rotX = Math.max(-0.30, Math.min(0.45, rotX + dy * 0.004));
+          lastX = e.clientX;
+          lastY = e.clientY;
         }
+      });
+
+      function resize() {
+        const w = panel.clientWidth, h = panel.clientHeight;
+        if (!w || !h) return;
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h);
       }
 
-      function animate() {
+      window.addEventListener("resize", resize);
+
+      let lastTime = performance.now();
+      function animate(now) {
         requestAnimationFrame(animate);
-        const dt = Math.min(0.05, clock.getDelta());
-        const t = clock.getElapsedTime();
+        const stepDt = Math.min(0.033, (now - lastTime) / 1000);
+        lastTime = now;
 
-        root.rotation.y += (targetRotY - root.rotation.y) * 0.08;
-        root.rotation.x += (targetRotX - root.rotation.x) * 0.08;
-        transitionScale += (1 - transitionScale) * 0.12;
-        root.scale.set(transitionScale, transitionScale, transitionScale);
+        root.rotation.y += (rotY - root.rotation.y) * 0.08;
+        root.rotation.x += (rotX - root.rotation.x) * 0.08;
 
-        if (pointerNDC.x < 10) {
-          raycaster.setFromCamera(pointerNDC, camera);
-          if (raycaster.ray.intersectPlane(hitPlane, hitPoint)) {
-            localHit.copy(hitPoint);
-            root.worldToLocal(localHit);
-          }
-        } else {
-          localHit.set(99, 0, 99);
+        if (pointer.x < 10 && !dragging) {
+          raycaster.setFromCamera(pointer, camera);
+          const hits = raycaster.intersectObjects(blocks.map((b) => b.mesh), false);
+          hoveredBlock = hits.length ? (blocks.find((b) => b.mesh === hits[0].object) || null) : null;
         }
+        canvas.classList.toggle("is-hover", !!hoveredBlock);
 
-        // Advance radar sweep and awaken districts as leading edge passes
-        const prevSweep = sweepAngle;
-        sweepAngle = normalizeAngle(sweepAngle + dt * 0.72);
-        radarGroup.rotation.y = -sweepAngle;
-
-        for (let i = 0; i < beacons.length; i++) {
-          const nd = beacons[i];
-          const crossed = prevSweep <= sweepAngle
-            ? (nd.angle >= prevSweep && nd.angle < sweepAngle)
-            : (nd.angle >= prevSweep || nd.angle < sweepAngle);
-          if (crossed) {
-            nd.energy = 1.0;
-            emitThreeRipple(nd.x, nd.z, PALETTE.rippleWarmHex, 10, 0.52);
-          }
-        }
-
-        // Periodically surface an event capsule over a district
-        if (t - lastBubbleSpawn > 2.7) {
-          lastBubbleSpawn = t;
-          const cInfo = CITY_DATA[state.city] || CITY_DATA["北京"];
-          const evList = cInfo.events || [];
-          if (evList.length) {
-            const ev = evList[bubbleCursor % evList.length];
-            bubbleCursor++;
-            const b = findBeaconForEvent(ev);
-            if (b) {
-              b.energy = 1.0;
-              emitThreeRipple(b.x, b.z, PALETTE.rippleWarmHex, 12, 0.58);
-              spawnEventBubble(b, ev);
-            }
-          }
-        }
-
-        // Particle lattice gentle wave, sweep highlight, hover lift & ripples
-        if (cloudGeo && basePos.length) {
-          const pos = cloudGeo.getAttribute("position");
-          const col = cloudGeo.getAttribute("color");
-          const [br, bg, bb] = PALETTE.dotBaseRGB;
-          const [sr, sg, sb] = PALETTE.dotScanRGB;
-          const [gr, gg, gb] = PALETTE.dotGlowRGB;
-
-          for (let i = 0; i < basePos.length; i++) {
-            const bp = basePos[i];
-            let y = Math.sin(bp.x * 1.6 + bp.z * 1.6 - t * 1.25) * 0.018;
-            let scanF = 0;
-            let warmF = 0;
-
-            let deltaA = sweepAngle - bp.angle;
-            if (deltaA < 0) deltaA += Math.PI * 2;
-            if (deltaA < 0.72) {
-              const sf = 1 - deltaA / 0.72;
-              scanF = Math.max(scanF, sf * sf * 0.85);
-              y += sf * 0.025;
-            }
-
-            const distCursor = Math.hypot(bp.x - localHit.x, bp.z - localHit.z);
-            if (distCursor < 0.76) {
-              const f = Math.cos((distCursor / 0.76) * (Math.PI / 2));
-              y += f * f * 0.22;
-              warmF = Math.max(warmF, f * 0.85);
-            }
-
-            for (let w = 0; w < ripples.length; w++) {
-              const rw = ripples[w];
-              const dWave = Math.abs(Math.hypot(bp.x - rw.x, bp.z - rw.z) - rw.radius);
-              if (dWave < 0.20) {
-                const wf = (1 - dWave / 0.20) * (rw.mat.opacity / rw.startOpacity);
-                y += wf * 0.095;
-                if (rw.isWarm) warmF = Math.max(warmF, wf * 0.9);
-                else scanF = Math.max(scanF, wf * 0.85);
-              }
-            }
-
-            pos.setY(i, y);
-            let cr = br + (sr - br) * scanF;
-            let cg = bg + (sg - bg) * scanF;
-            let cb = bb + (sb - bb) * scanF;
-            cr = cr + (gr - cr) * warmF;
-            cg = cg + (gg - cg) * warmF;
-            cb = cb + (gb - cb) * warmF;
-            col.setXYZ(i, cr, cg, cb);
-          }
-          pos.needsUpdate = true;
-          col.needsUpdate = true;
-        }
-
-        // District nodes animation
-        for (let i = 0; i < beacons.length; i++) {
-          const nd = beacons[i];
-          const nearCursor = Math.hypot(nd.x - localHit.x, nd.z - localHit.z) < 0.36;
-          if (nearCursor && nd.energy < 0.65) nd.energy = 0.65;
-          nd.energy = Math.max(0, nd.energy - dt * 0.68);
-
-          nd.tipMat.color.copy(tmpIdleColor).lerp(tmpActiveColor, nd.energy);
-          nd.stemMat.opacity = PALETTE.stemOpacity + nd.energy * 0.52;
-          const sc = 1 + nd.energy * 0.72;
-          nd.tip.scale.set(sc, sc, sc);
-          nd.tip.position.y = nd.h + nd.energy * 0.045;
-        }
-
-        // Expanding ripples
-        for (let i = ripples.length - 1; i >= 0; i--) {
-          const w = ripples[i];
-          w.s += dt * 11;
-          w.radius = 0.058 * w.s;
-          w.mesh.scale.set(w.s, w.s, 1);
-          const fade = Math.max(0, 1 - w.s / w.maxScale);
-          w.mat.opacity = w.startOpacity * fade * fade;
-          if (fade <= 0.01) {
-            root.remove(w.mesh);
-            w.mesh.geometry.dispose();
-            w.mat.dispose();
-            ripples.splice(i, 1);
-          }
+        for (let i = 0; i < blocks.length; i++) {
+          const b = blocks[i];
+          const isAct = b.ev && b.ev.id === activeEventId;
+          const isHov = b === hoveredBlock && !isAct;
+          const targetLift = isAct ? 0.11 : (isHov ? 0.035 : 0);
+          const accel = (targetLift - b.lift) * 140 - b.liftVel * 14;
+          b.liftVel += accel * stepDt;
+          b.lift += b.liftVel * stepDt;
+          b.mesh.position.y = b.lift;
+          b.topMat.color.lerp(isAct ? activeTop : (isHov ? hoverTop : restTop), 0.14);
+          b.sideMat.color.lerp(isAct ? activeSide : restSide, 0.14);
         }
 
         renderer.render(scene, camera);
-        updateDistrictLabels();
-        updateBubbles(dt);
+
+        const w = panel.clientWidth, h = panel.clientHeight;
+        root.updateMatrixWorld(true);
+
+        // 1) Project every district label onto its block top with gentle repulsion
+        labelItems.forEach((li) => {
+          tmpVec.set(li.x, 0.072 + Math.max(0, li.blk.lift), li.z);
+          root.localToWorld(tmpVec);
+          tmpVec.project(camera);
+          li.px = (tmpVec.x * 0.5 + 0.5) * w;
+          li.py = (-tmpVec.y * 0.5 + 0.5) * h;
+          li.visible = tmpVec.z < 1;
+        });
+
+        for (let iter = 0; iter < 6; iter++) {
+          for (let i = 0; i < labelItems.length; i++) {
+            for (let j = i + 1; j < labelItems.length; j++) {
+              const a = labelItems[i], b = labelItems[j];
+              const dx = b.px - a.px;
+              const dy = b.py - a.py;
+              const minDx = 42, minDy = 14;
+              if (Math.abs(dx) < minDx && Math.abs(dy) < minDy) {
+                const pushY = (minDy - Math.abs(dy)) * 0.5 * (dy >= 0 ? 1 : -1);
+                const pushX = (minDx - Math.abs(dx)) * 0.25 * (dx >= 0 ? 1 : -1);
+                a.px -= pushX; b.px += pushX;
+                a.py -= pushY; b.py += pushY;
+              }
+            }
+          }
+        }
+
+        labelItems.forEach((li) => {
+          const isAct = (li.blk.ev && li.blk.ev.id === activeEventId) || li.blk === hoveredBlock;
+          li.el.classList.toggle("is-active", !!isAct);
+          li.el.style.opacity = li.visible ? (isAct ? "1" : "0.92") : "0";
+          if (li.visible) {
+            li.el.style.transform = `translate(-50%, -50%) translate(${li.px.toFixed(1)}px, ${li.py.toFixed(1)}px)`;
+          }
+        });
+
+        // 2) Project 5 Airbnb Liquid Glass pills with strict zero-overlap separation
+        const nodes = pillItems.map((pi) => {
+          const lift = pi.ev.id === activeEventId ? 0.14 : 0.068;
+          tmpVec.set(pi.x, lift, pi.z);
+          root.localToWorld(tmpVec);
+          tmpVec.project(camera);
+          const ax = (tmpVec.x * 0.5 + 0.5) * w;
+          const ay = (-tmpVec.y * 0.5 + 0.5) * h;
+          return {
+            pi,
+            ax,
+            ay,
+            px: ax,
+            py: ay - 30,
+            pw: pi.el.offsetWidth || 132,
+            ph: pi.el.offsetHeight || 30,
+            isAct: pi.ev.id === activeEventId
+          };
+        });
+
+        for (let iter = 0; iter < 20; iter++) {
+          for (let i = 0; i < nodes.length; i++) {
+            for (let j = i + 1; j < nodes.length; j++) {
+              const a = nodes[i], b = nodes[j];
+              const reqX = (a.pw + b.pw) * 0.5 + 12;
+              const reqY = (a.ph + b.ph) * 0.5 + 10;
+              const dx = b.px - a.px;
+              const dy = b.py - a.py;
+              if (Math.abs(dx) < reqX && Math.abs(dy) < reqY) {
+                const ox = reqX - Math.abs(dx);
+                const oy = reqY - Math.abs(dy);
+                if (oy < ox * 0.72) {
+                  const sgn = dy >= 0 ? 1 : -1;
+                  a.py -= oy * 0.5 * sgn;
+                  b.py += oy * 0.5 * sgn;
+                } else {
+                  const sgn = dx >= 0 ? 1 : -1;
+                  a.px -= ox * 0.5 * sgn;
+                  b.px += ox * 0.5 * sgn;
+                }
+              }
+            }
+          }
+          nodes.forEach((n) => {
+            if (iter < 12) n.px += (n.ax - n.px) * 0.04;
+            n.px = Math.max(n.pw * 0.5 + 24, Math.min(w - n.pw * 0.5 - 24, n.px));
+            n.py = Math.max(76, Math.min(h - 135, n.py));
+          });
+        }
+
+        nodes.forEach((n) => {
+          n.pi.el.style.transform = `translate(-50%, -100%) translate(${n.px.toFixed(1)}px, ${n.py.toFixed(1)}px)`;
+          const stroke = n.isAct ? "#FF5A36" : "#94A3B8";
+          n.pi.line.setAttribute("x1", n.ax.toFixed(1));
+          n.pi.line.setAttribute("y1", n.ay.toFixed(1));
+          n.pi.line.setAttribute("x2", n.px.toFixed(1));
+          n.pi.line.setAttribute("y2", (n.py - 2).toFixed(1));
+          n.pi.line.setAttribute("stroke", stroke);
+          n.pi.line.setAttribute("stroke-width", n.isAct ? "1.6" : "1.1");
+          n.pi.line.setAttribute("stroke-opacity", n.isAct ? "0.85" : "0.58");
+
+          n.pi.dot.setAttribute("cx", n.ax.toFixed(1));
+          n.pi.dot.setAttribute("cy", n.ay.toFixed(1));
+          n.pi.dot.setAttribute("fill", stroke);
+        });
       }
-      animate();
+
+      rebuild(state.city);
+      requestAnimationFrame(animate);
+      return { rebuild };
     })();
 
     // =========================================================================
-    // 3. UI SYNCHRONIZATION
+    // 3. UI SYNCHRONIZATION & CONFIG STUDIO
     // =========================================================================
     function syncUI() {
       const c = CITY_DATA[state.city] || CITY_DATA["北京"];
-      const geo = (window.CITY_GEO && window.CITY_GEO[state.city]) || {};
-      const distCount = (geo.labels && geo.labels.length) || 12;
       const p = PROVIDER_INFO[state.provider] || PROVIDER_INFO.deepseek;
       const chStr = state.channels.join(",");
 
@@ -1800,10 +1567,6 @@
       document.querySelectorAll("#st-channels .apple-chip").forEach((b) => {
         b.classList.toggle("selected", state.channels.includes(b.dataset.channel));
       });
-
-      document.getElementById("hud-city").textContent = `${state.city} · ${c.en}`;
-      document.getElementById("hud-coverage").textContent = `已覆盖 ${distCount} 个城区 · 实时监测中`;
-      document.getElementById("hud-nodes").textContent = `本周发现 ${c.nodes} 场活动`;
 
       document.getElementById("hero-cmd-text").innerHTML =
         `$ ./weekend-radar <span class="hl">--city</span> ${state.city} <span class="hl">--provider</span> ${state.provider} <span class="hl">--channel</span> ${chStr} <span class="hl">--run</span>`;
@@ -1866,7 +1629,7 @@ ${iniLines}`;
     document.querySelectorAll("#hero-city-seg .seg-btn, #st-cities .apple-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.city = btn.dataset.city;
-        switchThreeCity(state.city);
+        reliefApp.rebuild(state.city);
         syncUI();
       });
     });
@@ -1874,7 +1637,6 @@ ${iniLines}`;
     document.querySelectorAll("#st-providers .apple-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.provider = btn.dataset.provider;
-        emitThreeRipple(0, 0, 0x0EA5E9, 24, 0.58);
         syncUI();
       });
     });
@@ -1887,7 +1649,6 @@ ${iniLines}`;
         } else {
           state.channels.push(ch);
         }
-        emitThreeRipple(0, 0, 0xFF5A36, 24, 0.58);
         syncUI();
       });
     });
@@ -1898,6 +1659,15 @@ ${iniLines}`;
         btn.classList.add("active");
         state.tab = btn.dataset.tab;
         syncUI();
+      });
+    });
+
+    // Cursor-reactive specular highlight across Apple Liquid Glass surfaces
+    document.querySelectorAll(".liquid-glass").forEach((el) => {
+      el.addEventListener("pointermove", (e) => {
+        const r = el.getBoundingClientRect();
+        el.style.setProperty("--gx", `${(((e.clientX - r.left) / r.width) * 100).toFixed(1)}%`);
+        el.style.setProperty("--gy", `${(((e.clientY - r.top) / r.height) * 100).toFixed(1)}%`);
       });
     });
 
