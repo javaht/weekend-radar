@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::core::config::{
     abspath, apply_env_and_city, city_concurrency, format_cities_label, is_city_push_allowed,
-    llm_concurrency, load_config, resolve_city_list, CliOverrides, OrderedSources, RadarConfig,
+    llm_concurrency, load_config, resolve_city_list, source_concurrency, CliOverrides,
+    OrderedSources, RadarConfig,
 };
 use crate::core::export::{build_ics, build_ics_with_options, build_rss};
 use crate::core::fetch::{Fetcher, LogFn};
@@ -745,24 +746,24 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
         Ok((200, json!({"content": [{"type": "text", "text": content}], "stop_reason": "end_turn", "model": "m"}).to_string()))
     };
 
-    let (mut m, seen) = fake_llm("openai", Arc::new(move |_, _, _| oai("[]", "stop")));
+    let (m, seen) = fake_llm("openai", Arc::new(move |_, _, _| oai("[]", "stop")));
     let r = m.complete("p", "s").await;
     check(
         "正常完成: 只发 1 次, 用配置额度 8192, 不标记截断",
-        r.ok && !r.truncated && *seen.lock().unwrap() == vec![("openai".into(), 8192)] && m.calls == 1,
+        r.ok && !r.truncated && *seen.lock().unwrap() == vec![("openai".into(), 8192)] && m.call_count() == 1,
         "",
     );
 
-    let (mut m, seen) = fake_llm("openai", Arc::new(move |n, _, _| if n == 1 { oai("", "length") } else { oai("完整", "stop") }));
+    let (m, seen) = fake_llm("openai", Arc::new(move |n, _, _| if n == 1 { oai("", "length") } else { oai("完整", "stop") }));
     let r = m.complete("p", "s").await;
     let budgets: Vec<usize> = seen.lock().unwrap().iter().map(|x| x.1).collect();
     check(
         "思考耗尽(正文为空): 放大到 32768 重发并成功",
-        r.ok && r.text == "完整" && !r.truncated && budgets == vec![8192, 32768] && m.calls == 2,
+        r.ok && r.text == "完整" && !r.truncated && budgets == vec![8192, 32768] && m.call_count() == 2,
         "",
     );
 
-    let (mut m, seen) = fake_llm("openai", Arc::new(move |n, _, _| if n < 4 { oai("", "length") } else { oai("完整", "stop") }));
+    let (m, seen) = fake_llm("openai", Arc::new(move |n, _, _| if n < 4 { oai("", "length") } else { oai("完整", "stop") }));
     let r = m.complete("p", "s").await;
     let budgets: Vec<usize> = seen.lock().unwrap().iter().map(|x| x.1).collect();
     check(
@@ -771,15 +772,15 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
         "",
     );
 
-    let (mut m, seen) = fake_llm("openai", Arc::new(move |_, _, _| oai("", "length")));
+    let (m, seen) = fake_llm("openai", Arc::new(move |_, _, _| oai("", "length")));
     let r = m.complete("p", "s").await;
     check(
         "一直耗尽: 恰好 1+4 次后失败, 不会无限循环",
-        !r.ok && seen.lock().unwrap().len() == 5 && m.calls == 5 && r.err.contains("max_tokens=2097152"),
+        !r.ok && seen.lock().unwrap().len() == 5 && m.call_count() == 5 && r.err.contains("max_tokens=2097152"),
         "",
     );
 
-    let (mut m, seen) = fake_llm("openai", Arc::new(move |n, _, _| if n == 1 { oai("", "length") } else { Ok((400, "bad".into())) }));
+    let (m, seen) = fake_llm("openai", Arc::new(move |n, _, _| if n == 1 { oai("", "length") } else { Ok((400, "bad".into())) }));
     let r = m.complete("p", "s").await;
     check(
         "首次正文为空且重发被拒: 如实失败(手上没有可保留的正文)",
@@ -787,7 +788,7 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
         "",
     );
 
-    let (mut m, seen) = fake_llm("openai", Arc::new(move |n, _, _| if n == 1 { oai(r#"[{"name":"a""#, "length") } else { Ok((400, "bad".into())) }));
+    let (m, seen) = fake_llm("openai", Arc::new(move |n, _, _| if n == 1 { oai(r#"[{"name":"a""#, "length") } else { Ok((400, "bad".into())) }));
     let r = m.complete("p", "s").await;
     check(
         "有正文但被截断、重发被拒(400): 保留不完整正文并标记截断, 不整页失败",
@@ -796,7 +797,7 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     );
 
     for code in [401u16, 403, 429] {
-        let (mut m, seen) = fake_llm("openai", Arc::new(move |n, _, _| if n == 1 { oai("x", "length") } else { Ok((code, "err".into())) }));
+        let (m, seen) = fake_llm("openai", Arc::new(move |n, _, _| if n == 1 { oai("x", "length") } else { Ok((code, "err".into())) }));
         let r = m.complete("p", "s").await;
         check(
             &format!("有正文但被截断、重发遇真故障 HTTP {code}: 如实失败"),
@@ -805,7 +806,7 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
         );
     }
 
-    let (mut m, _) = fake_llm("auto", Arc::new(move |_, p, _| if p == "openai" { Ok((502, "bad".into())) } else { anth("备用协议") }));
+    let (m, _) = fake_llm("auto", Arc::new(move |_, p, _| if p == "openai" { Ok((502, "bad".into())) } else { anth("备用协议") }));
     let r = m.complete("p", "s").await;
     check(
         "auto: openai 502 回退到另一协议",
@@ -813,7 +814,7 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
         "",
     );
 
-    let (mut m, seen) = fake_llm("auto", Arc::new(move |_, p, _| if p == "openai" { oai("", "length") } else { anth("备用协议") }));
+    let (m, seen) = fake_llm("auto", Arc::new(move |_, p, _| if p == "openai" { oai("", "length") } else { anth("备用协议") }));
     let r = m.complete("p", "s").await;
     check(
         "auto: openai 5 次全部耗尽后回退到另一协议",
@@ -824,12 +825,12 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     let _a = r#"{"name":"活动A","start_date":"2026-11-28"}"#;
     let _b = r#"{"name":"活动B","start_date":"2026-11-29"}"#;
     let full_ab = format!("[{_a},{_b}]");
-    let (mut m, _) = fake_llm("openai", Arc::new(move |n, _, _| if n == 1 { oai("", "length") } else { oai(&full_ab, "stop") }));
+    let (m, _) = fake_llm("openai", Arc::new(move |n, _, _| if n == 1 { oai("", "length") } else { oai(&full_ab, "stop") }));
     let r = m.extract_events("页面", "s", "2026-11-26", "2026-12-26", "A", "").await;
     check("extract_events: 耗尽后重发拿到完整结果 → 2 条, 无截断", r.ok && r.items.len() == 2 && !r.truncated, "");
 
     let trunc_ab = format!("[{_a},{_b}");
-    let (mut m, seen) = fake_llm("openai", Arc::new(move |_, _, _| oai(&trunc_ab, "length")));
+    let (m, seen) = fake_llm("openai", Arc::new(move |_, _, _| oai(&trunc_ab, "length")));
     let r = m.extract_events("页面", "s", "2026-11-26", "2026-12-26", "A", "").await;
     check(
         "extract_events: 重试用尽仍被截断(只缺收尾括号) → 救回 2 条完整活动",
@@ -838,13 +839,146 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     );
 
     let mid_ab = format!(r#"[{_a},{{"name":"活动B","start_"#);
-    let (mut m, _) = fake_llm("openai", Arc::new(move |_, _, _| oai(&mid_ab, "length")));
+    let (m, _) = fake_llm("openai", Arc::new(move |_, _, _| oai(&mid_ab, "length")));
     let r = m.extract_events("页面", "s", "2026-11-26", "2026-12-26", "A", "").await;
     check(
         "extract_events: 重试用尽仍被截断(断在对象中间) → 只救回 1 条",
         r.ok && r.items.len() == 1 && r.items[0]["name"] == "活动A" && r.truncated,
         "",
     );
+
+    log("自测: 抽取结果内容寻址缓存");
+    let cache_path = std::env::temp_dir().join(format!(
+        "wr-selftest-extract-cache-{}-{}.json",
+        std::process::id(),
+        Local::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = std::fs::remove_file(&cache_path);
+    let cache_calls = Arc::new(Mutex::new(0usize));
+    let cache_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cached_llm = {
+        let mut c = RadarConfig::default();
+        c.set("llm", "base_url", "http://fake-gw");
+        c.set("llm", "key", "k");
+        c.set("llm", "model", "m");
+        c.set("llm", "mode", "openai");
+        c.set("llm", "extraction_cache", "on");
+        c.set(
+            "llm",
+            "extraction_cache_path",
+            cache_path.to_string_lossy().to_string(),
+        );
+        let mut llm = LLM::new(&c, log.clone());
+        let calls_c = cache_calls.clone();
+        let prompts_c = cache_prompts.clone();
+        let ov: PostOverrideFn = Arc::new(move |_url, payload, _hdrs| {
+            *calls_c.lock().unwrap() += 1;
+            prompts_c
+                .lock()
+                .unwrap()
+                .push(serde_json::to_string(payload).unwrap_or_default());
+            oai(r#"[{"name":"活动A","start_date":"2026-12-05"}]"#, "stop")
+        });
+        llm.set_post_override(ov);
+        llm
+    };
+    let r1 = cached_llm
+        .extract_events("同一页面正文", "s_cache", "2026-11-26", "2026-12-26", "A", "http://x/1")
+        .await;
+    check(
+        "缓存开启：首次未命中走 LLM 且 prompt 使用抽取锚点",
+        r1.ok && !r1.from_cache && r1.items.len() == 1 && *cache_calls.lock().unwrap() == 1
+            && cache_prompts.lock().unwrap().first().is_some_and(|p| p.contains("抽取锚点") && !p.contains("时间窗口截止")),
+        "",
+    );
+    let r2 = cached_llm
+        .extract_events("同一页面正文", "s_cache", "2026-11-27", "2026-12-27", "A", "http://x/1")
+        .await;
+    check(
+        "同月跨日同页命中缓存：不调用 LLM 且 items 一致",
+        r2.ok && r2.from_cache && r2.items == r1.items && *cache_calls.lock().unwrap() == 1,
+        "",
+    );
+    let r3 = cached_llm
+        .extract_events("页面内容已变化", "s_cache", "2026-11-27", "2026-12-27", "A", "http://x/1")
+        .await;
+    check(
+        "页面内容变化：缓存未命中并重新调用 LLM",
+        r3.ok && !r3.from_cache && *cache_calls.lock().unwrap() == 2,
+        "",
+    );
+    let r4 = cached_llm
+        .extract_events("同一页面正文", "s_cache", "2026-12-01", "2027-01-01", "A", "http://x/1")
+        .await;
+    check(
+        "跨月锚点变化：重新调用 LLM",
+        r4.ok && !r4.from_cache && *cache_calls.lock().unwrap() == 3,
+        "",
+    );
+    {
+        let mut c = RadarConfig::default();
+        c.set("llm", "base_url", "http://fake-gw");
+        c.set("llm", "key", "k");
+        c.set("llm", "model", "m");
+        c.set("llm", "mode", "openai");
+        c.set("llm", "extraction_cache", "on");
+        c.set(
+            "llm",
+            "extraction_cache_path",
+            cache_path.to_string_lossy().to_string(),
+        );
+        let mut llm = LLM::new(&c, log.clone());
+        let trunc_calls = Arc::new(Mutex::new(0usize));
+        let trunc_calls_c = trunc_calls.clone();
+        let partial_json = r#"[{"name":"活动A","start_date":"2026-12-05"},{"name":"截断"#;
+        let ov: PostOverrideFn = Arc::new(move |_u, _p, _h| {
+            *trunc_calls_c.lock().unwrap() += 1;
+            oai(partial_json, "length")
+        });
+        llm.set_post_override(ov);
+        let _ = llm
+            .extract_events("截断页面", "s_trunc", "2026-11-26", "2026-12-26", "A", "")
+            .await;
+        let t2 = llm
+            .extract_events("截断页面", "s_trunc", "2026-11-26", "2026-12-26", "A", "")
+            .await;
+        check(
+            "截断/不完整结果不写入缓存：第二次仍重新调用 LLM",
+            t2.ok && !t2.from_cache && *trunc_calls.lock().unwrap() >= 2,
+            "",
+        );
+    }
+    {
+        let before = *cache_calls.lock().unwrap();
+        let r5 = cached_llm
+            .extract_events_no_cache("同一页面正文", "s_cache", "2026-11-26", "2026-12-26", "A", "http://x/1")
+            .await;
+        let r6 = cached_llm
+            .extract_events_no_cache("同一页面正文", "s_cache", "2026-11-26", "2026-12-26", "A", "http://x/1")
+            .await;
+        let last_prompt = cache_prompts.lock().unwrap().last().cloned().unwrap_or_default();
+        check(
+            "手动导入路径不读写抽取缓存，并保留日期窗口 prompt",
+            !r5.from_cache && !r6.from_cache
+                && *cache_calls.lock().unwrap() == before + 2
+                && last_prompt.contains("时间窗口截止"),
+            "",
+        );
+    }
+    {
+        let (plain, plain_seen) = fake_llm(
+            "openai",
+            Arc::new(move |_, _, _| oai(r#"[{"name":"活动A","start_date":"2026-12-05"}]"#, "stop")),
+        );
+        let _ = plain.extract_events("页面", "s_off", "2026-11-26", "2026-12-26", "A", "").await;
+        let p2 = plain.extract_events("页面", "s_off", "2026-11-26", "2026-12-26", "A", "").await;
+        check(
+            "缓存关闭：保持旧行为，每次都会调用 LLM",
+            !p2.from_cache && plain_seen.lock().unwrap().len() == 2,
+            "",
+        );
+    }
+    let _ = std::fs::remove_file(&cache_path);
 
     log("自测: 空间维度（行政区提取 / 高德直达 / 室内外判定）");
     check("深圳地标识别到南山区", extract_district("深圳", "深圳·华侨城创意文化园 OCT-LOFT", "", "", "") == "南山区", "");
@@ -1368,16 +1502,21 @@ pub async fn run_self_test(log: &LogFn) -> i32 {
     log("自测: 多城市并发保护（配置夹紧 / 无全局串城 / SQLite 并发写 / 按域名限频）");
     let mut conc_cfg = RadarConfig::default();
     check(
-        "默认配置含 city_concurrency 与 llm.concurrency",
+        "默认配置含 city_concurrency / llm.concurrency / source_concurrency / extraction_cache",
         conc_cfg.sections.get("radar").is_some_and(|m| m.contains_key("city_concurrency"))
-            && conc_cfg.sections.get("llm").is_some_and(|m| m.contains_key("concurrency")),
+            && conc_cfg.sections.get("llm").is_some_and(|m| m.contains_key("concurrency"))
+            && conc_cfg.sections.get("llm").is_some_and(|m| m.contains_key("extraction_cache"))
+            && conc_cfg.sections.get("fetch").is_some_and(|m| m.contains_key("source_concurrency")),
         "",
     );
     conc_cfg.set("radar", "city_concurrency", "99");
     conc_cfg.set("llm", "concurrency", "0");
+    conc_cfg.set("fetch", "source_concurrency", "99");
     check(
-        "并发上限安全夹紧在 1..=6",
-        city_concurrency(&conc_cfg) == 6 && llm_concurrency(&conc_cfg) == 1,
+        "并发上限安全夹紧（city/llm 1..=6，source 1..=12）",
+        city_concurrency(&conc_cfg) == 6
+            && llm_concurrency(&conc_cfg) == 1
+            && source_concurrency(&conc_cfg) == 12,
         "",
     );
 

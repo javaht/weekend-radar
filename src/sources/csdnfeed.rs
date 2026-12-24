@@ -96,7 +96,7 @@ impl CsdnFeedSource {
     async fn filter_candidates(
         &self,
         items: &[(String, String, String)],
-        llm: &mut LLM,
+        llm: &LLM,
     ) -> Result<Vec<(String, String, String)>, String> {
         let lines: Vec<String> = items.iter().map(|(_, d, t)| format!("{d} | {t}")).collect();
         let body = lines.join("\n");
@@ -202,7 +202,7 @@ impl CsdnFeedSource {
         }
     }
 
-    pub async fn fetch(&self, fetcher: &Fetcher, llm: &mut LLM) -> SourceResult {
+    pub async fn fetch(&self, fetcher: &Fetcher, llm: &LLM) -> SourceResult {
         let items = match self.discover(fetcher).await {
             Ok(v) => v,
             Err(e) => return SourceResult::err("csdnfeed", e, false, 0),

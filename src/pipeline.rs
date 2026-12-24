@@ -1,6 +1,7 @@
 //! 主采集、合并、过滤、推送决策与运行模式（--plan / --probe / --run / --weekend-digest / --install-cron）。
 
 use chrono::{Datelike, Duration, Local, NaiveDate};
+use futures::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -10,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::core::config::{
-    abspath, is_city_push_allowed, is_known_city, normalize_city_name, project_root, RadarConfig,
+    abspath, is_city_push_allowed, is_known_city, normalize_city_name, project_root,
+    source_concurrency, RadarConfig,
 };
 use crate::core::fetch::{Fetcher, LogFn};
 use crate::core::genre::{genre_of_rich, parse_disabled, source_relevant_to_enabled_genres};
@@ -27,6 +29,7 @@ use crate::core::render::{
 use crate::core::store::{DiffReport, SourceHealthReport, SourceStat, Store};
 use crate::core::timerange::{event_weekend_dates, is_expired, parse_date, weekend_groups};
 use crate::core::weather::{fetch_city_weather, WeatherDay};
+use crate::sources::base::SourceResult;
 use crate::sources::registry::{build_sources, ConfiguredSource};
 use crate::tools::probe::{format_probe, run_probe};
 
@@ -67,30 +70,74 @@ pub fn build_runtime(
     (fetcher, llm, sources)
 }
 
+async fn fetch_one_source<'a>(
+    src: &'a ConfiguredSource,
+    fetcher: &'a Fetcher,
+    llm: &'a LLM,
+    idx: usize,
+) -> (usize, SourceResult) {
+    (idx, src.fetch(fetcher, llm).await)
+}
+
 pub async fn collect(
     sources: &[ConfiguredSource],
     fetcher: &Fetcher,
-    llm: &mut LLM,
+    llm: &LLM,
+    concurrency: usize,
     log: &LogFn,
     stop_flag: Option<&AtomicBool>,
 ) -> (Vec<Event>, Vec<SourceStat>, bool) {
-    let mut stats = Vec::new();
-    let mut events = Vec::new();
+    let limit = concurrency.clamp(1, 12);
+    let mut results: Vec<Option<SourceResult>> = (0..sources.len()).map(|_| None).collect();
+    let mut pending = FuturesUnordered::new();
+    let mut next = 0usize;
     let mut stopped = false;
 
-    for (i, src) in sources.iter().enumerate() {
-        if let Some(flag) = stop_flag {
-            if flag.load(Ordering::Relaxed) {
-                log(&format!(
-                    "[停止] 收到停止请求，跳过剩余 {} 个源",
-                    sources.len() - i
-                ));
-                stopped = true;
-                break;
-            }
+    let stop_requested = || stop_flag.is_some_and(|f| f.load(Ordering::Relaxed));
+    let log_skipped = |remaining: usize| {
+        log(&format!(
+            "[停止] 收到停止请求，跳过剩余 {remaining} 个源"
+        ));
+    };
+
+    while next < sources.len() && pending.len() < limit && !stop_requested() {
+        let idx = next;
+        next += 1;
+        log(&format!("  [采集] {} ...", sources[idx].name));
+        pending.push(fetch_one_source(&sources[idx], fetcher, llm, idx));
+    }
+    if next < sources.len() && !stopped && stop_requested() {
+        stopped = true;
+        log_skipped(sources.len() - next);
+    }
+
+    while let Some((idx, res)) = pending.next().await {
+        if res.ok {
+            let note_str = if res.note.is_empty() {
+                String::new()
+            } else {
+                format!(" | {}", res.note)
+            };
+            log(&format!("  [完成] {} → {} 条{note_str}", res.name, res.count));
+        } else {
+            log(&format!("  [完成] {} → [失败] {}", res.name, res.err));
         }
-        log(&format!("  [采集] {} ...", src.name));
-        let res = src.fetch(fetcher, llm).await;
+        results[idx] = Some(res);
+        if next < sources.len() && !stop_requested() {
+            let idx = next;
+            next += 1;
+            log(&format!("  [采集] {} ...", sources[idx].name));
+            pending.push(fetch_one_source(&sources[idx], fetcher, llm, idx));
+        } else if next < sources.len() && !stopped {
+            stopped = true;
+            log_skipped(sources.len() - next);
+        }
+    }
+
+    // 按源顺序汇总，保证后续合并/差分面对的事件与统计顺序和串行版本完全一致。
+    let mut stats = Vec::with_capacity(sources.len());
+    let mut events = Vec::new();
+    for res in results.into_iter().flatten() {
         stats.push(SourceStat {
             name: res.name.clone(),
             ok: res.ok,
@@ -101,14 +148,6 @@ pub async fn collect(
         });
         if res.ok {
             events.extend(res.events);
-            let note_str = if res.note.is_empty() {
-                String::new()
-            } else {
-                format!(" | {}", res.note)
-            };
-            log(&format!("    → {} 条{note_str}", res.count));
-        } else {
-            log(&format!("    → [失败] {}", res.err));
         }
     }
     (events, stats, stopped)
@@ -396,23 +435,24 @@ pub fn build_meta(
     weather_map: std::collections::HashMap<String, WeatherDay>,
 ) -> RenderMeta {
     let city = cfg.get("radar", "city");
+    let resolved_proto = llm.resolved_proto();
     let prov = if !llm.provider.is_empty() {
         llm.provider.as_str()
     } else {
-        llm.resolved.as_deref().unwrap_or("auto")
+        resolved_proto.as_deref().unwrap_or("auto")
     };
     RenderMeta {
         city: if city.is_empty() { "北京".into() } else { city.into() },
         engine: "抓取 + LLM 提取 / SQLite 差分".into(),
         has_baseline,
         weather_map,
-        llm_desc: if llm.calls > 0 {
+        llm_desc: if llm.call_count() > 0 {
             format!("{prov} @ {}", llm.model)
         } else {
             "未使用".into()
         },
-        llm_calls: llm.calls,
-        llm_truncated: llm.truncated,
+        llm_calls: llm.call_count(),
+        llm_truncated: llm.was_truncated(),
         public_url: cfg.get("push", "public_url").trim().to_string(),
     }
 }
@@ -698,12 +738,20 @@ pub async fn do_plan(cfg: &RadarConfig, log: &LogFn) -> i32 {
         today.format("%Y-%m-%d"),
         window_end.format("%Y-%m-%d")
     ));
-    let (fetcher, mut llm, sources) = build_runtime(cfg, today, window_end, log, false, None);
+    let (fetcher, llm, sources) = build_runtime(cfg, today, window_end, log, false, None);
     if sources.is_empty() {
         log("[!] config.ini 的 [sources] 没有任何启用的源");
         return EXIT_ARG;
     }
-    let (events, stats, _) = collect(&sources, &fetcher, &mut llm, log, None).await;
+    let (events, stats, _) = collect(
+        &sources,
+        &fetcher,
+        &llm,
+        source_concurrency(cfg),
+        log,
+        None,
+    )
+    .await;
     let raw_n = events.len();
     let merged = merge_events_for_city(events, city, log);
     let merged_n = merged.len();
@@ -734,13 +782,13 @@ pub async fn do_probe(cfg: &RadarConfig, log: &LogFn) -> i32 {
     log(&format!(
         "模式: --probe（逐源探测，含未启用源；不调用 LLM 提取）  城市: {city}"
     ));
-    let (fetcher, mut llm, sources) = build_runtime(cfg, today, window_end, log, true, None);
+    let (fetcher, llm, sources) = build_runtime(cfg, today, window_end, log, true, None);
     log(&format!("  [探测] LLM Provider={} ({}) ...", llm.provider, llm.base));
     let llm_rows = llm.probe().await;
     for (proto, ok, note) in &llm_rows {
         log(&format!("    {} {proto}: {note}", if *ok { "✅" } else { "❌" }));
     }
-    let (rows, _, fail_n) = run_probe(&sources, &fetcher, &mut llm, log).await;
+    let (rows, _, fail_n) = run_probe(&sources, &fetcher, &llm, log).await;
     println!();
     println!("{}", format_probe(&rows, &llm_rows));
     if fail_n == 0 { EXIT_OK } else { EXIT_FAIL }
@@ -781,13 +829,21 @@ pub async fn do_run_unlocked(
         window_end.format("%Y-%m-%d")
     ));
 
-    let (fetcher, mut llm, sources) = build_runtime(cfg, today, window_end, log, false, None);
+    let (fetcher, llm, sources) = build_runtime(cfg, today, window_end, log, false, None);
     if sources.is_empty() {
         log("[!] config.ini 的 [sources] 没有任何启用的源");
         return EXIT_ARG;
     }
 
-    let (events, stats, stopped) = collect(&sources, &fetcher, &mut llm, log, stop_flag).await;
+    let (events, stats, stopped) = collect(
+        &sources,
+        &fetcher,
+        &llm,
+        source_concurrency(cfg),
+        log,
+        stop_flag,
+    )
+    .await;
     if stopped {
         log("[停止] 已中止，本轮不入库、不写报告、不推送");
         return EXIT_STOPPED;
@@ -878,7 +934,7 @@ pub async fn do_run_unlocked(
     };
 
     if !unenriched.is_empty() {
-        let items = crate::core::llm::enrich_rows_with_llm(&unenriched, &mut llm, &city, log).await;
+        let items = crate::core::llm::enrich_rows_with_llm(&unenriched, &llm, &city, log).await;
         if !items.is_empty() {
             if let Ok(store) = Store::open(&db_path, log.clone(), gone_after, &stable, confirm, &city) {
                 for item in items {

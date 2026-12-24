@@ -1,5 +1,6 @@
 pub mod config;
 pub mod export;
+pub mod extract_cache;
 pub mod fetch;
 pub mod genre;
 pub mod geo;

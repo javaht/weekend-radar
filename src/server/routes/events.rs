@@ -494,9 +494,9 @@ pub async fn import_events(
         return api_err(StatusCode::BAD_REQUEST, "有效文本过短，无法提取活动信息");
     }
 
-    let mut llm = LLM::new(&cfg, log.clone());
+    let llm = LLM::new(&cfg, log.clone());
     let lr = llm
-        .extract_events(
+        .extract_events_no_cache(
             &payload_text,
             "manual",
             &today.format("%Y-%m-%d").to_string(),
@@ -582,8 +582,8 @@ pub async fn enrich_events(
         };
         store.get_unenriched_active_events(Some(&city_name), limit)
     };
-    let mut llm = LLM::new(&cfg, log.clone());
-    let items = crate::core::llm::enrich_rows_with_llm(&rows, &mut llm, &city_name, &log).await;
+    let llm = LLM::new(&cfg, log.clone());
+    let items = crate::core::llm::enrich_rows_with_llm(&rows, &llm, &city_name, &log).await;
 
     let (enriched, remaining) = {
         let Ok(store) = st.open_store(Some(&cfg), &base_city) else {

@@ -372,7 +372,7 @@ impl HtmlSource {
         }
     }
 
-    pub async fn fetch(&self, fetcher: &Fetcher, llm: &mut LLM) -> SourceResult {
+    pub async fn fetch(&self, fetcher: &Fetcher, llm: &LLM) -> SourceResult {
         let target = self.resolve_url(fetcher).await;
         let res = fetcher.get(&target, None, self.hdrs().as_deref(), false).await;
         if !res.ok {
@@ -431,10 +431,13 @@ impl HtmlSource {
             }
         }
         let mut note = format!("页面 {char_len} 字");
+        if lr.from_cache {
+            note.push_str(" | 抽取缓存命中(免LLM)");
+        }
         if lr.truncated {
             note.push_str("（已截断）");
         }
-        SourceResult::ok(&self.name, events, note, true, res.text.len())
+        SourceResult::ok(&self.name, events, note, !lr.from_cache, res.text.len())
     }
 }
 

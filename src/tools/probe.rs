@@ -20,7 +20,7 @@ pub struct ProbeRow {
 pub async fn run_probe(
     sources: &[ConfiguredSource],
     fetcher: &Fetcher,
-    llm: &mut LLM,
+    llm: &LLM,
     log: &LogFn,
 ) -> (Vec<ProbeRow>, usize, usize) {
     let mut rows = Vec::new();

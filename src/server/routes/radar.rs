@@ -847,9 +847,9 @@ pub async fn trigger_probe(
     let log = st.log_fn();
     log(&format!("模式: Web 触发 --probe（逐源健康探测） 城市: {city}"));
 
-    let (fetcher, mut llm, sources) = build_runtime(&cfg, today, window_end, &log, true, None);
+    let (fetcher, llm, sources) = build_runtime(&cfg, today, window_end, &log, true, None);
     let llm_rows = llm.probe().await;
-    let (rows, ok_n, fail_n) = run_probe(&sources, &fetcher, &mut llm, &log).await;
+    let (rows, ok_n, fail_n) = run_probe(&sources, &fetcher, &llm, &log).await;
 
     Json(json!({
         "city": city,

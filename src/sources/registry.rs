@@ -53,7 +53,7 @@ pub struct ConfiguredSource {
 }
 
 impl ConfiguredSource {
-    pub async fn fetch(&self, fetcher: &Fetcher, llm: &mut LLM) -> SourceResult {
+    pub async fn fetch(&self, fetcher: &Fetcher, llm: &LLM) -> SourceResult {
         match &self.inner {
             SourceKind::Unsupported { name, reason } => {
                 SourceResult::err(name, format!("不支持: {reason}"), false, 0)
@@ -70,7 +70,7 @@ impl ConfiguredSource {
         }
     }
 
-    pub async fn probe(&self, fetcher: &Fetcher, llm: &mut LLM) -> ProbeOutcome {
+    pub async fn probe(&self, fetcher: &Fetcher, llm: &LLM) -> ProbeOutcome {
         match &self.inner {
             SourceKind::Html(s) => s.probe(fetcher).await,
             SourceKind::CsdnFeed(s) => s.probe(fetcher).await,
