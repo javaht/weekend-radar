@@ -380,6 +380,10 @@ pub fn llm_concurrency(cfg: &RadarConfig) -> usize {
     cfg.as_int("llm", "concurrency", 2).clamp(1, 6) as usize
 }
 
+pub fn source_concurrency(cfg: &RadarConfig) -> usize {
+    cfg.as_int("fetch", "source_concurrency", 4).clamp(1, 12) as usize
+}
+
 pub fn get_city_preset(city_name: &str) -> CityPreset {
     let c = normalize_city_name(city_name);
     for p in city_presets_list() {
@@ -493,6 +497,11 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
         ("temperature", "0"),
         ("timeout", "180"),
         ("concurrency", "2"),
+        // 抽取结果缓存：缺省关闭以保持既有行为；config.ini 模板显式开启。
+        ("extraction_cache", "off"),
+        ("extraction_cache_path", "data/extract_cache.json"),
+        ("extraction_cache_ttl_hours", "720"),
+        ("extraction_cache_max_entries", "512"),
     ] {
         llm.insert(k.into(), v.into());
     }
@@ -504,6 +513,8 @@ pub fn default_sections() -> BTreeMap<String, BTreeMap<String, String>> {
         ("timeout", "20"),
         ("retries", "3"),
         ("backoff_base", "2"),
+        // 同城内源级并发上限（按域限频与 LLM 并发信号量仍然生效）。
+        ("source_concurrency", "4"),
         ("allow_http", "www.090expo.com,090expo.com,www.manzhan.com,manzhan.com"),
         // 按源覆盖 UA：`name=UA; name2=UA2`。空 = 全部使用全局 UA。
         // 注意：新配置键必须在这里注册，否则 load_config 的合并逻辑会静默丢弃。

@@ -5,12 +5,15 @@ use regex::Regex;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::core::config::{llm_concurrency, normalize_city_name, RadarConfig};
+use crate::core::config::{abspath, llm_concurrency, normalize_city_name, RadarConfig};
+use crate::core::extract_cache::ExtractCache;
 use crate::core::fetch::LogFn;
 use crate::core::store::DbEventRow;
 
@@ -418,6 +421,8 @@ pub struct LlmResult {
     pub proto: String,
     pub model: String,
     pub truncated: bool,
+    /// True when items came from the content-addressed extraction cache (no LLM call this round).
+    pub from_cache: bool,
 }
 
 impl LlmResult {
@@ -430,6 +435,7 @@ impl LlmResult {
             proto: proto.to_string(),
             model: model.to_string(),
             truncated: false,
+            from_cache: false,
         }
     }
 }
@@ -458,9 +464,10 @@ pub struct LLM {
     pub key: String,
     pub log: LogFn,
     pub city: String,
-    pub resolved: Option<String>,
-    pub calls: usize,
-    pub truncated: bool,
+    resolved: Mutex<Option<String>>,
+    calls: AtomicUsize,
+    truncated: AtomicBool,
+    extract_cache: Option<ExtractCache>,
     client: reqwest::Client,
     post_override: Option<PostOverrideFn>,
 }
@@ -476,6 +483,23 @@ impl LLM {
         let city = normalize_city_name(cfg.get("radar", "city"));
         let conc = llm_concurrency(cfg);
         let resolved = if mode == "auto" { None } else { Some(mode.clone()) };
+        let extract_cache = if cfg.as_bool("llm", "extraction_cache", false) {
+            let raw_path = cfg.get("llm", "extraction_cache_path").trim();
+            let path = if raw_path.is_empty() {
+                abspath("data/extract_cache.json")
+            } else {
+                abspath(raw_path)
+            };
+            let ttl_hours = cfg
+                .as_int("llm", "extraction_cache_ttl_hours", 720)
+                .max(1);
+            let max_entries = cfg
+                .as_int("llm", "extraction_cache_max_entries", 512)
+                .max(1) as usize;
+            Some(ExtractCache::open(path, max_entries, ttl_hours * 3600))
+        } else {
+            None
+        };
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs_f64(timeout))
@@ -497,9 +521,10 @@ impl LLM {
             key,
             log,
             city,
-            resolved,
-            calls: 0,
-            truncated: false,
+            resolved: Mutex::new(resolved),
+            calls: AtomicUsize::new(0),
+            truncated: AtomicBool::new(false),
+            extract_cache,
             client,
             post_override: None,
         }
@@ -507,6 +532,29 @@ impl LLM {
 
     pub fn set_post_override(&mut self, f: PostOverrideFn) {
         self.post_override = Some(f);
+    }
+
+    pub fn resolved_proto(&self) -> Option<String> {
+        self.resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    pub fn was_truncated(&self) -> bool {
+        self.truncated.load(Ordering::Relaxed)
+    }
+
+    fn resolve_auto_proto(&self, proto: &str) {
+        if self.mode == "auto" {
+            if let Ok(mut guard) = self.resolved.lock() {
+                *guard = Some(proto.to_string());
+            }
+        }
     }
 
     async fn post_url(&self, url: &str, payload: &Value, headers: &[(&str, &str)]) -> Result<(u16, String), CallErr> {
@@ -673,11 +721,12 @@ impl LLM {
         }
     }
 
-    pub async fn complete(&mut self, prompt: &str, system: &str) -> LlmResult {
+    pub async fn complete(&self, prompt: &str, system: &str) -> LlmResult {
         if self.base.trim().is_empty() {
             return LlmResult::fail("未配置 llm.base_url", "", &self.model);
         }
-        let order: Vec<String> = match self.resolved.as_deref() {
+        let resolved_now = self.resolved_proto();
+        let order: Vec<String> = match resolved_now.as_deref() {
             Some("openai") => vec!["openai".to_string()],
             Some("anthropic") => vec!["anthropic".to_string()],
             _ => vec!["openai".to_string(), "anthropic".to_string()],
@@ -688,7 +737,7 @@ impl LLM {
             let mut budget = self.max_tokens;
             let mut retries = 0usize;
             let first_res: Result<(String, String, bool), CallErr> = loop {
-                self.calls += 1;
+                self.calls.fetch_add(1, Ordering::Relaxed);
                 match self.call_proto(&proto, prompt, system, budget).await {
                     Ok(ok) => break Ok(ok),
                     Err(CallErr::BudgetExhausted(used)) => {
@@ -734,7 +783,7 @@ impl LLM {
                 (self.log)(&format!(
                     "  [警告] LLM 输出被 max_tokens 截断, 放大到 {budget} 重发 ({proto}, 第 {retries} 次)"
                 ));
-                self.calls += 1;
+                self.calls.fetch_add(1, Ordering::Relaxed);
                 match self.call_proto(&proto, prompt, system, budget).await {
                     Ok((nt, nm, nc)) => {
                         text = nt;
@@ -769,7 +818,7 @@ impl LLM {
             }
 
             if self.mode == "auto" {
-                self.resolved = Some(proto.clone());
+                self.resolve_auto_proto(&proto);
             }
             if cut {
                 (self.log)(&format!("  [警告] LLM 输出仍被 max_tokens={budget} 截断, 放弃重试"));
@@ -782,12 +831,13 @@ impl LLM {
                 proto,
                 model,
                 truncated: cut,
+                from_cache: false,
             };
         }
         LlmResult::fail(last, "", &self.model)
     }
 
-    pub async fn probe(&mut self) -> Vec<(String, bool, String)> {
+    pub async fn probe(&self) -> Vec<(String, bool, String)> {
         let protos: Vec<&str> = if self.mode == "auto" {
             vec!["openai", "anthropic"]
         } else {
@@ -795,7 +845,7 @@ impl LLM {
         };
         let mut out = Vec::new();
         for p in protos {
-            self.calls += 1;
+            self.calls.fetch_add(1, Ordering::Relaxed);
             match self.call_proto(p, "回复一个词: ok", "", self.max_tokens).await {
                 Ok((text, model, _)) => {
                     let preview: String = text.chars().take(40).collect();
@@ -819,41 +869,177 @@ impl LLM {
         out
     }
 
+    fn month_anchor(today_iso: &str) -> String {
+        let t = today_iso.trim();
+        if t.len() >= 7 && t.is_char_boundary(7) {
+            format!("{}-01", &t[..7])
+        } else {
+            "0000-01-01".to_string()
+        }
+    }
+
+    fn extraction_cache_key(
+        &self,
+        source_name: &str,
+        body: &str,
+        declared_url: &str,
+        anchor: &str,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        for part in [
+            "extract-v2",
+            source_name,
+            self.city.as_str(),
+            self.provider.as_str(),
+            self.base.as_str(),
+            self.model.as_str(),
+            declared_url,
+            anchor,
+        ] {
+            hasher.update(part.as_bytes());
+            hasher.update([0u8]);
+        }
+        hasher.update(body.as_bytes());
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
     pub async fn extract_events(
-        &mut self,
+        &self,
+        page_text: &str,
+        source_name: &str,
+        today_iso: &str,
+        window_end_iso: &str,
+        default_category: &str,
+        declared_url: &str,
+    ) -> LlmResult {
+        self.extract_events_impl(
+            page_text,
+            source_name,
+            today_iso,
+            window_end_iso,
+            default_category,
+            declared_url,
+            true,
+        )
+        .await
+    }
+
+    /// 手动导入等调用方使用：保持旧的日期敏感 prompt 且不读写抽取缓存，
+    /// 由调用方自行校验窗口，避免导入窗口外活动。
+    pub async fn extract_events_no_cache(
+        &self,
+        page_text: &str,
+        source_name: &str,
+        today_iso: &str,
+        window_end_iso: &str,
+        default_category: &str,
+        declared_url: &str,
+    ) -> LlmResult {
+        self.extract_events_impl(
+            page_text,
+            source_name,
+            today_iso,
+            window_end_iso,
+            default_category,
+            declared_url,
+            false,
+        )
+        .await
+    }
+
+    async fn extract_events_impl(
+        &self,
         page_text: &str,
         source_name: &str,
         today_iso: &str,
         window_end_iso: &str,
         _default_category: &str,
         declared_url: &str,
+        use_cache: bool,
     ) -> LlmResult {
         let chars: Vec<char> = page_text.chars().collect();
         let input_truncated = chars.len() > self.max_chars;
         let body: String = chars.into_iter().take(self.max_chars).collect();
-        self.truncated = self.truncated || input_truncated;
 
-        let system = format!(
-            "你是严谨的活动信息抽取器。只输出紧凑 JSON 数组(单行无缩进), 不要任何解释、不要 markdown 代码块。\n\
-             规则:\n\
-             1) 只抽取页面中明确出现的信息, 绝不编造。未知或为空的字段直接省略(不要输出 null)。\n\
-             2) 日期统一成 YYYY-MM-DD。只保留在时间窗口内(未结束且 start_date<=窗口截止)的活动, 窗口外或已结束直接丢弃。\n\
-             3) category: A=展会/漫展/市集/快闪/博物馆特展/画展艺术展/音乐会/演唱会/舞蹈/话剧/音乐剧/脱口秀/亲子/户外节庆; B=AI/开源/开发者/技术沙龙; C=大中型博览会(B2B)。\n\
-             4) url 与 cover_url: 若文本中出现 [活动名](具体URL), 务必填该条活动自己的详情/购票 URL, 不要填来源列表首页; 若活动附近有 [img:URL], 提取为 cover_url。\n\
-             5) 严禁抽取参观攻略/预约指南/实拍游记/签售券/加购券等非独立活动; 标题不要附带「被截断」说明或末尾省略号。\n\
-             6) is_free: 明确免费填 true; 有明确票价填 false; 不确定省略。has_goods: 页面明确提到周边/集章/赠品/纸质证书/管饭才填 true。\n\
-             7) 每条必须有 name 和 start_date, 缺任一则丢弃该条; 只要中国{}的活动, 其他城市丢弃。\n\
-             字段: name,start_date,end_date,venue,price_text,is_free,category,url,cover_url,deadline,has_goods,note",
-            self.city
-        );
+        let cache_active = use_cache && self.extract_cache.is_some();
+        let anchor = Self::month_anchor(today_iso);
+        let cache_key = if cache_active {
+            self.extract_cache.as_ref().map(|_| {
+                self.extraction_cache_key(source_name, &body, declared_url, &anchor)
+            })
+        } else {
+            None
+        };
+        if let (Some(cache), Some(key)) = (&self.extract_cache, cache_key.as_deref()) {
+            if let Some((items, cached_truncated)) = cache.get(key) {
+                (self.log)(&format!("  [i] {source_name} 抽取缓存命中（免 LLM）"));
+                if cached_truncated {
+                    self.truncated.store(true, Ordering::Relaxed);
+                }
+                return LlmResult {
+                    ok: true,
+                    text: String::new(),
+                    items,
+                    err: String::new(),
+                    proto: "cache".to_string(),
+                    model: self.model.clone(),
+                    truncated: cached_truncated,
+                    from_cache: true,
+                };
+            }
+        }
+        if input_truncated {
+            self.truncated.store(true, Ordering::Relaxed);
+        }
+
         let src_label = if declared_url.is_empty() {
             source_name
         } else {
             declared_url
         };
-        let prompt = format!(
-            "来源页面: {src_label}\n今天: {today_iso}, 时间窗口截止: {window_end_iso}\n请从下面的页面文本中抽取落在窗口内的活动。\n---\n{body}\n---"
-        );
+        let (system, prompt) = if cache_active {
+            // 启用缓存时，抽取提示只按「月锚点」过滤，确保同一页面跨日可复用缓存；
+            // 精确的时间窗口仍由 Rust 侧 filter_events 处理。
+            let system = format!(
+                "你是严谨的活动信息抽取器。只输出紧凑 JSON 数组(单行无缩进), 不要任何解释、不要 markdown 代码块。\n\
+                 规则:\n\
+                 1) 只抽取页面中明确出现的信息, 绝不编造。未知或为空的字段直接省略(不要输出 null)。\n\
+                 2) 日期统一成 YYYY-MM-DD。只保留结束日期(未给出则按开始日期)不早于抽取锚点({})的活动; 不要按今天或滚动窗口过滤(窗口截止日由本地程序处理), 锚点之后结束的活动即使开始较早或较远也保留。\n\
+                 3) category: A=展会/漫展/市集/快闪/博物馆特展/画展艺术展/音乐会/演唱会/舞蹈/话剧/音乐剧/脱口秀/亲子/户外节庆; B=AI/开源/开发者/技术沙龙; C=大中型博览会(B2B)。\n\
+                 4) url 与 cover_url: 若文本中出现 [活动名](具体URL), 务必填该条活动自己的详情/购票 URL, 不要填来源列表首页; 若活动附近有 [img:URL], 提取为 cover_url。\n\
+                 5) 严禁抽取参观攻略/预约指南/实拍游记/签售券/加购券等非独立活动; 标题不要附带「被截断」说明或末尾省略号。\n\
+                 6) is_free: 明确免费填 true; 有明确票价填 false; 不确定省略。has_goods: 页面明确提到周边/集章/赠品/纸质证书/管饭才填 true。\n\
+                 7) 每条必须有 name 和 start_date, 缺任一则丢弃该条; 只要中国{}的活动, 其他城市丢弃。\n\
+                 字段: name,start_date,end_date,venue,price_text,is_free,category,url,cover_url,deadline,has_goods,note",
+                anchor, self.city
+            );
+            let prompt = format!(
+                "来源页面: {src_label}\n抽取锚点: {anchor}（只排除结束日期早于该日期的活动）\n请从下面的页面文本中抽取活动。\n---\n{body}\n---"
+            );
+            (system, prompt)
+        } else {
+            let system = format!(
+                "你是严谨的活动信息抽取器。只输出紧凑 JSON 数组(单行无缩进), 不要任何解释、不要 markdown 代码块。\n\
+                 规则:\n\
+                 1) 只抽取页面中明确出现的信息, 绝不编造。未知或为空的字段直接省略(不要输出 null)。\n\
+                 2) 日期统一成 YYYY-MM-DD。只保留在时间窗口内(未结束且 start_date<=窗口截止)的活动, 窗口外或已结束直接丢弃。\n\
+                 3) category: A=展会/漫展/市集/快闪/博物馆特展/画展艺术展/音乐会/演唱会/舞蹈/话剧/音乐剧/脱口秀/亲子/户外节庆; B=AI/开源/开发者/技术沙龙; C=大中型博览会(B2B)。\n\
+                 4) url 与 cover_url: 若文本中出现 [活动名](具体URL), 务必填该条活动自己的详情/购票 URL, 不要填来源列表首页; 若活动附近有 [img:URL], 提取为 cover_url。\n\
+                 5) 严禁抽取参观攻略/预约指南/实拍游记/签售券/加购券等非独立活动; 标题不要附带「被截断」说明或末尾省略号。\n\
+                 6) is_free: 明确免费填 true; 有明确票价填 false; 不确定省略。has_goods: 页面明确提到周边/集章/赠品/纸质证书/管饭才填 true。\n\
+                 7) 每条必须有 name 和 start_date, 缺任一则丢弃该条; 只要中国{}的活动, 其他城市丢弃。\n\
+                 字段: name,start_date,end_date,venue,price_text,is_free,category,url,cover_url,deadline,has_goods,note",
+                self.city
+            );
+            let prompt = format!(
+                "来源页面: {src_label}\n今天: {today_iso}, 时间窗口截止: {window_end_iso}\n请从下面的页面文本中抽取落在窗口内的活动。\n---\n{body}\n---"
+            );
+            (system, prompt)
+        };
 
         let mut res = self.complete(&prompt, &system).await;
         if !res.ok {
@@ -874,8 +1060,23 @@ impl LLM {
                 arr.len()
             ));
         }
+        let truncated = input_truncated || res.truncated || partial;
         res.items = arr;
-        res.truncated = input_truncated || res.truncated || partial;
+        res.truncated = truncated;
+        res.from_cache = false;
+        if truncated {
+            self.truncated.store(true, Ordering::Relaxed);
+        }
+        if cache_active {
+            if let (Some(cache), Some(key)) = (&self.extract_cache, cache_key.as_deref()) {
+                // 截断/不完整的结果不写入缓存，避免把残缺数组当成稳定结果复用。
+                if !truncated {
+                    if let Err(e) = cache.put(key, &res.items, false) {
+                        (self.log)(&format!("  [警告] 抽取缓存写入失败: {e}"));
+                    }
+                }
+            }
+        }
         res
     }
 
@@ -1006,7 +1207,7 @@ impl LLM {
         out
     }
 
-    pub async fn enrich_events_batch(&mut self, rows: &[DbEventRow]) -> Result<Vec<EventEnrichment>, String> {
+    pub async fn enrich_events_batch(&self, rows: &[DbEventRow]) -> Result<Vec<EventEnrichment>, String> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -1056,7 +1257,7 @@ impl LLM {
 
 pub async fn enrich_rows_with_llm(
     rows: &[DbEventRow],
-    llm: &mut LLM,
+    llm: &LLM,
     city: &str,
     log: &LogFn,
 ) -> Vec<EventEnrichment> {
